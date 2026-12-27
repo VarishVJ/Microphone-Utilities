@@ -52,12 +52,8 @@ impl VoiceProfile {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let text = toml::to_string_pretty(self).context("failed to serialize profile")?;
-        std::fs::write(path, text).with_context(|| format!("failed to write {}", path.display()))?;
-        Ok(())
+        crate::config::write_atomic(path, &text)
     }
 
     pub fn is_trained(&self) -> bool {
@@ -200,6 +196,11 @@ pub fn read_wav_mono(path: &Path) -> Result<(Vec<f32>, u32)> {
     let sample_rate = spec.sample_rate;
     let samples: Vec<f32> = match spec.sample_format {
         hound::SampleFormat::Float => reader.samples::<f32>().filter_map(|s| s.ok()).collect(),
+        hound::SampleFormat::Int if spec.bits_per_sample <= 8 => {
+            // 8-bit PCM WAV is unsigned 0..255 on disk; hound already converts it
+            // to signed-centered -128..127, so dividing by 128 centers it at 0.
+            reader.samples::<i32>().filter_map(|s| s.ok()).map(|s| s as f32 / 128.0).collect()
+        }
         hound::SampleFormat::Int => {
             let max = (1i64 << (spec.bits_per_sample.saturating_sub(1))) as f32;
             reader.samples::<i32>().filter_map(|s| s.ok()).map(|s| s as f32 / max).collect()
@@ -406,5 +407,73 @@ mod tests {
         let mut f = [0.0; FEATURE_BINS];
         compute_features_from_spectrum(&vec![0.1; 513], 48000, &mut f);
         assert_eq!(f.len(), FEATURE_BINS);
+    }
+
+    #[test]
+    fn wav_round_trip_16_bit() {
+        let path = std::env::temp_dir().join(format!("mu_test_{}_16.wav", std::process::id()));
+        let src = sine(220.0, 48000, 2048, 0.4);
+        write_wav_mono(&path, 48000, &src).unwrap();
+        let (read, rate) = read_wav_mono(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(rate, 48000);
+        assert_eq!(read.len(), src.len());
+        for (a, b) in src.iter().zip(read.iter()) {
+            assert!((a - b).abs() < 1e-4, "{} vs {}", a, b);
+        }
+    }
+
+    #[test]
+    fn wav_reads_unsigned_8_bit_centered() {
+        use hound::{WavSpec, WavWriter};
+        let path = std::env::temp_dir().join(format!("mu_test_{}_8.wav", std::process::id()));
+        let spec = WavSpec {
+            channels: 1,
+            sample_rate: 8000,
+            bits_per_sample: 8,
+            sample_format: hound::SampleFormat::Int,
+        };
+        {
+            let mut w = WavWriter::create(&path, spec).unwrap();
+            for v in [0u8, 64, 128, 192, 255] {
+                // hound takes signed -128..127 for 8-bit and writes (sample + 128).
+                w.write_sample((v as i16 - 128) as i8 as i32).unwrap();
+            }
+            w.finalize().unwrap();
+        }
+        let (samples, rate) = read_wav_mono(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(rate, 8000);
+        assert_eq!(samples.len(), 5);
+        assert!((samples[0] - (-1.0)).abs() < 0.01);
+        assert!((samples[1] - (-0.5)).abs() < 0.01);
+        assert!((samples[2] - 0.0).abs() < 0.01);
+        assert!((samples[3] - 0.5).abs() < 0.01);
+        assert!((samples[4] - 0.9921875).abs() < 0.01);
+    }
+
+    #[test]
+    fn wav_reads_float_and_downmixes_stereo() {
+        use hound::{WavSpec, WavWriter};
+        let path = std::env::temp_dir().join(format!("mu_test_{}_f32.wav", std::process::id()));
+        let spec = WavSpec {
+            channels: 2,
+            sample_rate: 44100,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        {
+            let mut w = WavWriter::create(&path, spec).unwrap();
+            for _ in 0..16 {
+                w.write_sample(0.2f32).unwrap();
+                w.write_sample(0.6f32).unwrap();
+            }
+            w.finalize().unwrap();
+        }
+        let (samples, rate) = read_wav_mono(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(rate, 44100);
+        assert_eq!(samples.len(), 16);
+        assert!(samples.iter().all(|&s| (s - 0.4).abs() < 1e-5));
     }
 }

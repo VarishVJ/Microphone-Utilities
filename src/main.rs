@@ -3,13 +3,15 @@ use clap::{Parser, Subcommand, ValueEnum};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use std::path::PathBuf;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     Arc,
 };
 use std::thread;
 use std::time::Duration;
 
 mod audio;
+mod autostart;
+mod calibrate;
 mod config;
 mod dsp;
 mod ipc;
@@ -64,6 +66,30 @@ pub struct Cli {
     /// Disable stereo presence enhancement.
     #[arg(long, global = true)]
     pub no_presence: bool,
+
+    /// Stereo presence / spatial widening strength 0..1 (default 0.7).
+    #[arg(long, global = true)]
+    pub presence_strength: Option<f32>,
+
+    /// Interaural time difference for the front-facing stereo image in microseconds (0..60, default 20).
+    #[arg(long, global = true)]
+    pub spatial_itd_us: Option<f32>,
+
+    /// IPC auth token for `send` (default: read from ipc.token or MU_IPC_TOKEN).
+    #[arg(long, global = true)]
+    pub token: Option<String>,
+
+    /// Detach into a clean background process and return immediately (Windows).
+    #[arg(long, global = true)]
+    pub daemon: bool,
+
+    /// Install a per-user Windows logon auto-start entry (HKCU Run) and exit.
+    #[arg(long, global = true)]
+    pub install_autostart: bool,
+
+    /// Remove the per-user Windows auto-start entry and exit.
+    #[arg(long, global = true)]
+    pub uninstall_autostart: bool,
 
     /// Output peak ceiling in dBFS for the brickwall limiter (default -0.5).
     #[arg(long, global = true, allow_hyphen_values = true)]
@@ -133,6 +159,8 @@ pub enum Command {
         #[arg(value_name = "OUT_WAV")]
         out_file: PathBuf,
     },
+    /// Interactive terminal calibration HUD with live probability and m/n hotkeys.
+    Calibrate,
     /// Run the live processor (default if no subcommand given).
     Run,
 }
@@ -149,15 +177,29 @@ pub enum ControlMsg {
     SetIsolation(f32),
     SetAutoLevel(bool),
     SetPresence(bool),
+    SetPresenceStrength(f32),
     ToggleBypass,
     LabelMe,
     LabelNotMe,
     Quit,
 }
 
+/// Live audio-path telemetry shared with IPC status and `--stats`.
+#[derive(Debug, Default)]
+pub struct AudioTelemetry {
+    pub underruns: AtomicU64,
+    pub latency_us: AtomicU32,
+    pub buffered_frames: AtomicUsize,
+    pub max_buffered_frames: AtomicUsize,
+    pub in_frames: AtomicU64,
+    pub out_frames: AtomicU64,
+    pub produced_frames: AtomicU64,
+}
+
 pub struct SharedState {
     pub bypass: AtomicBool,
     pub running: AtomicBool,
+    pub telemetry: Arc<AudioTelemetry>,
 }
 
 impl SharedState {
@@ -165,6 +207,7 @@ impl SharedState {
         Arc::new(Self {
             bypass: AtomicBool::new(false),
             running: AtomicBool::new(true),
+            telemetry: Arc::new(AudioTelemetry::default()),
         })
     }
 }
@@ -185,14 +228,25 @@ fn resolve_config(cli: &Cli) -> Result<(PathBuf, PathBuf, Config)> {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let profile_path = config::resolve_profile_path(cli.profile.clone())?;
-    let settings_path = config::settings_path(&profile_path);
+
+    if cli.install_autostart {
+        autostart::install()?;
+        return Ok(());
+    }
+    if cli.uninstall_autostart {
+        autostart::uninstall()?;
+        return Ok(());
+    }
+    if cli.daemon && matches!(cli.command, None | Some(Command::Run)) && autostart::detach()? {
+        return Ok(());
+    }
 
     match cli.command.clone().unwrap_or(Command::Run) {
         Command::ListDevices => {
             audio::list_devices()?;
         }
         Command::Enroll { seconds, sample_out } => {
-            let cfg = Config::load(&settings_path)?;
+            let (_, _, cfg) = resolve_config(&cli)?;
             let mut profile = VoiceProfile::load(&profile_path).unwrap_or_default();
             audio::enroll(cfg.input.as_deref(), &mut profile, seconds, sample_out)?;
             profile.save(&profile_path)?;
@@ -219,15 +273,21 @@ fn main() -> Result<()> {
             println!("{}", toml::to_string_pretty(&cfg)?);
         }
         Command::Send { args } => {
-            ipc::send_command(&args)?;
+            ipc::send_command(&args, &config::ipc_token_path(&profile_path), cli.token.as_deref())?;
         }
         Command::Process { in_file, out_file } => {
             let (_, _, cfg) = resolve_config(&cli)?;
             let profile = VoiceProfile::load(&profile_path).unwrap_or_default();
             audio::process_wav(&in_file, &out_file, &profile, cfg)?;
         }
-        Command::Run => {
+        Command::Calibrate => {
             let (_, _, cfg) = resolve_config(&cli)?;
+            let mut profile = VoiceProfile::load(&profile_path).unwrap_or_default();
+            let input = cfg.input.clone();
+            calibrate::run_calibrate(input.as_deref(), cfg, &mut profile, &profile_path)?;
+        }
+        Command::Run => {
+            let (_, settings_path, cfg) = resolve_config(&cli)?;
             run_processor(cli, profile_path, settings_path, cfg)?;
         }
     }
@@ -278,11 +338,15 @@ fn run_processor(cli: Cli, profile_path: PathBuf, settings_path: PathBuf, cfg: C
         .context("failed to spawn audio thread")?;
 
     // Start localhost IPC control server (`microphone-utilities send ...`).
-    ipc::start_server(state.clone(), tx.clone(), processor.clone())?;
+    let token_path = config::ipc_token_path(&profile_path);
+    let ipc_handle = ipc::start_server(state.clone(), tx.clone(), processor.clone(), token_path.clone())?;
 
     eprintln!("[Microphone Utilities] Running. Press Ctrl+C to stop.");
     eprintln!("  mode={:?} gain_db={} auto_level={} isolation={} presence={} limiter={} dBFS stats={} ipc=127.0.0.1:{}",
         cli.mode, cfg.gain_db, cfg.auto_level, cfg.isolation, cfg.presence, cfg.limiter_dbfs, cli.stats, ipc::IPC_PORT);
+    if ipc_handle.is_some() {
+        eprintln!("  IPC token: {} (read by `send` automatically, or pass --token <TOKEN>)", token_path.display());
+    }
 
     match cli.mode {
         RunMode::Background => {
@@ -296,13 +360,17 @@ fn run_processor(cli: Cli, profile_path: PathBuf, settings_path: PathBuf, cfg: C
                 let loop_processor = processor.clone();
                 let loop_profile = profile_path.clone();
                 let loop_settings = settings_path.clone();
-                thread::Builder::new()
+                let loop_handle = thread::Builder::new()
                     .name("mu-control".into())
                     .spawn(move || {
                         let _ = run_control_loop(rx, loop_processor, loop_state, loop_profile, loop_settings);
                     })
                     .context("failed to spawn control loop thread")?;
-                tray::run_tray(state.clone(), tx.clone(), processor.clone(), settings_path.clone())?;
+                let tray_result = tray::run_tray(state.clone(), tx.clone(), processor.clone(), settings_path.clone());
+                state.running.store(false, Ordering::SeqCst);
+                // Let the control loop finish any in-flight save before closing.
+                let _ = loop_handle.join();
+                tray_result?;
             }
             #[cfg(not(feature = "tray"))]
             {
@@ -313,17 +381,22 @@ fn run_processor(cli: Cli, profile_path: PathBuf, settings_path: PathBuf, cfg: C
     }
 
     state.running.store(false, Ordering::SeqCst);
+    // Join the IPC thread so it removes the per-run token file deterministically.
+    if let Some(handle) = ipc_handle {
+        if handle.join().is_err() {
+            let _ = std::fs::remove_file(&token_path);
+        }
+    }
     let _ = audio_handle.join();
-    // Save profile and settings on exit (they may have been refined/changed live).
+    // Live control changes were already persisted to settings.toml as they
+    // happened; only the (possibly refined) profile needs saving on exit.
     {
         let p = processor.lock();
         if let Err(e) = p.profile.save(&profile_path) {
             eprintln!("[Microphone Utilities] failed to save profile on exit: {:#}", e);
         }
-        if let Err(e) = p.config.save(&settings_path) {
-            eprintln!("[Microphone Utilities] failed to save settings on exit: {:#}", e);
-        }
     }
+
     eprintln!("[Microphone Utilities] Stopped.");
     Ok(())
 }
@@ -347,22 +420,34 @@ fn run_control_loop(
                     let prev = state.bypass.fetch_xor(true, Ordering::SeqCst);
                     eprintln!("[Microphone Utilities] bypass = {}", !prev);
                 }
-                ControlMsg::SetGainDb(v) => processor.lock().config.gain_db = v,
-                ControlMsg::SetIsolation(v) => processor.lock().config.isolation = v.clamp(0.0, 1.0),
-                ControlMsg::SetAutoLevel(v) => processor.lock().config.auto_level = v,
-                ControlMsg::SetPresence(v) => processor.lock().config.presence = v,
-                ControlMsg::LabelMe => {
-                    let mut p = processor.lock();
-                    p.mark_last_as_me();
-                    let _ = p.profile.save(&profile_path);
-                    eprintln!("[Microphone Utilities] labeled recent audio as ME and updated profile");
+                ControlMsg::SetGainDb(v) if v.is_finite() => {
+                    let v = v.clamp(-120.0, 120.0);
+                    processor.lock().config.gain_db = v;
+                    persist_live_change(&settings_path, &mut last_settings, |c| c.gain_db = v);
                 }
-                ControlMsg::LabelNotMe => {
-                    let mut p = processor.lock();
-                    p.mark_last_as_not_me();
-                    let _ = p.profile.save(&profile_path);
-                    eprintln!("[Microphone Utilities] labeled recent audio as NOT ME and updated profile");
+                ControlMsg::SetGainDb(_) => {}
+                ControlMsg::SetIsolation(v) if v.is_finite() => {
+                    let v = v.clamp(0.0, 1.0);
+                    processor.lock().config.isolation = v;
+                    persist_live_change(&settings_path, &mut last_settings, |c| c.isolation = v);
                 }
+                ControlMsg::SetIsolation(_) => {}
+                ControlMsg::SetAutoLevel(v) => {
+                    processor.lock().config.auto_level = v;
+                    persist_live_change(&settings_path, &mut last_settings, |c| c.auto_level = v);
+                }
+                ControlMsg::SetPresence(v) => {
+                    processor.lock().config.presence = v;
+                    persist_live_change(&settings_path, &mut last_settings, |c| c.presence = v);
+                }
+                ControlMsg::SetPresenceStrength(v) if v.is_finite() => {
+                    let v = v.clamp(0.0, 1.0);
+                    processor.lock().config.presence_strength = v;
+                    persist_live_change(&settings_path, &mut last_settings, |c| c.presence_strength = v);
+                }
+                ControlMsg::SetPresenceStrength(_) => {}
+                ControlMsg::LabelMe => handle_live_label(&processor, &profile_path, true),
+                ControlMsg::LabelNotMe => handle_live_label(&processor, &profile_path, false),
             },
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
@@ -373,7 +458,8 @@ fn run_control_loop(
             if text != last_settings {
                 last_settings = text;
                 match toml::from_str::<Config>(&last_settings) {
-                    Ok(new_cfg) => {
+                    Ok(mut new_cfg) => {
+                        new_cfg.sanitize();
                         processor.lock().config = new_cfg;
                         eprintln!("[Microphone Utilities] reloaded settings from {}", settings_path.display());
                     }
@@ -383,4 +469,54 @@ fn run_control_loop(
         }
     }
     Ok(())
+}
+
+/// Label the most recent voiced frame and persist the profile without holding
+/// the DSP lock during disk I/O.
+fn handle_live_label(
+    processor: &Arc<parking_lot::Mutex<Processor>>,
+    profile_path: &std::path::Path,
+    is_me: bool,
+) {
+    let snapshot = {
+        let mut p = processor.lock();
+        let labeled = if is_me {
+            p.mark_last_as_me()
+        } else {
+            p.mark_last_as_not_me()
+        };
+        if labeled { Some(p.profile.clone()) } else { None }
+    };
+    let kind = if is_me { "ME" } else { "NOT ME" };
+    match snapshot {
+        Some(profile) => match profile.save(profile_path) {
+            Ok(()) => eprintln!("[Microphone Utilities] labeled recent audio as {} and updated profile", kind),
+            Err(e) => eprintln!(
+                "[Microphone Utilities] labeled recent audio as {}, but failed to save profile: {:#}",
+                kind, e
+            ),
+        },
+        None => eprintln!("[Microphone Utilities] no recent voiced audio frame to label as {}", kind),
+    }
+}
+
+/// Persist a single live control change to `settings.toml` without baking
+/// one-off CLI overrides into the file for this run.
+fn persist_live_change(
+    settings_path: &std::path::Path,
+    last_settings: &mut String,
+    mutate: impl FnOnce(&mut Config),
+) {
+    match Config::load(settings_path) {
+        Ok(mut on_disk) => {
+            mutate(&mut on_disk);
+            match on_disk.save(settings_path) {
+                Ok(()) => {
+                    *last_settings = std::fs::read_to_string(settings_path).unwrap_or_default();
+                }
+                Err(e) => eprintln!("[Microphone Utilities] failed to save settings: {:#}", e),
+            }
+        }
+        Err(e) => eprintln!("[Microphone Utilities] not persisting live change: {:#}", e),
+    }
 }

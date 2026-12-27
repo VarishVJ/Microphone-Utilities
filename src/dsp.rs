@@ -113,22 +113,37 @@ impl Processor {
         self.fft_len
     }
 
+    /// Clear overlap-add and smoothing state (e.g. after toggling bypass) to avoid
+    /// releasing a stale buffered tail when processing resumes.
+    pub fn reset(&mut self) {
+        self.ola.fill(0.0);
+        self.smoothed_gain = 0.0;
+        self.agc_gain = 1.0;
+        self.noise_ema = db_to_linear(-60.0);
+        self.voice_prob_smooth = 0.0;
+        self.last_voice_prob = 0.0;
+        self.last_rms_dbfs = -90.0;
+        self.last_output_gain = 0.0;
+        self.last_peak = 0.0;
+        self.last_pitch = None;
+        self.last_frame_voiced = false;
+    }
+
     /// Process a mono input frame (length fft_len) and write fft_len samples into `out`,
     /// overlap-adding into the internal OLA buffer. Caller should drain `hop` samples per call.
     /// Returns the number of samples produced (always hop).
     pub fn process_frame(&mut self, input: &[f32], sample_rate: u32, out_hop: &mut [f32]) {
         let started = Instant::now();
         let n = self.fft_len.min(input.len());
+        // True (unwindowed) frame RMS for VAD/AGC/telemetry; the Hann window
+        // would otherwise under-report loudness by ~3 dB.
+        let rms = frame_rms(&input[..n]);
+        self.last_rms_dbfs = linear_to_db(rms);
         // Windowed copy
         for i in 0..self.fft_len {
             let s = if i < n { input[i] } else { 0.0 };
             self.inbuf[i] = s * self.window[i];
         }
-
-        // RMS / VAD
-        let rms = frame_rms(&self.inbuf);
-        let rms_db = linear_to_db(rms);
-        self.last_rms_dbfs = rms_db;
 
         // Forward FFT
         if self.fft.process(&mut self.inbuf, &mut self.spectrum).is_err() {
@@ -275,29 +290,37 @@ impl Processor {
     }
 
     /// Mark the last voiced frame as "me" and update the profile.
-    pub fn mark_last_as_me(&mut self) {
+    /// Returns `true` if a voiced frame was available.
+    pub fn mark_last_as_me(&mut self) -> bool {
         if self.last_frame_voiced {
             self.profile.update(&self.last_frame_features, self.last_frame_pitch, true);
+            true
+        } else {
+            false
         }
     }
 
     /// Mark the last voiced frame as "not me" and update the profile.
-    pub fn mark_last_as_not_me(&mut self) {
+    /// Returns `true` if a voiced frame was available.
+    pub fn mark_last_as_not_me(&mut self) -> bool {
         if self.last_frame_voiced {
             self.profile.update(&self.last_frame_features, self.last_frame_pitch, false);
+            true
+        } else {
+            false
         }
     }
 
     /// Feed a frame for learning (used during enrollment) without producing output.
     pub fn learn_frame(&mut self, input: &[f32], sample_rate: u32, is_me: bool) {
         let n = self.fft_len.min(input.len());
+        let rms = frame_rms(&input[..n]);
+        if rms < db_to_linear(-50.0) {
+            return;
+        }
         for i in 0..self.fft_len {
             let s = if i < n { input[i] } else { 0.0 };
             self.inbuf[i] = s * self.window[i];
-        }
-        let rms = frame_rms(&self.inbuf);
-        if rms < db_to_linear(-50.0) {
-            return;
         }
         if self.fft.process(&mut self.inbuf, &mut self.spectrum).is_err() {
             return;
@@ -389,6 +412,16 @@ mod tests {
             sig = sig.max(expected.abs());
         }
         assert!(err < 0.005, "OLA unity gain error too large: {:.4} (signal {:.4})", err, sig);
+    }
+
+    #[test]
+    fn rms_telemetry_is_unwindowed() {
+        let mut proc = Processor::new(Config::default(), VoiceProfile::default());
+        let mut out = vec![0.0f32; proc.hop()];
+        let frame = sine(440.0, 48000, proc.fft_len(), 0.5);
+        proc.process_frame(&frame, 48000, &mut out);
+        // RMS of a 0.5-amplitude sine is 0.5/sqrt(2) => ~-9.03 dBFS.
+        assert!((proc.last_rms_dbfs + 9.03).abs() < 0.2, "rms_dbfs={}", proc.last_rms_dbfs);
     }
 
     #[test]

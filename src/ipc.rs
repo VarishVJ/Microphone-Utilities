@@ -3,8 +3,10 @@ use crate::{ControlMsg, SharedState};
 use anyhow::{anyhow, Context, Result};
 use crossbeam_channel::Sender;
 use parking_lot::Mutex;
+use rand::RngCore;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
@@ -12,36 +14,82 @@ use std::time::Duration;
 
 /// Localhost-only control port for `microphone-utilities send <command>`.
 pub const IPC_PORT: u16 = 47891;
+const AUTH_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub fn start_server(
     state: Arc<SharedState>,
     tx: Sender<ControlMsg>,
     processor: Arc<Mutex<Processor>>,
-) -> Result<()> {
+    token_path: PathBuf,
+) -> Result<Option<thread::JoinHandle<()>>> {
     let listener = match TcpListener::bind(("127.0.0.1", IPC_PORT)) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("[Microphone Utilities] IPC disabled (port {} unavailable: {})", IPC_PORT, e);
-            return Ok(());
+            return Ok(None);
         }
     };
-    thread::Builder::new()
+    // Generate a per-run random token and store it in the user's config directory.
+    let mut bytes = [0u8; 24];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let token: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
+    write_token_file(&token_path, &token)?;
+
+    listener.set_nonblocking(true).context("failed to set IPC listener non-blocking")?;
+    let handle = thread::Builder::new()
         .name("mu-ipc".into())
         .spawn(move || {
-            for stream in listener.incoming() {
-                if !state.running.load(Ordering::SeqCst) {
-                    break;
-                }
-                match stream {
-                    Ok(s) => {
-                        let _ = handle_connection(s, &state, &tx, &processor);
+            while state.running.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((s, _)) => {
+                        let _ = handle_connection(s, &state, &tx, &processor, &token);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(50));
                     }
                     Err(e) => eprintln!("[Microphone Utilities] IPC accept error: {}", e),
                 }
             }
+            let _ = std::fs::remove_file(&token_path);
         })
         .context("failed to spawn IPC thread")?;
+    Ok(Some(handle))
+}
+
+fn write_token_file(path: &Path, token: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, token).with_context(|| format!("failed to write IPC token {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
     Ok(())
+}
+
+pub fn load_token(token_override: Option<&str>, token_path: &Path) -> Result<String> {
+    if let Some(t) = token_override {
+        return Ok(t.trim().to_string());
+    }
+    if let Ok(t) = std::env::var("MU_IPC_TOKEN") {
+        if !t.trim().is_empty() {
+            return Ok(t.trim().to_string());
+        }
+    }
+    std::fs::read_to_string(token_path)
+        .map(|s| s.trim().to_string())
+        .with_context(|| format!("could not read IPC token from {}; pass --token <TOKEN> or set MU_IPC_TOKEN", token_path.display()))
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() { return false; }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) { diff |= x ^ y; }
+    diff == 0
 }
 
 fn handle_connection(
@@ -49,18 +97,35 @@ fn handle_connection(
     state: &Arc<SharedState>,
     tx: &Sender<ControlMsg>,
     processor: &Arc<Mutex<Processor>>,
+    token: &str,
 ) -> Result<()> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    // Accepted sockets can inherit non-blocking mode from the listener on
+    // Windows; force blocking here so the auth/command reads don't race.
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(AUTH_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(AUTH_TIMEOUT));
     let mut reader = BufReader::new(stream.try_clone()?);
+    let mut out = stream.try_clone()?;
+
+    let mut auth_line = String::new();
+    reader.read_line(&mut auth_line)?;
+    let auth = auth_line.trim();
+    let provided = auth.strip_prefix("auth ").unwrap_or("");
+    if !constant_time_eq(provided, token) {
+        writeln!(out, "auth failed")?;
+        return Ok(());
+    }
+    writeln!(out, "ok")?;
+
     let mut line = String::new();
     reader.read_line(&mut line)?;
     let cmd = line.trim().to_lowercase();
 
     let response = if cmd == "status" || cmd == "stats" {
         let p = processor.lock();
+        let t = &state.telemetry;
         format!(
-            "bypass={} voice_prob={:.2} rms_dbfs={:.1} gain_db={:.1} target_dbfs={:.1} auto_level={} isolation={:.2} presence={} frames={} dsp_us={:.1}",
+            "bypass={} voice_prob={:.2} rms_dbfs={:.1} gain_db={:.1} target_dbfs={:.1} auto_level={} isolation={:.2} presence={} frames={} dsp_us={:.1} lat_ms={:.0} buf={}/{} underruns={}",
             state.bypass.load(Ordering::SeqCst),
             p.last_voice_prob,
             p.last_rms_dbfs,
@@ -71,30 +136,41 @@ fn handle_connection(
             p.config.presence,
             p.frames_processed,
             p.avg_processing_us,
+            t.latency_us.load(Ordering::Relaxed) as f32 / 1000.0,
+            t.buffered_frames.load(Ordering::Relaxed),
+            t.max_buffered_frames.load(Ordering::Relaxed),
+            t.underruns.load(Ordering::Relaxed),
         )
     } else if let Some(msg) = parse_command(&cmd) {
         tx.send(msg)?;
         "ok".into()
     } else {
-        "unknown command (try: me, not-me, bypass, gain N, isolation N, auto-level on|off, presence on|off, status, quit)".into()
+        "unknown command (try: me, not-me, bypass, gain N, isolation N, auto-level on|off, presence on|off, presence-strength N, status, quit)".into()
     };
-    let mut out = stream.try_clone()?;
     writeln!(out, "{}", response)?;
     Ok(())
 }
 
-pub fn send_command(args: &[String]) -> Result<()> {
+pub fn send_command(args: &[String], token_path: &Path, token_override: Option<&str>) -> Result<()> {
     if args.is_empty() {
         return Err(anyhow!(
-            "usage: microphone-utilities send <me|not-me|bypass|gain N|isolation N|auto-level on|off|presence on|off|status|quit>"
+            "usage: microphone-utilities send <me|not-me|bypass|gain N|isolation N|auto-level on|off|presence on|off|presence-strength N|status|quit>"
         ));
     }
+    let token = load_token(token_override, token_path)?;
     let mut stream = TcpStream::connect(("127.0.0.1", IPC_PORT))
         .with_context(|| format!("could not connect to running Microphone Utilities on 127.0.0.1:{}", IPC_PORT))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    writeln!(stream, "{}", args.join(" "))?;
+    let _ = stream.set_read_timeout(Some(AUTH_TIMEOUT));
+    writeln!(stream, "auth {}", token)?;
     let mut response = String::new();
-    BufReader::new(stream).read_line(&mut response)?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+    reader.read_line(&mut response)?;
+    if response.trim() != "ok" {
+        return Err(anyhow!("IPC authentication failed: {}", response.trim()));
+    }
+    writeln!(stream, "{}", args.join(" "))?;
+    response.clear();
+    reader.read_line(&mut response)?;
     print!("{}", response.trim_end());
     println!();
     Ok(())
@@ -109,14 +185,16 @@ pub fn parse_command(line: &str) -> Option<ControlMsg> {
         "off" | "false" | "0" => Some(false),
         _ => None,
     };
+    let parse_num = |v: &str| v.parse::<f32>().ok().filter(|x| x.is_finite());
     match parts.as_slice() {
         ["me"] | ["label", "me"] => Some(ControlMsg::LabelMe),
         ["not-me"] | ["not_me"] | ["label", "not-me"] | ["label", "not_me"] => Some(ControlMsg::LabelNotMe),
         ["bypass"] | ["toggle"] => Some(ControlMsg::ToggleBypass),
-        ["gain", v] => v.parse::<f32>().ok().map(ControlMsg::SetGainDb),
-        ["isolation", v] => v.parse::<f32>().ok().map(ControlMsg::SetIsolation),
+        ["gain", v] => parse_num(v).map(ControlMsg::SetGainDb),
+        ["isolation", v] => parse_num(v).map(ControlMsg::SetIsolation),
         ["auto-level", v] | ["auto_level", v] => parse_bool(v).map(ControlMsg::SetAutoLevel),
         ["presence", v] => parse_bool(v).map(ControlMsg::SetPresence),
+        ["presence-strength", v] | ["presence_strength", v] => parse_num(v).map(ControlMsg::SetPresenceStrength),
         ["quit"] | ["stop"] => Some(ControlMsg::Quit),
         _ => None,
     }
@@ -135,6 +213,22 @@ mod tests {
         assert!(matches!(parse_command("isolation 0.5"), Some(ControlMsg::SetIsolation(v)) if v == 0.5));
         assert!(matches!(parse_command("auto-level off"), Some(ControlMsg::SetAutoLevel(false))));
         assert!(matches!(parse_command("presence on"), Some(ControlMsg::SetPresence(true))));
+        assert!(matches!(parse_command("presence-strength 0.4"), Some(ControlMsg::SetPresenceStrength(v)) if v == 0.4));
         assert_eq!(parse_command("nonsense"), None);
+        assert_eq!(parse_command("gain nan"), None);
+        assert_eq!(parse_command("isolation inf"), None);
+    }
+
+    #[test]
+    fn token_writes_and_loads() {
+        let dir = std::env::temp_dir().join(format!("mu_ipc_{}", std::process::id()));
+        let path = dir.join("ipc.token");
+        write_token_file(&path, "deadbeef").unwrap();
+        assert_eq!(load_token(None, &path).unwrap(), "deadbeef");
+        assert_eq!(load_token(Some(" override "), &path).unwrap(), "override");
+        assert!(constant_time_eq("deadbeef", "deadbeef"));
+        assert!(!constant_time_eq("deadbeef", "deadbee0"));
+        assert!(!constant_time_eq("deadbeef", "deadbe"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

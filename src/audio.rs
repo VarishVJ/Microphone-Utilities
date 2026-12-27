@@ -1,9 +1,11 @@
-﻿use crate::dsp::Processor;
+﻿use crate::config::Config;
+use crate::dsp::Processor;
 use crate::profile::{read_wav_mono, write_wav_mono, VoiceProfile};
-use crate::{Cli, SharedState};
+use crate::{AudioTelemetry, Cli, SharedState};
 use anyhow::{anyhow, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::Mutex;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -63,8 +65,7 @@ fn supported_config_for_input(device: &cpal::Device) -> Result<cpal::SupportedSt
     // Prefer f32 mono at a reasonable rate.
     let mut best: Option<cpal::SupportedStreamConfig> = None;
     for cfg in device.supported_input_configs()? {
-        let channels_ok = cfg.channels() >= 1;
-        if !channels_ok { continue; }
+        if cfg.channels() < 1 { continue; }
         let sr = pick_rate(&cfg);
         let score = config_score(sr.0, cfg.sample_format());
         let candidate = cfg.with_sample_rate(sr);
@@ -128,7 +129,9 @@ fn config_score(rate: u32, fmt: cpal::SampleFormat) -> i32 {
     rate_score + fmt_score
 }
 
-pub fn enroll(input: Option<&str>, profile: &mut VoiceProfile, seconds: u32, sample_out: Option<PathBuf>) -> Result<()> {
+/// Open a mono-capturing input stream whose samples accumulate in `samples`.
+/// The caller owns the returned `Stream` and must keep it alive while reading.
+pub fn open_capture(input: Option<&str>, capacity_frames: usize) -> Result<(cpal::Stream, Arc<Mutex<Vec<f32>>>, u32, String)> {
     let host = cpal::default_host();
     let device = pick_input(&host, input)?;
     let name = device.name().unwrap_or_else(|_| "<unknown>".into());
@@ -137,23 +140,50 @@ pub fn enroll(input: Option<&str>, profile: &mut VoiceProfile, seconds: u32, sam
     let sample_rate = cfg.sample_rate.0;
     let channels = cfg.channels as usize;
 
-    println!("Enrolling from input: {} ({} Hz, {} ch)", name, sample_rate, channels);
+    let captured: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::with_capacity(capacity_frames)));
+    let captured_cb = captured.clone();
+    let err_fn = |e| eprintln!("[Microphone Utilities] input stream error: {}", e);
+
+    let stream = match sup.sample_format() {
+        cpal::SampleFormat::F32 => device.build_input_stream(
+            &cfg,
+            move |data: &[f32], _| push_capture(data.iter().copied(), channels, &captured_cb),
+            err_fn,
+            None,
+        )?,
+        cpal::SampleFormat::I16 => device.build_input_stream(
+            &cfg,
+            move |data: &[i16], _| {
+                push_capture(data.iter().map(|&s| s as f32 / 32768.0), channels, &captured_cb)
+            },
+            err_fn,
+            None,
+        )?,
+        cpal::SampleFormat::U16 => device.build_input_stream(
+            &cfg,
+            move |data: &[u16], _| {
+                push_capture(data.iter().map(|&s| s as f32 / 32768.0 - 1.0), channels, &captured_cb)
+            },
+            err_fn,
+            None,
+        )?,
+        fmt => return Err(anyhow!("unsupported sample format: {:?}", fmt)),
+    };
+    stream.play()?;
+    Ok((stream, captured, sample_rate, name))
+}
+
+pub fn enroll(input: Option<&str>, profile: &mut VoiceProfile, seconds: u32, sample_out: Option<PathBuf>) -> Result<()> {
+    // Guard against a 0-second or many-hour capture request.
+    let seconds = seconds.clamp(1, 300);
+    println!("Enrolling from default/best input device...");
     println!("Speak normally for {} seconds. Try different distances/angles so the profile is robust.", seconds);
     println!("Recording starts in 2 seconds...");
     std::thread::sleep(Duration::from_secs(2));
     println!("Recording...");
 
-    let captured: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::with_capacity(sample_rate as usize * seconds as usize)));
-    let captured_cb = captured.clone();
-    let err_fn = |e| eprintln!("[Microphone Utilities] input stream error: {}", e);
-
-    let stream = match sup.sample_format() {
-        cpal::SampleFormat::F32 => device.build_input_stream(&cfg, move |data: &[f32], _| push_mono(data, channels, &captured_cb), err_fn, None)?,
-        cpal::SampleFormat::I16 => device.build_input_stream(&cfg, move |data: &[i16], _| { let v: Vec<f32> = data.iter().map(|&s| s as f32 / i16::MAX as f32).collect(); push_mono(&v, channels, &captured_cb); }, err_fn, None)?,
-        cpal::SampleFormat::U16 => device.build_input_stream(&cfg, move |data: &[u16], _| { let v: Vec<f32> = data.iter().map(|&s| (s as f32 / u16::MAX as f32) * 2.0 - 1.0).collect(); push_mono(&v, channels, &captured_cb); }, err_fn, None)?,
-        fmt => return Err(anyhow!("unsupported sample format: {:?}", fmt)),
-    };
-    stream.play()?;
+    let (stream, captured, sample_rate, name) = open_capture(input, 48000 * seconds as usize)?;
+    println!("Capturing from: {} ({} Hz)", name, sample_rate);
     std::thread::sleep(Duration::from_secs(seconds as u64));
     drop(stream);
 
@@ -163,14 +193,12 @@ pub fn enroll(input: Option<&str>, profile: &mut VoiceProfile, seconds: u32, sam
     }
     println!("Captured {} samples ({:.1}s). Learning profile...", mono.len(), mono.len() as f32 / sample_rate as f32);
 
-    // Optionally save the raw sample
     if let Some(out) = sample_out {
         write_wav_mono(&out, sample_rate, &mono)?;
         println!("Saved sample to {}", out.display());
     }
 
-    // Learn
-    let mut proc = Processor::new(crate::config::Config::default(), profile.clone());
+    let mut proc = Processor::new(Config::default(), profile.clone());
     let frame = proc.fft_len();
     let hop = proc.hop();
     let mut i = 0usize;
@@ -189,49 +217,155 @@ pub fn enroll(input: Option<&str>, profile: &mut VoiceProfile, seconds: u32, sam
     Ok(())
 }
 
-fn push_mono(data: &[f32], channels: usize, out: &Arc<Mutex<Vec<f32>>>) {
+/// Mix interleaved input samples down to mono, locking the capture buffer once
+/// per callback rather than once per frame.
+fn push_capture<I: Iterator<Item = f32>>(samples: I, channels: usize, out: &Arc<Mutex<Vec<f32>>>) {
+    let ch = channels.max(1);
     let mut g = out.lock();
-    if channels <= 1 {
-        g.extend_from_slice(data);
-    } else {
-        for frame in data.chunks(channels) {
-            let sum: f32 = frame.iter().copied().sum();
-            g.push(sum / frame.len() as f32);
+    if ch == 1 {
+        g.extend(samples);
+        return;
+    }
+    let mut sum = 0.0f32;
+    let mut n = 0usize;
+    for s in samples {
+        sum += s;
+        n += 1;
+        if n == ch {
+            g.push(sum / ch as f32);
+            sum = 0.0;
+            n = 0;
         }
     }
 }
 
-/// Stateful fractional-sample linear resampler with continuous phase across chunks.
+const SINC_TAPS: usize = 32;
+const SINC_HALF: usize = SINC_TAPS / 2;
+
+/// Band-limited windowed-sinc resampler with continuous phase across chunks.
+/// Uses a Blackman window and a short input history so interpolation never
+/// breaks at chunk boundaries (unlike per-chunk linear resampling).
 pub struct Resampler {
-    step: f64, // input_rate / output_rate
-    phase: f64, // position in input-sample units, in [0, step)
+    base_step: f64,      // nominal input_rate / output_rate
+    step: f64,           // effective step incl. drift correction
+    integ_corr: f64,     // integral term of the buffer-occupancy servo
+    next_out_pos: f64,   // absolute input-sample coordinate of the next output
+    cutoff: f64,         // normalized low-pass cutoff in cycles/input-sample (<= 0.5)
+    history: Vec<f32>,   // input samples starting at absolute index `history_start`
+    history_start: i64,
 }
 
 impl Resampler {
     pub fn new(input_rate: u32, output_rate: u32) -> Self {
         let step = input_rate as f64 / output_rate as f64;
-        Self { step, phase: 0.0 }
+        Self {
+            base_step: step,
+            step,
+            next_out_pos: 0.0,
+            integ_corr: 0.0,
+            cutoff: 0.5 / step.max(1.0),
+            history: Vec::with_capacity(4096),
+            history_start: 0,
+        }
     }
 
-    /// Push one chunk of input samples, append resampled samples to `out`.
+    /// PI servo on the output ring buffer occupancy.
+    /// Real capture and playback devices have independent clocks (and virtual
+    /// devices can be off by >1%), so without this the buffer slowly drains
+    /// (underruns) or overflows (dropped frames). The integral term removes
+    /// steady-state error so the jitter buffer stays at `target_frames`.
+    pub fn set_drift_correction(&mut self, occupancy_frames: usize, target_frames: usize) {
+        let target = target_frames.max(1) as f64;
+        let err = ((occupancy_frames as f64 - target) / target).clamp(-2.0, 2.0);
+        // Positive error (too full) => larger step => fewer output frames per input frame.
+        self.integ_corr = (self.integ_corr + err * 0.002).clamp(-0.03, 0.03);
+        let corr = (err * 0.015 + self.integ_corr).clamp(-0.03, 0.03);
+        self.step = self.base_step * (1.0 + corr);
+    }
+
+    /// Append resampled samples to `out` (does not clear `out`).
+    /// Outputs are anchored to absolute input-sample coordinates, so the result
+    /// is identical regardless of how the input is split into chunks.
     pub fn push(&mut self, chunk: &[f32], out: &mut Vec<f32>) {
-        if self.step == 1.0 {
-            out.extend_from_slice(chunk);
-            return;
+        self.history.extend_from_slice(chunk);
+        let total_in = self.history_start + self.history.len() as i64;
+        while self.next_out_pos + SINC_HALF as f64 <= total_in as f64 {
+            let base = self.next_out_pos.floor() as i64;
+            let frac = self.next_out_pos - base as f64;
+            let mut acc = 0.0f64;
+            let mut wsum = 0.0f64;
+            for k in -(SINC_HALF as i64)..(SINC_HALF as i64) {
+                let abs = base + k;
+                if abs < 0 { continue; }
+                let w = self.kernel(k as f64 - frac);
+                acc += self.history[(abs - self.history_start) as usize] as f64 * w;
+                wsum += w;
+            }
+            out.push((acc / wsum.max(1e-9)) as f32);
+            self.next_out_pos += self.step;
         }
-        let n = chunk.len() as f64;
-        while self.phase + 1.0 < n {
-            let i = self.phase as usize;
-            let frac = (self.phase - i as f64) as f32;
-            let a = chunk[i];
-            let b = *chunk.get(i + 1).unwrap_or(&a);
-            out.push(a + (b - a) * frac);
-            self.phase += self.step;
+        // Retain only history that future outputs may still reference.
+        let keep_abs = (self.next_out_pos.floor() as i64) - SINC_HALF as i64;
+        let drop = (keep_abs - self.history_start).max(0) as usize;
+        if drop > 0 {
+            self.history.drain(..drop);
+            self.history_start += drop as i64;
         }
-        self.phase -= n;
-        if self.phase < 0.0 || self.phase >= self.step {
-            self.phase = self.phase.rem_euclid(self.step);
-        }
+    }
+
+    pub fn reset(&mut self) {
+        self.history.clear();
+        self.history_start = 0;
+        self.next_out_pos = 0.0;
+        self.integ_corr = 0.0;
+        self.step = self.base_step;
+    }
+
+    fn kernel(&self, x: f64) -> f64 {
+        let ax = x.abs();
+        if ax >= SINC_HALF as f64 { return 0.0; }
+        let a = 2.0 * self.cutoff;
+        let u = a * x;
+        let sinc = if u.abs() < 1e-9 {
+            1.0
+        } else {
+            (std::f64::consts::PI * u).sin() / (std::f64::consts::PI * u)
+        };
+        let t = ax / SINC_HALF as f64;
+        let win = 0.42
+            + 0.5 * (std::f64::consts::PI * t).cos()
+            + 0.08 * (2.0 * std::f64::consts::PI * t).cos();
+        a * sinc * win
+    }
+}
+
+/// Sub-millisecond interaural time difference + complementary level difference
+/// for a "talking directly to you" stereo image from a mono source.
+/// L + R stays close to 2*s, preserving mono compatibility.
+pub struct SpatialWidener {
+    delay: VecDeque<f32>,
+    itd_frac: f32,
+}
+
+impl SpatialWidener {
+    pub fn new(sample_rate: u32, itd_us: f32) -> Self {
+        let total = (itd_us.max(0.0) * sample_rate as f32 / 1_000_000.0).min(8.0);
+        let itd_int = total.floor() as usize;
+        let delay = VecDeque::from(vec![0.0f32; itd_int + 1]);
+        Self { delay, itd_frac: total - itd_int as f32 }
+    }
+
+    pub fn process(&mut self, s: f32, width: f32, out_l: &mut f32, out_r: &mut f32) {
+        let delayed = self.delay.pop_front().unwrap_or(0.0);
+        self.delay.push_back(s);
+        let r_delayed = delayed + (s - delayed) * self.itd_frac;
+        let w = (width * 0.18).clamp(0.0, 0.25);
+        *out_l = (s * (1.0 + w)).clamp(-1.0, 1.0);
+        *out_r = (r_delayed * (1.0 - w)).clamp(-1.0, 1.0);
+    }
+
+    pub fn reset(&mut self) {
+        for v in &mut self.delay { *v = 0.0; }
     }
 }
 
@@ -240,7 +374,7 @@ pub fn process_wav(
     in_path: &PathBuf,
     out_path: &PathBuf,
     profile: &VoiceProfile,
-    config: crate::config::Config,
+    config: Config,
 ) -> Result<()> {
     let (mono, in_rate) = read_wav_mono(in_path)?;
     const WORK_RATE: u32 = 48000;
@@ -265,7 +399,6 @@ pub fn process_wav(
         processed.extend_from_slice(&out_hop);
         i += hop;
     }
-    // Pad to original length at work rate, then resample back to input rate.
     processed.resize(work.len(), 0.0);
     let mut back = Resampler::new(WORK_RATE, in_rate);
     let mut output = Vec::with_capacity(mono.len());
@@ -281,8 +414,96 @@ pub fn process_wav(
     Ok(())
 }
 
+/// Ring buffer plus latency/underrun accounting shared between the audio callbacks.
+struct AudioRing {
+    samples: VecDeque<f32>,
+    stamps: VecDeque<(u64, Instant)>,
+    channels: usize,
+    max_frames: usize,
+    frames_written: u64,
+    frames_read: u64,
+    frames_dropped: u64,
+    underruns: u64,
+}
+
+impl AudioRing {
+    fn new(channels: usize) -> Self {
+        let max_frames = 48000 * 2; // 2 s ceiling
+        let mut stamps = VecDeque::with_capacity(256);
+        stamps.push_back((0, Instant::now()));
+        Self {
+            samples: VecDeque::with_capacity(max_frames * channels),
+            stamps,
+            channels: channels.max(1),
+            max_frames,
+            frames_written: 0,
+            frames_read: 0,
+            frames_dropped: 0,
+            underruns: 0,
+        }
+    }
+
+    /// Record frames already pushed into `samples`: timestamp for latency
+    /// accounting, enforce the ring ceiling, and publish telemetry.
+    fn finish_write(&mut self, frames: usize, telemetry: &AudioTelemetry) {
+        // Pop before pushing so the preallocated timestamp deque never reallocates
+        // on the real-time input thread.
+        if self.stamps.len() >= 256 {
+            self.stamps.pop_front();
+        }
+        self.stamps.push_back((self.frames_written, Instant::now()));
+        self.frames_written += frames as u64;
+        telemetry.produced_frames.fetch_add(frames as u64, Ordering::Relaxed);
+        let max_samples = self.max_frames * self.channels;
+        while self.samples.len() > max_samples {
+            for _ in 0..self.channels { self.samples.pop_front(); }
+            self.frames_dropped += 1;
+        }
+        telemetry.buffered_frames.store(self.samples.len() / self.channels, Ordering::Relaxed);
+        telemetry.max_buffered_frames.store(self.max_frames, Ordering::Relaxed);
+    }
+
+    fn take(&mut self) -> f32 {
+        match self.samples.pop_front() {
+            Some(v) => v,
+            None => {
+                self.underruns += 1;
+                0.0
+            }
+        }
+    }
+
+    fn after_read(&mut self, frames: usize, telemetry: &AudioTelemetry) {
+        let read_index = self.frames_read + self.frames_dropped;
+        while let Some(&(idx, _)) = self.stamps.front() {
+            if idx < read_index { self.stamps.pop_front(); } else { break; }
+        }
+        let latency_us = self.stamps.front()
+            .map(|&(_, ts)| ts.elapsed().as_micros().min(u32::MAX as u128) as u32)
+            .unwrap_or(0);
+        self.frames_read += frames as u64;
+        telemetry.underruns.store(self.underruns, Ordering::Relaxed);
+        telemetry.latency_us.store(latency_us, Ordering::Relaxed);
+        telemetry.buffered_frames.store(self.samples.len() / self.channels, Ordering::Relaxed);
+    }
+}
+
+/// All per-stream scratch state for the input callback; allocated once before streaming.
+struct InputChain {
+    in_accum: Vec<f32>,
+    frame_buf: Vec<f32>,
+    hop_out: Vec<f32>,
+    scratch: Vec<f32>,
+    resampler: Resampler,
+    spatial: SpatialWidener,
+    target_frames: usize,
+    partial_sum: f32,
+    partial_ch: usize,
+    was_bypass: bool,
+}
+
 /// Run the live input->process->output loop.
-pub fn run_live(cli: Cli, cfg: crate::config::Config, processor: Arc<Mutex<Processor>>, state: Arc<SharedState>) -> Result<()> {
+pub fn run_live(cli: Cli, cfg: Config, processor: Arc<Mutex<Processor>>, state: Arc<SharedState>) -> Result<()> {
     let host = cpal::default_host();
     let in_dev = pick_input(&host, cfg.input.as_deref())?;
     let in_name = in_dev.name().unwrap_or_else(|_| "<unknown>".into());
@@ -303,72 +524,153 @@ pub fn run_live(cli: Cli, cfg: crate::config::Config, processor: Arc<Mutex<Proce
     eprintln!("[Microphone Utilities] input : {} ({} Hz, {} ch, {:?})", in_name, in_rate, in_channels, in_sup.sample_format());
     eprintln!("[Microphone Utilities] output: {} ({} Hz, {} ch, {:?})", out_name, out_rate, out_channels, out_sup.sample_format());
     if out_rate != in_rate {
-        eprintln!("[Microphone Utilities] NOTE: input/output sample rates differ ({} vs {}). Basic linear resampling will be used.", in_rate, out_rate);
+        eprintln!("[Microphone Utilities] NOTE: input/output sample rates differ ({} vs {}). Windowed-sinc resampling will be used.", in_rate, out_rate);
     }
     eprintln!("[Microphone Utilities] Tip: set --output to a virtual cable (e.g. 'CABLE Input' / VB-CABLE) and select that cable as your mic in apps.");
 
-    // Ring buffer between input and output callbacks.
-    let rb = Arc::new(Mutex::new(std::collections::VecDeque::<f32>::with_capacity(out_rate as usize)));
-    let rb_in = rb.clone();
-    let rb_out = rb.clone();
+    let ring = Arc::new(Mutex::new(AudioRing::new(out_channels)));
+    let ring_in = ring.clone();
+    let ring_out = ring.clone();
 
-    // Processing state owned by input side
+    let fft_len = processor.lock().fft_len();
+    let hop = processor.lock().hop();
+    // Jitter buffer target: ~50 ms of output audio (absorb callback phase
+    // mismatch; adaptive drift correction keeps occupancy near this level).
+    let target_frames = (out_rate as usize / 20).max(512);
+    // Size the resampled scratch for upsampling plus the ±3% drift servo margin
+    // so the audio callback never reallocates.
+    let scratch_cap = ((hop as f64) * (out_rate as f64 * 1.05 / in_rate as f64)).ceil() as usize
+        + SINC_TAPS * 2
+        + 16;
+    let mut chain = InputChain {
+        in_accum: Vec::with_capacity(fft_len + 1),
+        frame_buf: vec![0.0; fft_len],
+        hop_out: vec![0.0; hop],
+        scratch: Vec::with_capacity(scratch_cap),
+        resampler: Resampler::new(in_rate, out_rate),
+        spatial: SpatialWidener::new(out_rate, cfg.spatial_itd_us),
+        target_frames,
+        partial_sum: 0.0,
+        partial_ch: 0,
+        was_bypass: false,
+    };
+
     let proc = processor.clone();
     let st_in = state.clone();
-    let fft_len = proc.lock().fft_len();
-    let hop = proc.lock().hop();
-    let mut in_accum: Vec<f32> = Vec::with_capacity(fft_len * 2);
-    let mut frame_buf: Vec<f32> = vec![0.0; fft_len];
-    let mut hop_out: Vec<f32> = vec![0.0; hop];
-    let mut resampler = Resampler::new(in_rate, out_rate);
+    let make_err_fn = || {
+        let st = state.clone();
+        move |e: cpal::StreamError| {
+            eprintln!("[Microphone Utilities] stream error: {}", e);
+            // A dead/unplugged stream would otherwise leave the UI running with
+            // silent audio; treat it as a fatal error and shut down cleanly.
+            st.running.store(false, Ordering::SeqCst);
+        }
+    };
 
-    let err_fn = |e| eprintln!("[Microphone Utilities] stream error: {}", e);
-
-    // Input stream: capture -> mono -> process -> push stereo (or mono) samples at input rate into ring
+    // Input stream: capture -> mono -> process -> resample -> stereo -> ring.
+    // Each arm streams samples directly into `handle_input` with no conversion
+    // buffer allocation on the real-time thread.
+    let err_in = make_err_fn();
     let in_stream = match in_sup.sample_format() {
         cpal::SampleFormat::F32 => in_dev.build_input_stream(&in_cfg, move |data: &[f32], _| {
-            handle_input(data, in_channels, &mut in_accum, fft_len, hop, &mut frame_buf, &mut hop_out, &proc, &st_in, in_rate, out_channels, &rb_in, &mut resampler);
-        }, err_fn, None)?,
+            handle_input(data.iter().copied(), in_channels, fft_len, hop, &proc, &st_in, in_rate, out_channels, &ring_in, &mut chain);
+        }, err_in, None)?,
         cpal::SampleFormat::I16 => in_dev.build_input_stream(&in_cfg, move |data: &[i16], _| {
-            let tmp: Vec<f32> = data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
-            handle_input(&tmp, in_channels, &mut in_accum, fft_len, hop, &mut frame_buf, &mut hop_out, &proc, &st_in, in_rate, out_channels, &rb_in, &mut resampler);
-        }, err_fn, None)?,
+            handle_input(data.iter().map(|&s| s as f32 / 32768.0), in_channels, fft_len, hop, &proc, &st_in, in_rate, out_channels, &ring_in, &mut chain);
+        }, err_in, None)?,
         cpal::SampleFormat::U16 => in_dev.build_input_stream(&in_cfg, move |data: &[u16], _| {
-            let tmp: Vec<f32> = data.iter().map(|&s| (s as f32 / u16::MAX as f32) * 2.0 - 1.0).collect();
-            handle_input(&tmp, in_channels, &mut in_accum, fft_len, hop, &mut frame_buf, &mut hop_out, &proc, &st_in, in_rate, out_channels, &rb_in, &mut resampler);
-        }, err_fn, None)?,
+            handle_input(data.iter().map(|&s| s as f32 / 32768.0 - 1.0), in_channels, fft_len, hop, &proc, &st_in, in_rate, out_channels, &ring_in, &mut chain);
+        }, err_in, None)?,
         fmt => return Err(anyhow!("unsupported input sample format: {:?}", fmt)),
     };
 
     // Output stream: pop from ring buffer
+    let err_out = make_err_fn();
+    let tel_out = state.telemetry.clone();
     let out_stream = match out_sup.sample_format() {
         cpal::SampleFormat::F32 => out_dev.build_output_stream(&out_cfg, move |data: &mut [f32], _| {
-            fill_output_f32(data, &rb_out);
-        }, err_fn, None)?,
+            let mut g = ring_out.lock();
+            for s in data.iter_mut() { *s = g.take(); }
+            let frames = data.len() / g.channels;
+            tel_out.out_frames.fetch_add(frames as u64, Ordering::Relaxed);
+            g.after_read(frames, &tel_out);
+        }, err_out, None)?,
         cpal::SampleFormat::I16 => out_dev.build_output_stream(&out_cfg, move |data: &mut [i16], _| {
-            fill_output_i16(data, &rb_out);
-        }, err_fn, None)?,
+            let mut g = ring_out.lock();
+            for s in data.iter_mut() {
+                *s = (g.take().clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
+            }
+            let frames = data.len() / g.channels;
+            tel_out.out_frames.fetch_add(frames as u64, Ordering::Relaxed);
+            g.after_read(frames, &tel_out);
+        }, err_out, None)?,
         cpal::SampleFormat::U16 => out_dev.build_output_stream(&out_cfg, move |data: &mut [u16], _| {
-            fill_output_u16(data, &rb_out);
-        }, err_fn, None)?,
+            let mut g = ring_out.lock();
+            for s in data.iter_mut() {
+                *s = (((g.take().clamp(-1.0, 1.0) * 0.5) + 0.5) * u16::MAX as f32).round() as u16;
+            }
+            let frames = data.len() / g.channels;
+            tel_out.out_frames.fetch_add(frames as u64, Ordering::Relaxed);
+            g.after_read(frames, &tel_out);
+        }, err_out, None)?,
         fmt => return Err(anyhow!("unsupported output sample format: {:?}", fmt)),
     };
 
     in_stream.play()?;
+    // Pre-fill the ring so the first output callbacks don't underrun while the
+    // input stream is still spinning up.
+    let prefill_deadline = Instant::now() + Duration::from_millis(600);
+    while Instant::now() < prefill_deadline {
+        if ring.lock().samples.len() / out_channels >= target_frames {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
     out_stream.play()?;
 
-    // Status line
     let mut last_status = Instant::now();
+    let mut prev_in = state.telemetry.in_frames.load(Ordering::Relaxed);
+    let mut prev_out = state.telemetry.out_frames.load(Ordering::Relaxed);
+    let mut prev_status = last_status;
     while state.running.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(100));
         let interval = if cli.stats { Duration::from_secs(1) } else { Duration::from_secs(5) };
         if last_status.elapsed() >= interval {
-            let p = processor.lock();
+            // Snapshot under the lock, print after releasing it so the audio
+            // callback is never blocked on stderr I/O.
+            let (voice_prob, rms, pitch, gain, peak, frames, dsp_us) = {
+                let p = processor.lock();
+                (
+                    p.last_voice_prob,
+                    p.last_rms_dbfs,
+                    p.last_pitch,
+                    p.last_output_gain,
+                    p.last_peak,
+                    p.frames_processed,
+                    p.avg_processing_us,
+                )
+            };
+            let t = &state.telemetry;
+            let now = Instant::now();
+            let elapsed = now.duration_since(prev_status).as_secs_f64().max(1e-3);
+            let in_total = t.in_frames.load(Ordering::Relaxed);
+            let out_total = t.out_frames.load(Ordering::Relaxed);
+            let in_rate = (in_total - prev_in) as f64 / elapsed;
+            let out_rate = (out_total - prev_out) as f64 / elapsed;
+            prev_in = in_total;
+            prev_out = out_total;
+            prev_status = now;
             eprintln!(
-                "[Microphone Utilities] voice_prob={:.2} rms={:.1} dBFS pitch={:?} gain={:.2}x peak={:.1} dBFS frames={} dsp={:.1} us/frame bypass={}",
-                p.last_voice_prob, p.last_rms_dbfs, p.last_pitch.map(|x| x.round() as i32),
-                p.last_output_gain, crate::profile::linear_to_db(p.last_peak),
-                p.frames_processed, p.avg_processing_us, state.bypass.load(Ordering::Relaxed)
+                "[Microphone Utilities] voice_prob={:.2} rms={:.1} dBFS pitch={:?} gain={:.2}x peak={:.1} dBFS frames={} dsp={:.1} us/frame lat={:.0} ms buf={}/{} undrr={} in={:.0}/s out={:.0}/s bypass={}",
+                voice_prob, rms, pitch.map(|x| x.round() as i32),
+                gain, crate::profile::linear_to_db(peak),
+                frames, dsp_us,
+                t.latency_us.load(Ordering::Relaxed) as f32 / 1000.0,
+                t.buffered_frames.load(Ordering::Relaxed),
+                t.max_buffered_frames.load(Ordering::Relaxed),
+                t.underruns.load(Ordering::Relaxed),
+                in_rate, out_rate,
+                state.bypass.load(Ordering::Relaxed)
             );
             last_status = Instant::now();
         }
@@ -379,121 +681,101 @@ pub fn run_live(cli: Cli, cfg: crate::config::Config, processor: Arc<Mutex<Proce
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn handle_input(
-    data: &[f32],
+/// Stream interleaved input samples (already converted to f32) into mono
+/// frames, DSP hops, resampling, and the output ring. Performs no allocation:
+/// `in_accum` never grows past `fft_len` and `scratch` is pre-sized.
+fn handle_input<I: Iterator<Item = f32>>(
+    samples: I,
     in_channels: usize,
-    in_accum: &mut Vec<f32>,
     fft_len: usize,
     hop: usize,
-    frame_buf: &mut Vec<f32>,
-    hop_out: &mut Vec<f32>,
     proc: &Arc<Mutex<Processor>>,
     state: &Arc<SharedState>,
     in_rate: u32,
     out_channels: usize,
-    rb: &Arc<Mutex<std::collections::VecDeque<f32>>>,
-    resampler: &mut Resampler,
+    ring: &Arc<Mutex<AudioRing>>,
+    chain: &mut InputChain,
 ) {
-    // Mix to mono and accumulate
-    if in_channels <= 1 {
-        in_accum.extend_from_slice(data);
-    } else {
-        for frame in data.chunks(in_channels) {
-            let sum: f32 = frame.iter().copied().sum();
-            in_accum.push(sum / frame.len() as f32);
+    let ch = in_channels.max(1);
+    for s in samples {
+        chain.partial_sum += s;
+        chain.partial_ch += 1;
+        if chain.partial_ch < ch {
+            continue;
         }
-    }
+        let mono = chain.partial_sum / ch as f32;
+        chain.partial_sum = 0.0;
+        chain.partial_ch = 0;
+        state.telemetry.in_frames.fetch_add(1, Ordering::Relaxed);
+        chain.in_accum.push(mono);
 
-    let bypass = state.bypass.load(Ordering::Relaxed);
+        if chain.in_accum.len() == fft_len {
+            let bypass = state.bypass.load(Ordering::Relaxed);
+            if bypass != chain.was_bypass {
+                // Clear buffered overlap-add and smoothing state so the transition is click-free.
+                proc.lock().reset();
+                chain.resampler.reset();
+                chain.spatial.reset();
+                chain.was_bypass = bypass;
+            }
+            if bypass {
+                chain.hop_out.copy_from_slice(&chain.in_accum[..hop]);
+            } else {
+                chain.frame_buf.copy_from_slice(&chain.in_accum[..fft_len]);
+                proc.lock().process_frame(&chain.frame_buf, in_rate, &mut chain.hop_out);
+            }
 
-    while in_accum.len() >= fft_len {
-        // Copy frame
-        frame_buf.copy_from_slice(&in_accum[..fft_len]);
-
-        if bypass {
-            // Pass through the hop portion unprocessed (mono)
-            hop_out.copy_from_slice(&in_accum[..hop]);
-        } else {
-            let mut p = proc.lock();
-            p.process_frame(frame_buf, in_rate, hop_out);
+            let occupied = state.telemetry.buffered_frames.load(Ordering::Relaxed);
+            chain.resampler.set_drift_correction(occupied, chain.target_frames);
+            chain.scratch.clear();
+            chain.resampler.push(&chain.hop_out, &mut chain.scratch);
+            push_processed_to_rb(&chain.scratch, out_channels, ring, proc, &mut chain.spatial, bypass, &state.telemetry);
+            chain.in_accum.drain(..hop);
         }
-
-        // Push to ring buffer as stereo (with presence widening) or mono, with resampling
-        push_processed_to_rb(hop_out, out_channels, rb, resampler, proc, bypass);
-
-        // Advance by hop
-        in_accum.drain(..hop);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn push_processed_to_rb(
-    hop_out: &[f32],
+    produced: &[f32],
     out_channels: usize,
-    rb: &Arc<Mutex<std::collections::VecDeque<f32>>>,
-    resampler: &mut Resampler,
+    ring: &Arc<Mutex<AudioRing>>,
     proc: &Arc<Mutex<Processor>>,
+    spatial: &mut SpatialWidener,
     bypass: bool,
+    telemetry: &AudioTelemetry,
 ) {
-    let mut produced: Vec<f32> = Vec::with_capacity(hop_out.len() + 8);
-    resampler.push(hop_out, &mut produced);
-
-    // Stereo presence: slight decorrelation for "direct/front" feel.
-    let (presence, voice_prob) = if bypass {
-        (false, 0.0)
+    let (presence, presence_strength, voice_prob) = if bypass {
+        (false, 0.0, 0.0)
     } else {
         let p = proc.lock();
-        (p.config.presence, p.last_voice_prob)
+        (p.config.presence, p.config.presence_strength, p.last_voice_prob)
     };
 
-    let mut g = rb.lock();
-    for s in produced {
-        if out_channels >= 2 {
-            // Small Haas-like stereo widening: delay one side by 1 sample worth via simple phase offset
-            // and a tiny complementary EQ feel approximated by mixing. Keep it subtle and mono-safe.
-            let width = if presence { 0.08 * voice_prob } else { 0.0 };
-            let l = (s * (1.0 + width)).clamp(-1.0, 1.0);
-            let r = (s * (1.0 - width)).clamp(-1.0, 1.0);
-            g.push_back(l);
-            g.push_back(r);
-            // fill any extra channels
-            for _ in 2..out_channels {
-                g.push_back(s);
+    let mut g = ring.lock();
+    let max_samples = g.max_frames * g.channels;
+    for &s in produced {
+        // Evict before pushing so the preallocated VecDeque never grows on the
+        // real-time thread (even under sustained output backpressure).
+        if g.samples.len() + g.channels > max_samples {
+            for _ in 0..g.channels {
+                g.samples.pop_front();
             }
+            g.frames_dropped += 1;
+        }
+        if out_channels >= 2 {
+            let width = if presence { presence_strength * voice_prob } else { 0.0 };
+            let mut l = 0.0;
+            let mut r = 0.0;
+            spatial.process(s, width, &mut l, &mut r);
+            g.samples.push_back(l);
+            g.samples.push_back(r);
+            for _ in 2..out_channels { g.samples.push_back(s); }
         } else {
-            g.push_back(s);
+            g.samples.push_back(s);
         }
     }
-    // Prevent unbounded growth if output stalls
-    let max = 48000 * out_channels * 2;
-    while g.len() > max {
-        g.pop_front();
-    }
-}
-
-fn fill_output_f32(data: &mut [f32], rb: &Arc<Mutex<std::collections::VecDeque<f32>>>) {
-    let mut g = rb.lock();
-    for s in data.iter_mut() {
-        *s = g.pop_front().unwrap_or(0.0);
-    }
-}
-
-fn fill_output_i16(data: &mut [i16], rb: &Arc<Mutex<std::collections::VecDeque<f32>>>) {
-    let mut g = rb.lock();
-    for s in data.iter_mut() {
-        let v = g.pop_front().unwrap_or(0.0);
-        *s = (v.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-    }
-}
-
-fn fill_output_u16(data: &mut [u16], rb: &Arc<Mutex<std::collections::VecDeque<f32>>>) {
-    let mut g = rb.lock();
-    for s in data.iter_mut() {
-        let v = g.pop_front().unwrap_or(0.0);
-        let u = ((v.clamp(-1.0, 1.0) * 0.5) + 0.5) * u16::MAX as f32;
-        *s = u as u16;
-    }
+    // One output frame per input sample (across all output channels).
+    g.finish_write(produced.len(), telemetry);
 }
 
 #[cfg(test)]
@@ -508,9 +790,11 @@ mod tests {
         for chunk in input.chunks(256) {
             r.push(chunk, &mut out);
         }
-        assert_eq!(out.len(), input.len());
-        for (a, b) in input.iter().zip(out.iter()) {
-            assert!((a - b).abs() < 1e-6);
+        // The windowed-sinc interpolator needs SINC_HALF look-ahead samples, but
+        // output sample k still aligns with input sample k.
+        assert_eq!(out.len(), input.len() - SINC_HALF + 1);
+        for (i, (a, b)) in input.iter().zip(out.iter()).enumerate() {
+            assert!((a - b).abs() < 1e-5, "sample {}: {} vs {}", i, a, b);
         }
     }
 
@@ -518,11 +802,62 @@ mod tests {
     fn resampler_changes_rate_without_drift() {
         let mut r = Resampler::new(48000, 44100);
         let mut out = Vec::new();
-        let input = vec![0.5f32; 48000 * 2]; // 2 seconds @ 48k -> ~88200 @ 44.1k
+        let input = vec![0.5f32; 48000 * 2]; // 2 s @ 48k -> ~88200 @ 44.1k
         for chunk in input.chunks(256) {
             r.push(chunk, &mut out);
         }
         assert!(out.len() > 87000 && out.len() < 89000, "got {} output samples", out.len());
-        assert!(out.iter().all(|&s| (s - 0.5).abs() < 1e-5));
+        assert!(out.iter().all(|&s| (s - 0.5).abs() < 1e-4));
+    }
+
+    #[test]
+    fn resampler_is_chunk_size_invariant() {
+        let n = 48000;
+        let input: Vec<f32> = (0..n)
+            .map(|i| 0.4 * (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / 48000.0).sin())
+            .collect();
+        let mut a = Vec::new();
+        let mut r1 = Resampler::new(48000, 44100);
+        for chunk in input.chunks(37) { r1.push(chunk, &mut a); }
+        let mut b = Vec::new();
+        let mut r2 = Resampler::new(48000, 44100);
+        for chunk in input.chunks(1024) { r2.push(chunk, &mut b); }
+        assert_eq!(a.len(), b.len());
+        let common = a.len().min(b.len());
+        // Skip startup transient (first SINC_TAPS samples).
+        for i in SINC_TAPS..common.saturating_sub(SINC_TAPS) {
+            assert!((a[i] - b[i]).abs() < 1e-5, "chunk boundary mismatch at {}: {} vs {}", i, a[i], b[i]);
+        }
+    }
+
+    #[test]
+    fn drift_correction_moves_in_the_right_direction() {
+        // Too full => larger step => fewer output frames; too empty => more.
+        let produce = |occ: usize| {
+            let mut r = Resampler::new(44100, 48000);
+            r.set_drift_correction(occ, 2400);
+            let mut out = Vec::new();
+            for _ in 0..20 {
+                r.push(&vec![0.0f32; 441], &mut out);
+            }
+            out.len()
+        };
+        assert!(produce(4800) < produce(1200), "expected fuller buffer to produce fewer frames");
+    }
+
+    #[test]
+    fn spatial_widener_preserves_mono_compatibility() {
+        let mut sp = SpatialWidener::new(48000, 20.0);
+        let mut sum_diff = 0.0f32;
+        let mut max_ild = 0.0f32;
+        for i in 0..1000 {
+            let s = 0.5 * (2.0 * std::f32::consts::PI * 300.0 * i as f32 / 48000.0).sin();
+            let (mut l, mut r) = (0.0, 0.0);
+            sp.process(s, 1.0, &mut l, &mut r);
+            sum_diff = sum_diff.max((l + r - 2.0 * s).abs());
+            max_ild = max_ild.max((l - r).abs());
+        }
+        assert!(sum_diff < 0.06, "mono sum drift {:.4}", sum_diff);
+        assert!(max_ild > 0.01, "expected stereo widening, got {:.4}", max_ild);
     }
 }

@@ -24,11 +24,18 @@ toml = "0.8"
 directories = "5"
 ctrlc = "3"
 hound = "3.5"
+rand = "0.8"
+crossterm = "0.28"
 
 # Optional tray deps
 tray-icon = { version = "0.19", optional = true }
 winit = { version = "0.30", optional = true }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+# Used only by the `--daemon` detach path to launch with an explicit inherited
+# handle list (so the child never holds the caller's stdout/stderr pipes open).
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
 
 [profile.release]
 opt-level = 3

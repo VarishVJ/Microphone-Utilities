@@ -5,6 +5,7 @@ use crossbeam_channel::Sender;
 use parking_lot::Mutex;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use winit::application::ApplicationHandler;
@@ -21,10 +22,15 @@ struct TrayApp {
     state: Arc<SharedState>,
     tx: Sender<ControlMsg>,
     _config_path: PathBuf,
+    processor: Arc<Mutex<Processor>>,
     bypass_item: CheckMenuItem,
     auto_level_item: CheckMenuItem,
     presence_item: CheckMenuItem,
     gain_db: f32,
+    last_bypass: bool,
+    last_auto_level: bool,
+    last_presence: bool,
+    last_gain_db: f32,
     _tray_icon: TrayIcon,
 }
 
@@ -40,9 +46,40 @@ impl ApplicationHandler<UserEvent> for TrayApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        event_loop.set_control_flow(ControlFlow::Poll);
+        // Wake periodically to mirror IPC/settings changes into the menu and to
+        // notice shutdown; no need to spin at 100% CPU with ControlFlow::Poll.
+        event_loop.set_control_flow(ControlFlow::WaitUntil(
+            Instant::now() + Duration::from_millis(200),
+        ));
         if !self.state.running.load(std::sync::atomic::Ordering::SeqCst) {
             event_loop.exit();
+            return;
+        }
+        // Reflect IPC/settings-driven changes in the menu.
+        let (bypass, auto_level, presence, gain_db) = {
+            let p = self.processor.lock();
+            (
+                self.state.bypass.load(std::sync::atomic::Ordering::SeqCst),
+                p.config.auto_level,
+                p.config.presence,
+                p.config.gain_db,
+            )
+        };
+        if bypass != self.last_bypass {
+            self.bypass_item.set_checked(bypass);
+            self.last_bypass = bypass;
+        }
+        if auto_level != self.last_auto_level {
+            self.auto_level_item.set_checked(auto_level);
+            self.last_auto_level = auto_level;
+        }
+        if presence != self.last_presence {
+            self.presence_item.set_checked(presence);
+            self.last_presence = presence;
+        }
+        if gain_db != self.last_gain_db {
+            self.gain_db = gain_db;
+            self.last_gain_db = gain_db;
         }
     }
 
@@ -59,7 +96,8 @@ impl ApplicationHandler<UserEvent> for TrayApp {
                     }
                     "gain_up" | "gain_down" => {
                         let delta = if id == "gain_up" { 3.0 } else { -3.0 };
-                        self.gain_db = (self.gain_db + delta).clamp(-60.0, 60.0);
+                        // Match the clamp used by CLI/config/IPC.
+                        self.gain_db = (self.gain_db + delta).clamp(-120.0, 120.0);
                         control = Some(ControlMsg::SetGainDb(self.gain_db));
                     }
                     "label_me" => control = Some(ControlMsg::LabelMe),
@@ -135,14 +173,22 @@ pub fn run_tray(
         .with_icon(make_icon()?)
         .build()?;
 
+    let last_bypass = state.bypass.load(std::sync::atomic::Ordering::SeqCst);
+    let last_auto_level = auto_level_item.is_checked();
+    let last_presence = presence_item.is_checked();
     let mut app = TrayApp {
         state,
         tx,
+        processor,
         _config_path: config_path,
         bypass_item,
         auto_level_item,
         presence_item,
         gain_db,
+        last_bypass,
+        last_auto_level,
+        last_presence,
+        last_gain_db: gain_db,
         _tray_icon: tray_icon,
     };
     event_loop.run_app(&mut app)?;
