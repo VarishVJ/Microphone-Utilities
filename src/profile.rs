@@ -47,7 +47,55 @@ impl VoiceProfile {
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read profile {}", path.display()))?;
-        let p: Self = toml::from_str(&text).context("failed to parse profile TOML")?;
+        Self::from_toml(&text, path)
+    }
+
+    /// Load a profile if present; only a missing file yields a fresh default.
+    /// A corrupt/unreadable profile is an error so callers never silently
+    /// overwrite the user's trained profile with an empty one.
+    pub fn load_or_default(path: &Path) -> Result<Self> {
+        match std::fs::metadata(path) {
+            Ok(_) => Self::load(path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("failed to read profile {}", path.display())),
+        }
+    }
+
+    fn from_toml(text: &str, path: &Path) -> Result<Self> {
+        let mut p: Self = toml::from_str(text)
+            .with_context(|| format!("failed to parse profile {}", path.display()))?;
+        if p.me_mean.len() != FEATURE_BINS || p.not_me_mean.len() != FEATURE_BINS {
+            return Err(anyhow!(
+                "profile {} has invalid feature vector size (me={}, not_me={}, expected {})",
+                path.display(),
+                p.me_mean.len(),
+                p.not_me_mean.len(),
+                FEATURE_BINS
+            ));
+        }
+        if p.me_mean.iter().chain(p.not_me_mean.iter()).any(|v| !v.is_finite()) {
+            return Err(anyhow!(
+                "profile {} contains non-finite feature values",
+                path.display()
+            ));
+        }
+        // Repair legacy/partial pitch metadata rather than letting NaN or an
+        // inverted range leak into the out-of-range pitch gate.
+        if p.me_pitch_n > 0
+            && (!p.me_pitch_mean.is_finite() || !p.me_pitch_m2.is_finite() || p.me_pitch_m2 < 0.0)
+        {
+            p.me_pitch_mean = 0.0;
+            p.me_pitch_m2 = 0.0;
+            p.me_pitch_n = 0;
+        }
+        if !p.me_pitch_min.is_finite()
+            || !p.me_pitch_max.is_finite()
+            || p.me_pitch_min <= 0.0
+            || p.me_pitch_max <= p.me_pitch_min
+        {
+            p.me_pitch_min = 85.0;
+            p.me_pitch_max = 320.0;
+        }
         Ok(p)
     }
 
@@ -194,18 +242,29 @@ pub fn read_wav_mono(path: &Path) -> Result<(Vec<f32>, u32)> {
     let spec = reader.spec();
     let channels = spec.channels.max(1) as usize;
     let sample_rate = spec.sample_rate;
-    let samples: Vec<f32> = match spec.sample_format {
-        hound::SampleFormat::Float => reader.samples::<f32>().filter_map(|s| s.ok()).collect(),
+    let mut samples: Vec<f32> = Vec::new();
+    match spec.sample_format {
+        hound::SampleFormat::Float => {
+            for s in reader.samples::<f32>() {
+                samples.push(s.with_context(|| format!("failed to decode WAV sample in {}", path.display()))?);
+            }
+        }
         hound::SampleFormat::Int if spec.bits_per_sample <= 8 => {
             // 8-bit PCM WAV is unsigned 0..255 on disk; hound already converts it
             // to signed-centered -128..127, so dividing by 128 centers it at 0.
-            reader.samples::<i32>().filter_map(|s| s.ok()).map(|s| s as f32 / 128.0).collect()
+            for s in reader.samples::<i32>() {
+                let s = s.with_context(|| format!("failed to decode WAV sample in {}", path.display()))?;
+                samples.push(s as f32 / 128.0);
+            }
         }
         hound::SampleFormat::Int => {
             let max = (1i64 << (spec.bits_per_sample.saturating_sub(1))) as f32;
-            reader.samples::<i32>().filter_map(|s| s.ok()).map(|s| s as f32 / max).collect()
+            for s in reader.samples::<i32>() {
+                let s = s.with_context(|| format!("failed to decode WAV sample in {}", path.display()))?;
+                samples.push(s as f32 / max);
+            }
         }
-    };
+    }
     if samples.is_empty() {
         return Err(anyhow!("WAV contains no samples: {}", path.display()));
     }
@@ -228,7 +287,7 @@ pub fn write_wav_mono(path: &Path, sample_rate: u32, samples: &[f32]) -> Result<
     let mut writer = hound::WavWriter::create(path, spec)
         .with_context(|| format!("failed to create WAV {}", path.display()))?;
     for &s in samples {
-        let v = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+        let v = (s.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
         writer.write_sample(v)?;
     }
     writer.finalize()?;
@@ -450,6 +509,31 @@ mod tests {
         assert!((samples[2] - 0.0).abs() < 0.01);
         assert!((samples[3] - 0.5).abs() < 0.01);
         assert!((samples[4] - 0.9921875).abs() < 0.01);
+    }
+
+    #[test]
+    fn load_or_default_handles_missing_and_corrupt_profiles() {
+        let dir = std::env::temp_dir().join(format!("mu_profile_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.toml");
+        assert!(VoiceProfile::load_or_default(&missing).unwrap().me_count == 0);
+
+        let corrupt = dir.join("corrupt.toml");
+        std::fs::write(&corrupt, "me_mean = [1.0, 2.0\n").unwrap();
+        assert!(VoiceProfile::load_or_default(&corrupt).is_err());
+        assert!(VoiceProfile::load(&corrupt).is_err());
+
+        let wrong_len = dir.join("wrong_len.toml");
+        std::fs::write(&wrong_len, "me_mean = [0.0]\nnot_me_mean = [0.0]\n").unwrap();
+        assert!(VoiceProfile::load_or_default(&wrong_len).is_err());
+
+        let nan = dir.join("nan.toml");
+        let mut bad = VoiceProfile::default();
+        bad.me_mean[0] = f32::NAN;
+        std::fs::write(&nan, toml::to_string(&bad).unwrap()).unwrap();
+        assert!(VoiceProfile::load_or_default(&nan).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

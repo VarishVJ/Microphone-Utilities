@@ -213,15 +213,21 @@ impl Processor {
         self.smoothed_gain += ga * (target_gain - self.smoothed_gain);
 
         // Auto-level (AGC): only update when voice is present; hold otherwise to avoid
-        // lifting the noise floor during pauses.
+        // lifting the noise floor during pauses. When AGC is disabled, reset its
+        // gain so a previously learned boost does not keep applying silently.
         let mut frame_gain = self.smoothed_gain;
-        if self.config.auto_level && p > 0.45 && rms > 1e-6 {
-            let target_rms = db_to_linear(self.config.target_dbfs);
-            let desired = (target_rms / rms).clamp(0.05, db_to_linear(self.config.max_agc_gain_db));
-            let agc_a = if desired < self.agc_gain { 0.03 } else { 0.005 }; // fast down, slow up
-            self.agc_gain += agc_a * (desired - self.agc_gain);
+        if self.config.auto_level {
+            if p > 0.45 && rms > 1e-6 {
+                let target_rms = db_to_linear(self.config.target_dbfs);
+                let max_gain = db_to_linear(self.config.max_agc_gain_db).max(0.05);
+                let desired = (target_rms / rms).clamp(0.05, max_gain);
+                let agc_a = if desired < self.agc_gain { 0.03 } else { 0.005 }; // fast down, slow up
+                self.agc_gain += agc_a * (desired - self.agc_gain);
+            }
+            frame_gain *= self.agc_gain;
+        } else {
+            self.agc_gain = 1.0;
         }
-        frame_gain *= self.agc_gain;
         self.last_output_gain = frame_gain * db_to_linear(self.config.gain_db);
 
         // Manual gain
@@ -422,6 +428,38 @@ mod tests {
         proc.process_frame(&frame, 48000, &mut out);
         // RMS of a 0.5-amplitude sine is 0.5/sqrt(2) => ~-9.03 dBFS.
         assert!((proc.last_rms_dbfs + 9.03).abs() < 0.2, "rms_dbfs={}", proc.last_rms_dbfs);
+    }
+
+    #[test]
+    fn disabling_agc_resets_its_gain() {
+        let mut proc = Processor::new(
+            Config {
+                isolation: 0.0,
+                auto_level: true,
+                presence: false,
+                target_dbfs: -12.0,
+                ..Config::default()
+            },
+            VoiceProfile::default(),
+        );
+        let quiet = sine(220.0, 48000, proc.fft_len(), 0.02);
+        let mut out = vec![0.0f32; proc.hop()];
+        // Let AGC ramp up toward the target on a quiet tone.
+        for _ in 0..200 {
+            proc.process_frame(&quiet, 48000, &mut out);
+        }
+        assert!(proc.agc_gain > 1.5, "AGC should have boosted, got {:.2}", proc.agc_gain);
+
+        proc.config.auto_level = false;
+        proc.process_frame(&quiet, 48000, &mut out);
+        assert_eq!(proc.agc_gain, 1.0, "AGC gain must reset when disabled");
+        // With AGC off and unity smoothed gain, output stays near the input level
+        // (after the OLA warm-up) instead of keeping the old boost.
+        for _ in 0..40 {
+            proc.process_frame(&quiet, 48000, &mut out);
+        }
+        let peak = out.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(peak < 0.05, "old AGC boost leaked into disabled output: peak={}", peak);
     }
 
     #[test]

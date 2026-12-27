@@ -6,7 +6,7 @@ The goal: **only your voice gets through** — even when parents, roommates, or 
 
 Choose between a **plain background process** (lowest overhead, no UI) or an optional **system-tray mode** with a menu for quick controls. A terminal calibration HUD, daemon detach, and per-user logon auto-start are included.
 
-> **Honest expectations:** This is v0.1 built with lightweight DSP + an enrolled acoustic profile, **not** a neural source-separation model. It can strongly suppress voices that don't match your enrolled pitch/spectral signature and environmental noise, but a single mic physically capturing overlapping speech cannot be separated perfectly. See [TODO](#todo-and-notes-for-future-agents) for the planned ML upgrade path.
+> **Honest expectations:** This is v0.1 built with lightweight DSP + an enrolled acoustic profile, **not** a neural source-separation model. It can strongly suppress voices that don't match your enrolled pitch/spectral signature and environmental noise, but a single mic physically capturing overlapping speech cannot be separated perfectly. See [TODO.md](TODO.md) for the planned ML upgrade path and [AGENTS.md](AGENTS.md) for architecture and maintainer notes.
 
 ## Features
 
@@ -19,7 +19,7 @@ Choose between a **plain background process** (lowest overhead, no UI) or an opt
 - **Robust live audio path** — windowed-sinc resampler with continuous phase, PI drift correction for mismatched capture/playback clocks, jitter-buffer prefill, latency/underrun telemetry, and zero-allocation real-time callbacks.
 - **Persistent settings + hot reload** — `settings.toml` next to `profile.toml` stores gain, AGC target, isolation, presence, limiter ceiling, and device names. Editing DSP fields while running takes effect immediately; live changes are saved back one field at a time.
 - **Authenticated localhost IPC** — `send` commands are gated by a per-run random token stored beside the profile (`ipc.token`); override with `--token` or `MU_IPC_TOKEN`.
-- **Background friendly** — `--daemon` detaches cleanly (`CreateProcessW` with an explicit handle list, so shells/pipes don't hang), and `--install-autostart` / `--uninstall-autostart` manage a per-user HKCU Run entry with no admin rights.
+- **Background friendly** — `--daemon` detaches cleanly (`CreateProcessW` with an explicit handle list, so shells/pipes don't hang), `--log-file <PATH>` captures daemon stdout/stderr with 5 MB rotation to `<path>.old`, and `--install-autostart` / `--uninstall-autostart` manage a per-user HKCU Run entry with no admin rights. A single-instance guard prevents two live processors from competing for the mic, and profile-editing commands refuse to overwrite a running instance's profile.
 - **Offline WAV processing** — `process in.wav out.wav` runs the exact same DSP pipeline without audio hardware; handy for testing and batch cleanup.
 - **Two run modes** — `--mode background` (default, no GUI, smallest footprint) and `--mode tray` (requires `--features tray`).
 - **Low CPU** — optimized Rust release build, 1024-point real FFT per 256-sample hop with 4x pitch decimation and zero audio-thread allocations; DSP costs roughly 20–50 µs per frame on typical hardware (~0.5–1% of one core), no Python runtime, no model inference.
@@ -69,7 +69,7 @@ rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
 cargo +stable-x86_64-pc-windows-gnu build --release --features tray
 ```
 
-The binary is at `target\release\microphone-utilities.exe`. Omit `--features tray` if you only want the lean background process. Run `cargo test` for the unit test suite (20 tests; `--features tray` also passes).
+The binary is at `target\release\microphone-utilities.exe`. Omit `--features tray` if you only want the lean background process. Run `cargo test` for the unit test suite (23 tests; `--features tray` also passes).
 
 ### 2. Enroll your voice
 
@@ -134,6 +134,9 @@ microphone-utilities --mode tray --output "CABLE Input"
 # Detach into a clean background process and return to the shell immediately:
 microphone-utilities --daemon --output "CABLE Input"
 
+# Same, with daemon logs appended to a file (rotated to <path>.old above 5 MB):
+microphone-utilities --daemon --log-file "%LOCALAPPDATA%\Microphone Utilities\daemon.log" --output "CABLE Input"
+
 # Save current settings as defaults for future runs:
 microphone-utilities --gain-db 6 --output "CABLE Input" --save-settings
 
@@ -171,6 +174,7 @@ Global options may appear before or after the subcommand.
 | `--stats` | Print DSP/CPU/latency telemetry every 1 s instead of 5 s |
 | `--save-settings` | Persist effective settings (including CLI overrides) to `settings.toml` |
 | `--daemon` | Detach into a clean background process and return immediately (Windows) |
+| `--log-file <path>` | Append daemon stdout/stderr to this file with 5 MB rotation to `<path>.old` (only with `--daemon`; ignored in foreground) |
 | `--install-autostart` / `--uninstall-autostart` | Add/remove the per-user HKCU Run logon entry |
 | `--token <token>` | IPC auth token override for `send` (else `MU_IPC_TOKEN`, else `ipc.token`) |
 | `--profile <path>` | Custom profile TOML path (settings/token live in the same folder) |
@@ -230,14 +234,16 @@ microphone-utilities send quit
 `status` returns one line, e.g.:
 
 ```text
-bypass=false voice_prob=0.00 rms_dbfs=-42.1 gain_db=6.0 target_dbfs=-16.0 auto_level=true isolation=0.92 presence=true frames=589 dsp_us=25.0 lat_ms=52 buf=2656/96000 underruns=0
+bypass=false voice_prob=0.00 rms_dbfs=-42.1 gain_db=6.0 target_dbfs=-16.0 auto_level=true isolation=0.92 presence=true frames=589 dsp_us=25.0 lat_ms=52 buf=2656/96000 peak_buf=2740 underruns=0
 ```
 
-Wrong tokens return `TCP authentication failed` (`auth failed` from the server); `status` and `send` use a simple `auth <token>` → `ok` → command → response protocol. The token file is removed when the process exits.
+Wrong tokens return `TCP authentication failed` (`auth failed` from the server); `status` and `send` use a simple `auth <token>` → `ok` → command → response protocol. The token file is removed when the process exits. `buf=used/capacity` shows current ring occupancy against the fixed 2 s capacity, while `peak_buf` tracks the observed high-water occupancy (useful for tuning jitter-buffer health).
+
+A second live instance fails immediately (`Microphone Utilities is already running`) instead of competing for devices; `enroll`, `label`, and `calibrate` also refuse to run while a live instance is active (use `send me` / `send not-me` to label live). Corrupt or wrong-sized profile files are reported as errors instead of being silently replaced with defaults.
 
 ## How the current pipeline works
 
-1. `cpal` captures input, decodes `f32`/`i16`/`u16` consistently, mixes to mono, and feeds 1024-sample Hann-windowed frames with a 256-sample hop. Buffers and scratch state are preallocated once; callbacks do not allocate.
+1. `cpal` captures input, decodes `f32`/`f64`/`i16`/`i32`/`u16`/`u32` consistently, mixes to mono, and feeds 1024-sample Hann-windowed frames with a 256-sample hop. Buffers and scratch state are preallocated once; callbacks do not allocate. Output falls back to a mono device if no stereo configuration exists (stereo widening disabled).
 2. Raw (unwindowed) frame RMS drives VAD/AGC/telemetry. `realfft` computes magnitudes → 64 log-spaced bands → z-scored feature vector (identical for live, enrollment, offline labeling, and offline processing).
 3. Energy-normalized autocorrelation with parabolic interpolation estimates fundamental pitch (60–500 Hz) every 4th frame.
 4. `VoiceProfile::score` blends cosine similarity against enrolled `me` / `not-me` means with an out-of-range pitch gate.
@@ -251,14 +257,14 @@ GNU General Public License v3.0 (or any later version). See [LICENSE](LICENSE).
 
 ---
 
-## TODO (and notes for future agents)
+## TODO
 
-See [TODO.md](TODO.md) for the full tracking board. Summary of what remains:
+See [TODO.md](TODO.md) for the full tracking board and [AGENTS.md](AGENTS.md) for architecture, invariants, and agent/maintainer notes. Summary of what remains:
 
 - [ ] **Neural speaker isolation (optional `--ml` feature):** quantized ONNX speaker embedding + mask estimator via `ort`, with automatic fallback to the DSP path.
 - [ ] **Audio-quality upgrades:** acoustic echo cancellation, per-band adaptive noise floor, spectral-flux transient suppression, Silero VAD option, WASAPI loopback `not-me` reference, latency presets (`--latency-ms`), true-peak lookahead limiter, live device hot-swap without restart.
-- [ ] **Controls & packaging:** GUI calibration wizard (`egui`), multi-profile switching, diagnostics recorder, rotating log file for `--daemon` (detached stdio is NUL), single-instance guard, hidden VBS/shortcut autostart wrapper to avoid the brief logon console flash, profile export/import + schema migration, MSI/winget/Scoop packaging, macOS/Linux verification, localization/accessibility.
-- [ ] **Security, reliability & benchmarks:** Windows named-pipe IPC with user DACL, configurable FFT/hop sizes, true high-water-mark buffer telemetry, speech-fixture benchmark harness (SI-SDR / PESQ / STOI).
+- [ ] **Controls & packaging:** GUI calibration wizard (`egui`), multi-profile switching, diagnostics recorder, hidden VBS/shortcut autostart wrapper to avoid the brief logon console flash, profile export/import + schema migration, MSI/winget/Scoop packaging, macOS/Linux verification, localization/accessibility.
+- [ ] **Security, reliability & benchmarks:** Windows named-pipe IPC with user DACL, configurable FFT/hop sizes, speech-fixture benchmark harness (SI-SDR / PESQ / STOI).
 
 ### Completed (v0.1)
 
@@ -273,52 +279,10 @@ See [TODO.md](TODO.md) for the full tracking board. Summary of what remains:
 - [x] Terminal calibration HUD (`calibrate`) with `m`/`n`/`s`/`q` and Ctrl+C.
 - [x] `settings.toml` persistence, atomic writes, sanitize/clamp on load/hot-reload, CLI overrides, live one-field persistence, offline `process`, and `--stats` telemetry.
 - [x] Authenticated localhost IPC (per-run token, constant-time compare, clean thread shutdown/token removal, non-finite rejection).
-- [x] Per-user HKCU Run auto-start (`--install-autostart` / `--uninstall-autostart`) + `CreateProcessW` handle-list `--daemon` detach.
-- [x] Unit test suite (20 tests covering pitch, features, profile scoring, unity gain, limiter, raw RMS, isolation gate, windowed-sinc resampler/chunk invariance, drift servo, spatial mono compatibility, 8-bit/16-bit/float WAV, config sanitize, IPC parse/token, Windows arg quoting).
+- [x] Per-user HKCU Run auto-start (`--install-autostart` / `--uninstall-autostart`) + `CreateProcessW` handle-list `--daemon` detach + `--log-file` append logging with 5 MB `<path>.old` rotation.
+- [x] Single-instance named-mutex guard (live processor + profile-writing commands), true high-water ring telemetry (`peak_buf`), AGC gain reset when auto-level is disabled, profile corruption validation (`load_or_default`), mono output fallback, `i32`/`u32`/`f64` live formats, and WAV decode error propagation.
+- [x] Unit test suite (23 tests covering pitch, features, profile scoring/corruption handling, unity gain, limiter, raw RMS, AGC disable reset, isolation gate, windowed-sinc resampler/chunk invariance, drift servo, spatial mono compatibility, 8-bit/16-bit/float WAV, config sanitize, IPC parse/token, Windows arg quoting, single-instance mutex).
 
-### Notes for future agents
+### Agent notes
 
-**Architecture (start here):**
-- `src/main.rs` — clap CLI (global options + subcommands), `resolve_config`, `SharedState`/`AudioTelemetry`, `ControlMsg`, `run_processor`, `run_control_loop` (with settings hot-reload), `handle_live_label`, thread orchestration/joins.
-- `src/config.rs` — `Config` (`#[serde(default)]`, DSP params + optional device substrings), `Config::load`/`sanitize`/`save`/`apply_cli`, `write_atomic`, `settings_path`, `ipc_token_path`, `resolve_profile_path` (`directories` → `%APPDATA%\Microphone Utilities\Microphone Utilities\config\profile.toml`).
-- `src/profile.rs` — `VoiceProfile` (serde TOML, atomic save), `FEATURE_BINS = 64`, `compute_features_from_spectrum`, `detect_pitch`, `score`, `learn_from_wav`, `read_wav_mono`/`write_wav_mono`, tests.
-- `src/dsp.rs` — `Processor`: 1024-pt `realfft` FFT, 256 hop, Hann + exact COLA OLA, raw RMS, noise EMA, flatness penalty, VAD, profile scoring, smoothed gain, AGC hold, high-pass + presence shelf, soft limiter, telemetry, `reset`, `mark_last_as_me/not_me` (bool), `learn_frame`, tests.
-- `src/audio.rs` — `cpal` device selection/format conversion, `open_capture`/`push_capture`, `enroll`, windowed-sinc `Resampler` + drift PI servo, `SpatialWidener`, `AudioRing` telemetry, `process_wav`, `run_live`, `InputChain`, zero-alloc `handle_input`, `push_processed_to_rb`, tests.
-- `src/ipc.rs` — localhost TCP control server (`127.0.0.1:47891`), per-run token file + `auth` handshake, `parse_command`, `send_command`, `start_server` → `Option<JoinHandle<()>>`, tests.
-- `src/autostart.rs` — HKCU Run install/uninstall via `reg`, Windows `quote_arg`/`launch_command`, `--daemon` `CreateProcessW` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` detach, tests.
-- `src/calibrate.rs` — crossterm raw-mode calibration HUD with profile save on `s`/quit.
-- `src/tray.rs` — optional (`--features tray`) `tray-icon` 0.19 + `winit` 0.30 `ApplicationHandler` menu; forwards all actions through `ControlMsg`.
-
-**Invariants & conventions:**
-- Keep `--mode background` free of GUI dependencies; tray stays behind the `tray` Cargo feature. `--mode background` is the default and must not link tray crates.
-- Preserve GPL-3.0-or-later licensing (`Cargo.toml` `license`, `LICENSE` file, README notice).
-- Profile TOML schema must stay backward-compatible (`version = 1`); migrate in `VoiceProfile::load` if the feature vector changes. `Config` uses `#[serde(default)]` so new fields can be added safely; add new numeric fields to `Config::sanitize`.
-- Any new ML dependency must be optional behind a feature so default builds stay small and fast.
-- `process`, `label`, `enroll`, and live processing must share `Processor::learn_frame` / `process_frame` so features never drift. Never reintroduce a separate offline DFT path.
-- Audio callbacks must not allocate, lock long, or perform I/O; all control messages go through `ControlMsg` and `run_control_loop`. `Processor` is locked only for `process_frame`/short config reads; profile clone + disk write happen after releasing the lock.
-- `SharedState.running` is the single shutdown flag; CPAL error callbacks set it false, and every loop (audio status, control, IPC accept, tray wait) observes it. Main joins the IPC thread (removing the token) and, in tray mode, the control thread.
-- Tray `about_to_wait` uses `WaitUntil(200 ms)` to mirror state and notice shutdown — do not switch back to `Poll`.
-- Settings live edits persist only the changed field atomically; CLI overrides stay run-scoped unless `--save-settings`. Hot-reload ignores invalid TOML and sanitizes valid TOML; device changes require restart.
-- IPC protocol: client sends `auth <token>\n`, server replies `ok\n` only on a constant-time match, then one command → one response line. Accepted sockets must call `set_nonblocking(false)` (Windows inheritance quirk). Token precedence: `--token` > `MU_IPC_TOKEN` > `ipc.token`.
-- Auto-start uses HKCU Run (no admin; Task Scheduler root folder hits Access Denied and `/TR` has a 261-char limit). Installed command always appends `--daemon`; daemon detach must use `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (plain `Command` inherits caller stdout pipes and hangs shells). Daemon stdio is NUL, so logs are currently invisible (see TODO).
-- DSP invariants: RMS is unwindowed; AGC holds when `voice_prob <= 0.45`; limiter is the last stage per hop; resampler outputs anchor to absolute input sample coordinates with 16-sample lookahead and PI drift correction called once per hop using ring occupancy; `InputChain::scratch` capacity assumes up-to-1.05x upsampling + `SINC_TAPS*2 + 16`; shrinking it risks audio-thread reallocations.
-- Sample conversions: live `i16` → `/32768.0`, `u16` → `/32768.0 - 1.0`; WAV 8-bit signed-centered → `/128.0`, 16/24/32-bit → `/2^(bits-1)`; float direct; multi-channel averaged to mono. Outputs clamp then scale/round.
-- `clap` global option IDs must not collide with positional args; negative numeric flags need `allow_hyphen_values = true`.
-
-**Build environment gotcha (this machine):**
-- Default Rust toolchain is `stable-x86_64-pc-windows-msvc`, but Visual Studio's `link.exe` is **not installed**, so MSVC builds fail at link time. Use `cargo +stable-x86_64-pc-windows-gnu` with MinGW-w64 on `PATH` (a portable WinLibs GCC was extracted under `C:\Users\Vboys.V4ALIENWARE\AppData\Local\Temp\opencode\mingw\mingw64\bin` for local verification; don't commit that path).
-- Verified state: 20 tests pass both with and without `--features tray`; both release variants build cleanly. Live smoke tests use `Steam Streaming Microphone` (reports 44.1 kHz, delivers ~43.4 k samples/s) → `Voicemod` and show `underruns=0` with stable ~2000-frame buffer; `--daemon` launcher returns in ~40–160 ms, token auth/cleanup and live settings persistence verified.
-
-**Useful verification commands:**
-```powershell
-cargo +stable-x86_64-pc-windows-gnu test
-cargo +stable-x86_64-pc-windows-gnu test --features tray
-cargo +stable-x86_64-pc-windows-gnu build --release
-cargo +stable-x86_64-pc-windows-gnu build --release --features tray
-.\target\release\microphone-utilities.exe list-devices
-.\target\release\microphone-utilities.exe profile-info
-.\target\release\microphone-utilities.exe settings --gain-db 6
-.\target\release\microphone-utilities.exe process in.wav out.wav
-.\target\release\microphone-utilities.exe calibrate
-.\target\release\microphone-utilities.exe --profile <abs profile.toml> send status
-```
+Architecture, threading/locking contract, IPC details, auto-start/daemon notes, DSP invariants, sample conversions, local build environment tips, verification commands, and the smoke-test recipe live in [AGENTS.md](AGENTS.md).

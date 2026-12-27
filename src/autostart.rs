@@ -1,7 +1,7 @@
 //! Windows per-user auto-start (HKCU Run) and detached `--daemon` launch helpers.
 
 use anyhow::{anyhow, Context, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
@@ -59,15 +59,23 @@ pub fn quote_arg(arg: &str) -> String {
 /// If `--daemon` was passed, spawn a detached background copy and return `Ok(true)`
 /// so the foreground process exits immediately. Returns `Ok(false)` when the
 /// current process should continue running normally.
-pub fn detach() -> Result<bool> {
+pub fn detach(log_file: Option<&Path>) -> Result<bool> {
     #[cfg(windows)]
     {
-        let pid = win_detach::spawn_detached()?;
-        println!("Started Microphone Utilities in the background (PID {}).", pid);
+        let pid = win_detach::spawn_detached(log_file)?;
+        match log_file {
+            Some(p) => println!(
+                "Started Microphone Utilities in the background (PID {}). Logs: {}",
+                pid,
+                p.display()
+            ),
+            None => println!("Started Microphone Utilities in the background (PID {}).", pid),
+        }
         Ok(true)
     }
     #[cfg(not(windows))]
     {
+        let _ = log_file;
         eprintln!("[Microphone Utilities] --daemon detach is Windows-only; running in foreground.");
         Ok(false)
     }
@@ -84,13 +92,15 @@ mod win_detach {
     use anyhow::{anyhow, Result};
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
     use std::ptr;
     use windows_sys::Win32::Foundation::{
         CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        CreateFileW, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        OPEN_ALWAYS, OPEN_EXISTING,
     };
     use windows_sys::Win32::System::Threading::{
         CreateProcessW, DeleteProcThreadAttributeList, InitializeProcThreadAttributeList,
@@ -121,18 +131,58 @@ mod win_detach {
         }
     }
 
-    pub fn spawn_detached() -> Result<u32> {
+    pub fn spawn_detached(log_file: Option<&Path>) -> Result<u32> {
         let exe = std::env::current_exe()?;
-        let args: Vec<String> = std::env::args()
-            .skip(1)
-            .filter(|a| a != "--daemon")
-            .map(|a| quote_arg(&a))
-            .collect();
+        // Strip launch-control flags that are consumed here so the child does
+        // not re-detach or warn about --log-file.
+        let raw: Vec<String> = std::env::args().skip(1).collect();
+        let mut args = Vec::new();
+        let mut i = 0usize;
+        while i < raw.len() {
+            let a = &raw[i];
+            if a == "--daemon" {
+                i += 1;
+                continue;
+            }
+            if a == "--log-file" {
+                i += 2;
+                continue;
+            }
+            if a.starts_with("--log-file=") {
+                i += 1;
+                continue;
+            }
+            args.push(quote_arg(a));
+            i += 1;
+        }
         let mut cmdline = quote_arg(&exe.to_string_lossy());
         for a in &args {
             cmdline.push(' ');
             cmdline.push_str(a);
         }
+
+        // Prepare/rotate the optional log file before opening it for append.
+        let mut log_w: Option<Vec<u16>> = None;
+        if let Some(p) = log_file {
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        anyhow!("failed to create log directory {}: {}", parent.display(), e)
+                    })?;
+                }
+            }
+            const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+            if std::fs::metadata(p).map(|m| m.len() > MAX_LOG_BYTES).unwrap_or(false) {
+                // Append `.old` to the full file name (`daemon.log` → `daemon.log.old`).
+                let mut old_name = p.as_os_str().to_os_string();
+                old_name.push(".old");
+                let old = PathBuf::from(old_name);
+                let _ = std::fs::remove_file(&old);
+                let _ = std::fs::rename(p, old);
+            }
+            log_w = Some(wide(p.as_os_str()));
+        }
+
         let mut cmd_w = wide(OsStr::new(&cmdline));
         let exe_w = wide(exe.as_os_str());
         let nul_w = wide(OsStr::new("NUL"));
@@ -157,6 +207,30 @@ mod win_detach {
             }
             let _nul_guard = HandleGuard(h_nul);
 
+            let log_guard = if let Some(path) = log_file {
+                let w = log_w.as_ref().expect("log path widened above");
+                let h = CreateFileW(
+                    w.as_ptr(),
+                    FILE_APPEND_DATA,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    &sa,
+                    OPEN_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL,
+                    ptr::null_mut(),
+                );
+                if h == INVALID_HANDLE_VALUE {
+                    return Err(anyhow!(
+                        "failed to open log file {}: {}",
+                        path.display(),
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                Some(HandleGuard(h))
+            } else {
+                None
+            };
+            let out_handle = log_guard.as_ref().map(|g| g.0).unwrap_or(h_nul);
+
             let mut attr_size = 0usize;
             InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut attr_size);
             let words = (attr_size + std::mem::size_of::<usize>() - 1) / std::mem::size_of::<usize>();
@@ -170,13 +244,19 @@ mod win_detach {
             }
             let _attr_guard = AttrListGuard(attr_list);
 
-            let mut handles: [HANDLE; 1] = [h_nul];
+            let mut handles: [HANDLE; 2] = [h_nul, h_nul];
+            let handle_count = if let Some(g) = &log_guard {
+                handles[1] = g.0;
+                2
+            } else {
+                1
+            };
             if UpdateProcThreadAttribute(
                 attr_list,
                 0,
                 PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
                 handles.as_mut_ptr() as *const _,
-                std::mem::size_of_val(&handles),
+                handle_count * std::mem::size_of::<HANDLE>(),
                 ptr::null_mut(),
                 ptr::null_mut(),
             ) == 0
@@ -191,8 +271,8 @@ mod win_detach {
             si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
             si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
             si.StartupInfo.hStdInput = h_nul;
-            si.StartupInfo.hStdOutput = h_nul;
-            si.StartupInfo.hStdError = h_nul;
+            si.StartupInfo.hStdOutput = out_handle;
+            si.StartupInfo.hStdError = out_handle;
             si.lpAttributeList = attr_list;
 
             let mut pi: PROCESS_INFORMATION = std::mem::zeroed();

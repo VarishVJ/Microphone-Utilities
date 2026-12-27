@@ -122,8 +122,11 @@ fn config_score(rate: u32, fmt: cpal::SampleFormat) -> i32 {
     };
     let fmt_score = match fmt {
         cpal::SampleFormat::F32 => 100,
+        cpal::SampleFormat::F64 => 90,
         cpal::SampleFormat::I16 => 80,
+        cpal::SampleFormat::I32 => 70,
         cpal::SampleFormat::U16 => 60,
+        cpal::SampleFormat::U32 => 50,
         _ => 10,
     };
     rate_score + fmt_score
@@ -163,6 +166,30 @@ pub fn open_capture(input: Option<&str>, capacity_frames: usize) -> Result<(cpal
             &cfg,
             move |data: &[u16], _| {
                 push_capture(data.iter().map(|&s| s as f32 / 32768.0 - 1.0), channels, &captured_cb)
+            },
+            err_fn,
+            None,
+        )?,
+        cpal::SampleFormat::I32 => device.build_input_stream(
+            &cfg,
+            move |data: &[i32], _| {
+                push_capture(data.iter().map(|&s| s as f32 / 2_147_483_648.0), channels, &captured_cb)
+            },
+            err_fn,
+            None,
+        )?,
+        cpal::SampleFormat::U32 => device.build_input_stream(
+            &cfg,
+            move |data: &[u32], _| {
+                push_capture(data.iter().map(|&s| s as f32 / 2_147_483_648.0 - 1.0), channels, &captured_cb)
+            },
+            err_fn,
+            None,
+        )?,
+        cpal::SampleFormat::F64 => device.build_input_stream(
+            &cfg,
+            move |data: &[f64], _| {
+                push_capture(data.iter().map(|&s| s as f32), channels, &captured_cb)
             },
             err_fn,
             None,
@@ -459,7 +486,9 @@ impl AudioRing {
             for _ in 0..self.channels { self.samples.pop_front(); }
             self.frames_dropped += 1;
         }
-        telemetry.buffered_frames.store(self.samples.len() / self.channels, Ordering::Relaxed);
+        let used = self.samples.len() / self.channels;
+        telemetry.buffered_frames.store(used, Ordering::Relaxed);
+        telemetry.peak_buffered_frames.fetch_max(used, Ordering::Relaxed);
         telemetry.max_buffered_frames.store(self.max_frames, Ordering::Relaxed);
     }
 
@@ -516,7 +545,10 @@ pub fn run_live(cli: Cli, cfg: Config, processor: Arc<Mutex<Processor>>, state: 
     let out_dev = pick_output(&host, cfg.output.as_deref())?;
     let out_name = out_dev.name().unwrap_or_else(|_| "<unknown>".into());
     let want_out_channels: u16 = 2;
-    let out_sup = supported_config_for_output(&out_dev, in_rate, want_out_channels)?;
+    // Prefer stereo for the presence effect, but fall back to mono devices
+    // instead of failing to start on mono-only outputs.
+    let out_sup = supported_config_for_output(&out_dev, in_rate, want_out_channels)
+        .or_else(|_| supported_config_for_output(&out_dev, in_rate, 1))?;
     let out_cfg = out_sup.config();
     let out_rate = out_cfg.sample_rate.0;
     let out_channels = out_cfg.channels as usize;
@@ -525,6 +557,9 @@ pub fn run_live(cli: Cli, cfg: Config, processor: Arc<Mutex<Processor>>, state: 
     eprintln!("[Microphone Utilities] output: {} ({} Hz, {} ch, {:?})", out_name, out_rate, out_channels, out_sup.sample_format());
     if out_rate != in_rate {
         eprintln!("[Microphone Utilities] NOTE: input/output sample rates differ ({} vs {}). Windowed-sinc resampling will be used.", in_rate, out_rate);
+    }
+    if out_channels < 2 {
+        eprintln!("[Microphone Utilities] NOTE: output device has only one channel; stereo presence widening is disabled.");
     }
     eprintln!("[Microphone Utilities] Tip: set --output to a virtual cable (e.g. 'CABLE Input' / VB-CABLE) and select that cable as your mic in apps.");
 
@@ -581,6 +616,15 @@ pub fn run_live(cli: Cli, cfg: Config, processor: Arc<Mutex<Processor>>, state: 
         cpal::SampleFormat::U16 => in_dev.build_input_stream(&in_cfg, move |data: &[u16], _| {
             handle_input(data.iter().map(|&s| s as f32 / 32768.0 - 1.0), in_channels, fft_len, hop, &proc, &st_in, in_rate, out_channels, &ring_in, &mut chain);
         }, err_in, None)?,
+        cpal::SampleFormat::I32 => in_dev.build_input_stream(&in_cfg, move |data: &[i32], _| {
+            handle_input(data.iter().map(|&s| s as f32 / 2_147_483_648.0), in_channels, fft_len, hop, &proc, &st_in, in_rate, out_channels, &ring_in, &mut chain);
+        }, err_in, None)?,
+        cpal::SampleFormat::U32 => in_dev.build_input_stream(&in_cfg, move |data: &[u32], _| {
+            handle_input(data.iter().map(|&s| s as f32 / 2_147_483_648.0 - 1.0), in_channels, fft_len, hop, &proc, &st_in, in_rate, out_channels, &ring_in, &mut chain);
+        }, err_in, None)?,
+        cpal::SampleFormat::F64 => in_dev.build_input_stream(&in_cfg, move |data: &[f64], _| {
+            handle_input(data.iter().map(|&s| s as f32), in_channels, fft_len, hop, &proc, &st_in, in_rate, out_channels, &ring_in, &mut chain);
+        }, err_in, None)?,
         fmt => return Err(anyhow!("unsupported input sample format: {:?}", fmt)),
     };
 
@@ -613,6 +657,33 @@ pub fn run_live(cli: Cli, cfg: Config, processor: Arc<Mutex<Processor>>, state: 
             tel_out.out_frames.fetch_add(frames as u64, Ordering::Relaxed);
             g.after_read(frames, &tel_out);
         }, err_out, None)?,
+        cpal::SampleFormat::I32 => out_dev.build_output_stream(&out_cfg, move |data: &mut [i32], _| {
+            let mut g = ring_out.lock();
+            for s in data.iter_mut() {
+                *s = (g.take().clamp(-1.0, 1.0) * 2_147_483_647.0).round() as i32;
+            }
+            let frames = data.len() / g.channels;
+            tel_out.out_frames.fetch_add(frames as u64, Ordering::Relaxed);
+            g.after_read(frames, &tel_out);
+        }, err_out, None)?,
+        cpal::SampleFormat::U32 => out_dev.build_output_stream(&out_cfg, move |data: &mut [u32], _| {
+            let mut g = ring_out.lock();
+            for s in data.iter_mut() {
+                *s = (((g.take().clamp(-1.0, 1.0) * 0.5) + 0.5) * 4_294_967_295.0).round() as u32;
+            }
+            let frames = data.len() / g.channels;
+            tel_out.out_frames.fetch_add(frames as u64, Ordering::Relaxed);
+            g.after_read(frames, &tel_out);
+        }, err_out, None)?,
+        cpal::SampleFormat::F64 => out_dev.build_output_stream(&out_cfg, move |data: &mut [f64], _| {
+            let mut g = ring_out.lock();
+            for s in data.iter_mut() {
+                *s = g.take().clamp(-1.0, 1.0) as f64;
+            }
+            let frames = data.len() / g.channels;
+            tel_out.out_frames.fetch_add(frames as u64, Ordering::Relaxed);
+            g.after_read(frames, &tel_out);
+        }, err_out, None)?,
         fmt => return Err(anyhow!("unsupported output sample format: {:?}", fmt)),
     };
 
@@ -620,7 +691,7 @@ pub fn run_live(cli: Cli, cfg: Config, processor: Arc<Mutex<Processor>>, state: 
     // Pre-fill the ring so the first output callbacks don't underrun while the
     // input stream is still spinning up.
     let prefill_deadline = Instant::now() + Duration::from_millis(600);
-    while Instant::now() < prefill_deadline {
+    while Instant::now() < prefill_deadline && state.running.load(Ordering::SeqCst) {
         if ring.lock().samples.len() / out_channels >= target_frames {
             break;
         }
@@ -661,13 +732,14 @@ pub fn run_live(cli: Cli, cfg: Config, processor: Arc<Mutex<Processor>>, state: 
             prev_out = out_total;
             prev_status = now;
             eprintln!(
-                "[Microphone Utilities] voice_prob={:.2} rms={:.1} dBFS pitch={:?} gain={:.2}x peak={:.1} dBFS frames={} dsp={:.1} us/frame lat={:.0} ms buf={}/{} undrr={} in={:.0}/s out={:.0}/s bypass={}",
+                "[Microphone Utilities] voice_prob={:.2} rms={:.1} dBFS pitch={:?} gain={:.2}x peak={:.1} dBFS frames={} dsp={:.1} us/frame lat={:.0} ms buf={}/{} peak_buf={} undrr={} in={:.0}/s out={:.0}/s bypass={}",
                 voice_prob, rms, pitch.map(|x| x.round() as i32),
                 gain, crate::profile::linear_to_db(peak),
                 frames, dsp_us,
                 t.latency_us.load(Ordering::Relaxed) as f32 / 1000.0,
                 t.buffered_frames.load(Ordering::Relaxed),
                 t.max_buffered_frames.load(Ordering::Relaxed),
+                t.peak_buffered_frames.load(Ordering::Relaxed),
                 t.underruns.load(Ordering::Relaxed),
                 in_rate, out_rate,
                 state.bypass.load(Ordering::Relaxed)

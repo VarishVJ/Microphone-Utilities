@@ -14,6 +14,7 @@ mod autostart;
 mod calibrate;
 mod config;
 mod dsp;
+mod instance;
 mod ipc;
 mod profile;
 #[cfg(feature = "tray")]
@@ -82,6 +83,10 @@ pub struct Cli {
     /// Detach into a clean background process and return immediately (Windows).
     #[arg(long, global = true)]
     pub daemon: bool,
+
+    /// Append daemon logs to this file (rotated at 5 MB); only applies to --daemon.
+    #[arg(long, global = true, value_name = "PATH")]
+    pub log_file: Option<PathBuf>,
 
     /// Install a per-user Windows logon auto-start entry (HKCU Run) and exit.
     #[arg(long, global = true)]
@@ -190,7 +195,10 @@ pub struct AudioTelemetry {
     pub underruns: AtomicU64,
     pub latency_us: AtomicU32,
     pub buffered_frames: AtomicUsize,
+    /// Fixed ring capacity in frames (2 s at the buffer's design rate).
     pub max_buffered_frames: AtomicUsize,
+    /// High-water mark of observed ring occupancy.
+    pub peak_buffered_frames: AtomicUsize,
     pub in_frames: AtomicU64,
     pub out_frames: AtomicU64,
     pub produced_frames: AtomicU64,
@@ -212,6 +220,17 @@ impl SharedState {
     }
 }
 
+/// Profile-writing commands (enroll, label, calibrate) must not run while a live
+/// processor is active: the live instance holds the profile in memory and saves
+/// it on exit, which would overwrite external profile changes.
+fn acquire_profile_writer() -> Result<instance::InstanceGuard> {
+    instance::acquire(instance::INSTANCE_MUTEX_NAME)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "Microphone Utilities is already running; stop it before modifying the profile, or live-label with `send me` / `send not-me`"
+        )
+    })
+}
+
 /// Resolve profile path, settings path, and effective configuration (settings file + CLI overrides).
 fn resolve_config(cli: &Cli) -> Result<(PathBuf, PathBuf, Config)> {
     let profile_path = config::resolve_profile_path(cli.profile.clone())?;
@@ -227,7 +246,6 @@ fn resolve_config(cli: &Cli) -> Result<(PathBuf, PathBuf, Config)> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let profile_path = config::resolve_profile_path(cli.profile.clone())?;
 
     if cli.install_autostart {
         autostart::install()?;
@@ -237,23 +255,30 @@ fn main() -> Result<()> {
         autostart::uninstall()?;
         return Ok(());
     }
-    if cli.daemon && matches!(cli.command, None | Some(Command::Run)) && autostart::detach()? {
+    if cli.daemon
+        && matches!(cli.command, None | Some(Command::Run))
+        && autostart::detach(cli.log_file.as_deref())?
+    {
         return Ok(());
     }
+
+    let profile_path = config::resolve_profile_path(cli.profile.clone())?;
 
     match cli.command.clone().unwrap_or(Command::Run) {
         Command::ListDevices => {
             audio::list_devices()?;
         }
         Command::Enroll { seconds, sample_out } => {
+            let _instance = acquire_profile_writer()?;
             let (_, _, cfg) = resolve_config(&cli)?;
-            let mut profile = VoiceProfile::load(&profile_path).unwrap_or_default();
+            let mut profile = VoiceProfile::load_or_default(&profile_path)?;
             audio::enroll(cfg.input.as_deref(), &mut profile, seconds, sample_out)?;
             profile.save(&profile_path)?;
             println!("Profile saved to {}", profile_path.display());
         }
         Command::Label { file, as_ } => {
-            let mut profile = VoiceProfile::load(&profile_path).unwrap_or_default();
+            let _instance = acquire_profile_writer()?;
+            let mut profile = VoiceProfile::load_or_default(&profile_path)?;
             let (label_is_me, name) = match as_ {
                 LabelKind::Me => (true, "me"),
                 LabelKind::NotMe => (false, "not-me"),
@@ -263,7 +288,7 @@ fn main() -> Result<()> {
             println!("Learned sample as '{}' and updated profile at {}", name, profile_path.display());
         }
         Command::ProfileInfo => {
-            let profile = VoiceProfile::load(&profile_path).unwrap_or_default();
+            let profile = VoiceProfile::load_or_default(&profile_path)?;
             println!("{}", profile.summary(&profile_path));
         }
         Command::Settings => {
@@ -277,12 +302,13 @@ fn main() -> Result<()> {
         }
         Command::Process { in_file, out_file } => {
             let (_, _, cfg) = resolve_config(&cli)?;
-            let profile = VoiceProfile::load(&profile_path).unwrap_or_default();
+            let profile = VoiceProfile::load_or_default(&profile_path)?;
             audio::process_wav(&in_file, &out_file, &profile, cfg)?;
         }
         Command::Calibrate => {
+            let _instance = acquire_profile_writer()?;
             let (_, _, cfg) = resolve_config(&cli)?;
-            let mut profile = VoiceProfile::load(&profile_path).unwrap_or_default();
+            let mut profile = VoiceProfile::load_or_default(&profile_path)?;
             let input = cfg.input.clone();
             calibrate::run_calibrate(input.as_deref(), cfg, &mut profile, &profile_path)?;
         }
@@ -296,7 +322,17 @@ fn main() -> Result<()> {
 }
 
 fn run_processor(cli: Cli, profile_path: PathBuf, settings_path: PathBuf, cfg: Config) -> Result<()> {
-    let profile = VoiceProfile::load(&profile_path).unwrap_or_default();
+    // Reject a second live instance before it opens audio devices or touches
+    // the shared IPC port/token file.
+    let _instance = instance::acquire(instance::INSTANCE_MUTEX_NAME)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "Microphone Utilities is already running; use `microphone-utilities send status` to control it"
+        )
+    })?;
+    if cli.log_file.is_some() {
+        eprintln!("[Microphone Utilities] --log-file only applies with --daemon; foreground logs go to stderr.");
+    }
+    let profile = VoiceProfile::load_or_default(&profile_path)?;
     if !profile.is_trained() {
         eprintln!(
             "[Microphone Utilities] No voice profile found yet. Run `microphone-utilities enroll` first for best isolation. \

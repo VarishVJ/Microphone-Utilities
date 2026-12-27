@@ -125,7 +125,7 @@ fn handle_connection(
         let p = processor.lock();
         let t = &state.telemetry;
         format!(
-            "bypass={} voice_prob={:.2} rms_dbfs={:.1} gain_db={:.1} target_dbfs={:.1} auto_level={} isolation={:.2} presence={} frames={} dsp_us={:.1} lat_ms={:.0} buf={}/{} underruns={}",
+            "bypass={} voice_prob={:.2} rms_dbfs={:.1} gain_db={:.1} target_dbfs={:.1} auto_level={} isolation={:.2} presence={} frames={} dsp_us={:.1} lat_ms={:.0} buf={}/{} peak_buf={} underruns={}",
             state.bypass.load(Ordering::SeqCst),
             p.last_voice_prob,
             p.last_rms_dbfs,
@@ -139,6 +139,7 @@ fn handle_connection(
             t.latency_us.load(Ordering::Relaxed) as f32 / 1000.0,
             t.buffered_frames.load(Ordering::Relaxed),
             t.max_buffered_frames.load(Ordering::Relaxed),
+            t.peak_buffered_frames.load(Ordering::Relaxed),
             t.underruns.load(Ordering::Relaxed),
         )
     } else if let Some(msg) = parse_command(&cmd) {
