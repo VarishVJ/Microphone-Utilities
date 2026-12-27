@@ -1,0 +1,37 @@
+﻿[package]
+name = "mic-isolator"
+version = "0.1.0"
+edition = "2021"
+description = "Background microphone processor that isolates your voice, auto-levels volume, and enhances presence."
+license = "GPL-3.0-or-later"
+readme = "README.md"
+
+[features]
+default = []
+# Enables a system-tray UI (Windows). Adds a few GUI deps.
+tray = ["dep:tray-icon", "dep:winit", "dep:image"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+cpal = "0.15"
+crossbeam-channel = "0.5"
+parking_lot = "0.12"
+realfft = "3"
+rustfft = "6"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+directories = "5"
+ctrlc = "3"
+hound = "3.5"
+
+# Optional tray deps
+tray-icon = { version = "0.19", optional = true }
+winit = { version = "0.30", optional = true }
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
