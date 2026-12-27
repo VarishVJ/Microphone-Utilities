@@ -4,16 +4,95 @@ use anyhow::Result;
 use crossbeam_channel::Sender;
 use parking_lot::Mutex;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem};
-use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent};
-use winit::event::{Event, StartCause, WindowEvent};
-use winit::event_loop::EventLoop;
+use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use winit::application::ApplicationHandler;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::window::WindowId;
 
 enum UserEvent {
     TrayIconEvent(TrayIconEvent),
     MenuEvent(MenuEvent),
+}
+
+struct TrayApp {
+    state: Arc<SharedState>,
+    tx: Sender<ControlMsg>,
+    _config_path: PathBuf,
+    bypass_item: CheckMenuItem,
+    auto_level_item: CheckMenuItem,
+    presence_item: CheckMenuItem,
+    gain_db: f32,
+    _tray_icon: TrayIcon,
+}
+
+impl ApplicationHandler<UserEvent> for TrayApp {
+    fn resumed(&mut self, _event_loop: &ActiveEventLoop) {}
+
+    fn window_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        _event: WindowEvent,
+    ) {
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        event_loop.set_control_flow(ControlFlow::Poll);
+        if !self.state.running.load(std::sync::atomic::Ordering::SeqCst) {
+            event_loop.exit();
+        }
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::MenuEvent(e) => {
+                let id = e.id.0.as_str();
+                let mut control: Option<ControlMsg> = None;
+                match id {
+                    "quit" => {
+                        self.state.running.store(false, std::sync::atomic::Ordering::SeqCst);
+                        control = Some(ControlMsg::Quit);
+                        event_loop.exit();
+                    }
+                    "gain_up" | "gain_down" => {
+                        let delta = if id == "gain_up" { 3.0 } else { -3.0 };
+                        self.gain_db = (self.gain_db + delta).clamp(-60.0, 60.0);
+                        control = Some(ControlMsg::SetGainDb(self.gain_db));
+                    }
+                    "label_me" => control = Some(ControlMsg::LabelMe),
+                    "label_not_me" => control = Some(ControlMsg::LabelNotMe),
+                    _ => {
+                        if self.bypass_item.id().0.as_str() == id {
+                            let next = !self.bypass_item.is_checked();
+                            self.bypass_item.set_checked(next);
+                            control = Some(ControlMsg::ToggleBypass);
+                        } else if self.auto_level_item.id().0.as_str() == id {
+                            let next = !self.auto_level_item.is_checked();
+                            self.auto_level_item.set_checked(next);
+                            control = Some(ControlMsg::SetAutoLevel(next));
+                        } else if self.presence_item.id().0.as_str() == id {
+                            let next = !self.presence_item.is_checked();
+                            self.presence_item.set_checked(next);
+                            control = Some(ControlMsg::SetPresence(next));
+                        }
+                    }
+                }
+                if let Some(msg) = control {
+                    let _ = self.tx.send(msg);
+                }
+            }
+            UserEvent::TrayIconEvent(e) => {
+                if matches!(e, TrayIconEvent::DoubleClick { .. }) {
+                    let next = !self.bypass_item.is_checked();
+                    self.bypass_item.set_checked(next);
+                    let _ = self.tx.send(ControlMsg::ToggleBypass);
+                }
+            }
+        }
+    }
 }
 
 pub fn run_tray(
@@ -32,19 +111,12 @@ pub fn run_tray(
         let _ = proxy.send_event(UserEvent::MenuEvent(e));
     }));
 
-    let bypass_item = CheckMenuItem::new("Bypass", true, state.bypass.load(Ordering::SeqCst), None);
-    let auto_level_item = CheckMenuItem::new(
-        "Auto-level (AGC)",
-        true,
-        processor.lock().config.auto_level,
-        None,
-    );
-    let presence_item = CheckMenuItem::new(
-        "Stereo presence",
-        true,
-        processor.lock().config.presence,
-        None,
-    );
+    let p = processor.lock();
+    let bypass_item = CheckMenuItem::new("Bypass", true, state.bypass.load(std::sync::atomic::Ordering::SeqCst), None);
+    let auto_level_item = CheckMenuItem::new("Auto-level (AGC)", true, p.config.auto_level, None);
+    let presence_item = CheckMenuItem::new("Stereo presence", true, p.config.presence, None);
+    let gain_db = p.config.gain_db;
+    drop(p);
 
     let menu = Menu::with_items(&[
         &bypass_item,
@@ -57,69 +129,23 @@ pub fn run_tray(
         &MenuItem::with_id("quit", "Quit", true, None),
     ])?;
 
-    let _tray_icon = TrayIconBuilder::new()
+    let tray_icon = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip("Microphone Utilities: voice isolated, auto-leveled")
         .with_icon(make_icon()?)
         .build()?;
 
-    #[allow(deprecated)]
-    event_loop.run(move |event, el| match event {
-        Event::UserEvent(UserEvent::MenuEvent(e)) => {
-            let id = e.id.0.as_str();
-            match id {
-                "quit" => {
-                    state.running.store(false, Ordering::SeqCst);
-                    let _ = tx.send(ControlMsg::Quit);
-                    el.exit();
-                }
-                "gain_up" | "gain_down" => {
-                    let delta = if id == "gain_up" { 3.0 } else { -3.0 };
-                    let mut p = processor.lock();
-                    p.config.gain_db = (p.config.gain_db + delta).clamp(-60.0, 60.0);
-                    let _ = tx.send(ControlMsg::SetGainDb(p.config.gain_db));
-                }
-                "label_me" => {
-                    let mut p = processor.lock();
-                    p.mark_last_as_me();
-                    let _ = p.profile.save(&config_path);
-                }
-                "label_not_me" => {
-                    let mut p = processor.lock();
-                    p.mark_last_as_not_me();
-                    let _ = p.profile.save(&config_path);
-                }
-                _ => {
-                    if bypass_item.id().0.as_str() == id {
-                        let prev = state.bypass.fetch_xor(true, Ordering::SeqCst);
-                        bypass_item.set_checked(!prev);
-                    } else if auto_level_item.id().0.as_str() == id {
-                        let v = !auto_level_item.is_checked();
-                        processor.lock().config.auto_level = v;
-                        auto_level_item.set_checked(v);
-                    } else if presence_item.id().0.as_str() == id {
-                        let v = !presence_item.is_checked();
-                        processor.lock().config.presence = v;
-                        presence_item.set_checked(v);
-                    }
-                }
-            }
-        }
-        Event::UserEvent(UserEvent::TrayIconEvent(e)) => {
-            if matches!(e, TrayIconEvent::DoubleClick { .. }) {
-                // Double-click toggles bypass quickly.
-                let prev = state.bypass.fetch_xor(true, Ordering::SeqCst);
-                bypass_item.set_checked(!prev);
-            }
-        }
-        Event::NewEvents(StartCause::Init) => {}
-        Event::WindowEvent {
-            event: WindowEvent::CloseRequested,
-            ..
-        } => el.exit(),
-        _ => {}
-    })?;
-
+    let mut app = TrayApp {
+        state,
+        tx,
+        _config_path: config_path,
+        bypass_item,
+        auto_level_item,
+        presence_item,
+        gain_db,
+        _tray_icon: tray_icon,
+    };
+    event_loop.run_app(&mut app)?;
     Ok(())
 }
 

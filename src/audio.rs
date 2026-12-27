@@ -1,7 +1,7 @@
 ﻿use crate::dsp::Processor;
-use crate::profile::VoiceProfile;
+use crate::profile::{read_wav_mono, write_wav_mono, VoiceProfile};
 use crate::{Cli, SharedState};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::Mutex;
 use std::path::PathBuf;
@@ -128,9 +128,9 @@ fn config_score(rate: u32, fmt: cpal::SampleFormat) -> i32 {
     rate_score + fmt_score
 }
 
-pub fn enroll(cli: &Cli, profile: &mut VoiceProfile, seconds: u32, sample_out: Option<PathBuf>) -> Result<()> {
+pub fn enroll(input: Option<&str>, profile: &mut VoiceProfile, seconds: u32, sample_out: Option<PathBuf>) -> Result<()> {
     let host = cpal::default_host();
-    let device = pick_input(&host, cli.input.as_deref())?;
+    let device = pick_input(&host, input)?;
     let name = device.name().unwrap_or_else(|_| "<unknown>".into());
     let sup = supported_config_for_input(&device)?;
     let cfg = sup.config();
@@ -201,26 +201,90 @@ fn push_mono(data: &[f32], channels: usize, out: &Arc<Mutex<Vec<f32>>>) {
     }
 }
 
-fn write_wav_mono(path: &PathBuf, sample_rate: u32, samples: &[f32]) -> Result<()> {
-    let spec = hound::WavSpec {
-        channels: 1,
-        sample_rate,
-        bits_per_sample: 16,
-        sample_format: hound::SampleFormat::Int,
-    };
-    let mut writer = hound::WavWriter::create(path, spec).context("failed to create WAV")?;
-    for &s in samples {
-        let v = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-        writer.write_sample(v)?;
+/// Stateful fractional-sample linear resampler with continuous phase across chunks.
+pub struct Resampler {
+    step: f64, // input_rate / output_rate
+    phase: f64, // position in input-sample units, in [0, step)
+}
+
+impl Resampler {
+    pub fn new(input_rate: u32, output_rate: u32) -> Self {
+        let step = input_rate as f64 / output_rate as f64;
+        Self { step, phase: 0.0 }
     }
-    writer.finalize()?;
+
+    /// Push one chunk of input samples, append resampled samples to `out`.
+    pub fn push(&mut self, chunk: &[f32], out: &mut Vec<f32>) {
+        if self.step == 1.0 {
+            out.extend_from_slice(chunk);
+            return;
+        }
+        let n = chunk.len() as f64;
+        while self.phase + 1.0 < n {
+            let i = self.phase as usize;
+            let frac = (self.phase - i as f64) as f32;
+            let a = chunk[i];
+            let b = *chunk.get(i + 1).unwrap_or(&a);
+            out.push(a + (b - a) * frac);
+            self.phase += self.step;
+        }
+        self.phase -= n;
+        if self.phase < 0.0 || self.phase >= self.step {
+            self.phase = self.phase.rem_euclid(self.step);
+        }
+    }
+}
+
+/// Offline WAV -> WAV processing using the exact same DSP pipeline as live audio.
+pub fn process_wav(
+    in_path: &PathBuf,
+    out_path: &PathBuf,
+    profile: &VoiceProfile,
+    config: crate::config::Config,
+) -> Result<()> {
+    let (mono, in_rate) = read_wav_mono(in_path)?;
+    const WORK_RATE: u32 = 48000;
+    let mut to_work = Resampler::new(in_rate, WORK_RATE);
+    let mut work = Vec::with_capacity(mono.len());
+    to_work.push(&mono, &mut work);
+    if work.len() < 1024 {
+        return Err(anyhow!("input WAV is too short"));
+    }
+
+    let mut proc = Processor::new(config, profile.clone());
+    let fft_len = proc.fft_len();
+    let hop = proc.hop();
+    let mut input = vec![0.0f32; fft_len];
+    let mut out_hop = vec![0.0f32; hop];
+    let mut processed: Vec<f32> = Vec::with_capacity(work.len() + fft_len);
+
+    let mut i = 0usize;
+    while i + fft_len <= work.len() {
+        input.copy_from_slice(&work[i..i + fft_len]);
+        proc.process_frame(&input, WORK_RATE, &mut out_hop);
+        processed.extend_from_slice(&out_hop);
+        i += hop;
+    }
+    // Pad to original length at work rate, then resample back to input rate.
+    processed.resize(work.len(), 0.0);
+    let mut back = Resampler::new(WORK_RATE, in_rate);
+    let mut output = Vec::with_capacity(mono.len());
+    back.push(&processed, &mut output);
+    output.resize(mono.len(), 0.0);
+    write_wav_mono(out_path, in_rate, &output)?;
+
+    println!(
+        "Processed {} -> {} ({} Hz, {} frames, avg {:.1} us/frame, last voice_prob={:.2})",
+        in_path.display(), out_path.display(), in_rate,
+        proc.frames_processed, proc.avg_processing_us, proc.last_voice_prob
+    );
     Ok(())
 }
 
 /// Run the live input->process->output loop.
-pub fn run_live(cli: Cli, processor: Arc<Mutex<Processor>>, state: Arc<SharedState>) -> Result<()> {
+pub fn run_live(cli: Cli, cfg: crate::config::Config, processor: Arc<Mutex<Processor>>, state: Arc<SharedState>) -> Result<()> {
     let host = cpal::default_host();
-    let in_dev = pick_input(&host, cli.input.as_deref())?;
+    let in_dev = pick_input(&host, cfg.input.as_deref())?;
     let in_name = in_dev.name().unwrap_or_else(|_| "<unknown>".into());
     let in_sup = supported_config_for_input(&in_dev)?;
     let in_cfg = in_sup.config();
@@ -228,7 +292,7 @@ pub fn run_live(cli: Cli, processor: Arc<Mutex<Processor>>, state: Arc<SharedSta
     let in_channels = in_cfg.channels as usize;
 
     // Output: prefer stereo for presence effect; match sample rate.
-    let out_dev = pick_output(&host, cli.output.as_deref())?;
+    let out_dev = pick_output(&host, cfg.output.as_deref())?;
     let out_name = out_dev.name().unwrap_or_else(|_| "<unknown>".into());
     let want_out_channels: u16 = 2;
     let out_sup = supported_config_for_output(&out_dev, in_rate, want_out_channels)?;
@@ -256,25 +320,22 @@ pub fn run_live(cli: Cli, processor: Arc<Mutex<Processor>>, state: Arc<SharedSta
     let mut in_accum: Vec<f32> = Vec::with_capacity(fft_len * 2);
     let mut frame_buf: Vec<f32> = vec![0.0; fft_len];
     let mut hop_out: Vec<f32> = vec![0.0; hop];
-    // Simple resampler state
-    let mut resamp_phase: f64 = 0.0;
-    let resamp_step = in_rate as f64 / out_rate as f64;
-    let mut last_sample: f32 = 0.0;
+    let mut resampler = Resampler::new(in_rate, out_rate);
 
     let err_fn = |e| eprintln!("[Microphone Utilities] stream error: {}", e);
 
     // Input stream: capture -> mono -> process -> push stereo (or mono) samples at input rate into ring
     let in_stream = match in_sup.sample_format() {
         cpal::SampleFormat::F32 => in_dev.build_input_stream(&in_cfg, move |data: &[f32], _| {
-            handle_input(data, in_channels, &mut in_accum, fft_len, hop, &mut frame_buf, &mut hop_out, &proc, &st_in, in_rate, out_channels, &rb_in, &mut resamp_phase, resamp_step, &mut last_sample, out_rate);
+            handle_input(data, in_channels, &mut in_accum, fft_len, hop, &mut frame_buf, &mut hop_out, &proc, &st_in, in_rate, out_channels, &rb_in, &mut resampler);
         }, err_fn, None)?,
         cpal::SampleFormat::I16 => in_dev.build_input_stream(&in_cfg, move |data: &[i16], _| {
             let tmp: Vec<f32> = data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
-            handle_input(&tmp, in_channels, &mut in_accum, fft_len, hop, &mut frame_buf, &mut hop_out, &proc, &st_in, in_rate, out_channels, &rb_in, &mut resamp_phase, resamp_step, &mut last_sample, out_rate);
+            handle_input(&tmp, in_channels, &mut in_accum, fft_len, hop, &mut frame_buf, &mut hop_out, &proc, &st_in, in_rate, out_channels, &rb_in, &mut resampler);
         }, err_fn, None)?,
         cpal::SampleFormat::U16 => in_dev.build_input_stream(&in_cfg, move |data: &[u16], _| {
             let tmp: Vec<f32> = data.iter().map(|&s| (s as f32 / u16::MAX as f32) * 2.0 - 1.0).collect();
-            handle_input(&tmp, in_channels, &mut in_accum, fft_len, hop, &mut frame_buf, &mut hop_out, &proc, &st_in, in_rate, out_channels, &rb_in, &mut resamp_phase, resamp_step, &mut last_sample, out_rate);
+            handle_input(&tmp, in_channels, &mut in_accum, fft_len, hop, &mut frame_buf, &mut hop_out, &proc, &st_in, in_rate, out_channels, &rb_in, &mut resampler);
         }, err_fn, None)?,
         fmt => return Err(anyhow!("unsupported input sample format: {:?}", fmt)),
     };
@@ -300,10 +361,15 @@ pub fn run_live(cli: Cli, processor: Arc<Mutex<Processor>>, state: Arc<SharedSta
     let mut last_status = Instant::now();
     while state.running.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(100));
-        if last_status.elapsed() >= Duration::from_secs(5) {
+        let interval = if cli.stats { Duration::from_secs(1) } else { Duration::from_secs(5) };
+        if last_status.elapsed() >= interval {
             let p = processor.lock();
-            eprintln!("[Microphone Utilities] voice_prob={:.2} rms={:.1} dBFS pitch={:?} agc_active={}",
-                p.last_voice_prob, p.last_rms_dbfs, p.last_pitch.map(|x| x.round() as i32), p.config.auto_level);
+            eprintln!(
+                "[Microphone Utilities] voice_prob={:.2} rms={:.1} dBFS pitch={:?} gain={:.2}x peak={:.1} dBFS frames={} dsp={:.1} us/frame bypass={}",
+                p.last_voice_prob, p.last_rms_dbfs, p.last_pitch.map(|x| x.round() as i32),
+                p.last_output_gain, crate::profile::linear_to_db(p.last_peak),
+                p.frames_processed, p.avg_processing_us, state.bypass.load(Ordering::Relaxed)
+            );
             last_status = Instant::now();
         }
     }
@@ -327,10 +393,7 @@ fn handle_input(
     in_rate: u32,
     out_channels: usize,
     rb: &Arc<Mutex<std::collections::VecDeque<f32>>>,
-    resamp_phase: &mut f64,
-    resamp_step: f64,
-    last_sample: &mut f32,
-    _out_rate: u32,
+    resampler: &mut Resampler,
 ) {
     // Mix to mono and accumulate
     if in_channels <= 1 {
@@ -357,7 +420,7 @@ fn handle_input(
         }
 
         // Push to ring buffer as stereo (with presence widening) or mono, with resampling
-        push_processed_to_rb(hop_out, out_channels, rb, resamp_phase, resamp_step, last_sample, in_rate, proc, bypass);
+        push_processed_to_rb(hop_out, out_channels, rb, resampler, proc, bypass);
 
         // Advance by hop
         in_accum.drain(..hop);
@@ -369,39 +432,12 @@ fn push_processed_to_rb(
     hop_out: &[f32],
     out_channels: usize,
     rb: &Arc<Mutex<std::collections::VecDeque<f32>>>,
-    resamp_phase: &mut f64,
-    resamp_step: f64,
-    last_sample: &mut f32,
-    _in_rate: u32,
+    resampler: &mut Resampler,
     proc: &Arc<Mutex<Processor>>,
     bypass: bool,
 ) {
-    // Simple linear resample from in_rate to out_rate by stepping phase over the hop.
-    // We generate output samples one by one.
-    let mut produced: Vec<f32> = Vec::with_capacity(hop_out.len());
-    let mut i = 0usize;
-    // resamp_phase is in input-sample units within the current hop
-    while (*resamp_phase as usize) + 1 < hop_out.len() {
-        let idx = *resamp_phase as usize;
-        let frac = (*resamp_phase - idx as f64) as f32;
-        let a = hop_out[idx];
-        let b = hop_out[idx + 1];
-        let s = a + (b - a) * frac;
-        produced.push(s);
-        *last_sample = s;
-        *resamp_phase += resamp_step;
-        i += 1;
-        if i > hop_out.len() * 8 { break; } // safety
-    }
-    // carry phase over to next hop
-    *resamp_phase -= hop_out.len() as f64;
-    if *resamp_phase < 0.0 { *resamp_phase = 0.0; }
-
-    // If rates match exactly (common case), the above works; but also handle the case
-    // where resamp_step == 1.0 and we got nothing due to phase logic by falling back.
-    if produced.is_empty() {
-        produced.extend_from_slice(hop_out);
-    }
+    let mut produced: Vec<f32> = Vec::with_capacity(hop_out.len() + 8);
+    resampler.push(hop_out, &mut produced);
 
     // Stereo presence: slight decorrelation for "direct/front" feel.
     let (presence, voice_prob) = if bypass {
@@ -457,5 +493,36 @@ fn fill_output_u16(data: &mut [u16], rb: &Arc<Mutex<std::collections::VecDeque<f
         let v = g.pop_front().unwrap_or(0.0);
         let u = ((v.clamp(-1.0, 1.0) * 0.5) + 0.5) * u16::MAX as f32;
         *s = u as u16;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resampler_preserves_samples_at_equal_rates() {
+        let mut r = Resampler::new(48000, 48000);
+        let mut out = Vec::new();
+        let input: Vec<f32> = (0..1024).map(|i| i as f32 / 1024.0).collect();
+        for chunk in input.chunks(256) {
+            r.push(chunk, &mut out);
+        }
+        assert_eq!(out.len(), input.len());
+        for (a, b) in input.iter().zip(out.iter()) {
+            assert!((a - b).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn resampler_changes_rate_without_drift() {
+        let mut r = Resampler::new(48000, 44100);
+        let mut out = Vec::new();
+        let input = vec![0.5f32; 48000 * 2]; // 2 seconds @ 48k -> ~88200 @ 44.1k
+        for chunk in input.chunks(256) {
+            r.push(chunk, &mut out);
+        }
+        assert!(out.len() > 87000 && out.len() < 89000, "got {} output samples", out.len());
+        assert!(out.iter().all(|&s| (s - 0.5).abs() < 1e-5));
     }
 }

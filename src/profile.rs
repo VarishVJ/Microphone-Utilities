@@ -1,6 +1,6 @@
-﻿use anyhow::{anyhow, Context, Result};
+﻿use crate::dsp::Processor;
+use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::f32::consts::PI;
 use std::path::Path;
 
 pub const FEATURE_BINS: usize = 64; // mel-like log-spaced bins over voice range
@@ -153,9 +153,15 @@ impl VoiceProfile {
             _ => 0.5, // unknown pitch -> neutral
         };
 
-        // Blend: spectral dominates, pitch refines (especially useful for similar-sounding household members).
+        // Pitch acts as a strong gate when a reliable pitch is detected: an out-of-range
+        // fundamental (e.g. a different household member or TV voice) must not pass just
+        // because log-spectral shapes can look similar. Unknown pitch stays permissive.
+        let pitch_factor = match pitch_hz {
+            Some(p) if p > 50.0 && p < 500.0 => 0.05 + 0.95 * pitch_score,
+            _ => 0.85,
+        };
         let blended = if self.me_pitch_n >= 10 {
-            0.65 * spectral + 0.35 * pitch_score
+            spectral * pitch_factor
         } else {
             spectral
         };
@@ -163,48 +169,69 @@ impl VoiceProfile {
     }
 
     pub fn learn_from_wav(&mut self, path: &Path, is_me: bool) -> Result<()> {
-        let mut reader = hound::WavReader::open(path)
-            .with_context(|| format!("failed to open WAV {}", path.display()))?;
-        let spec = reader.spec();
-        let channels = spec.channels.max(1) as usize;
-        let sample_rate = spec.sample_rate;
-        let samples: Vec<f32> = match spec.sample_format {
-            hound::SampleFormat::Float => reader.samples::<f32>().filter_map(|s| s.ok()).collect(),
-            hound::SampleFormat::Int => {
-                let max = (1i64 << (spec.bits_per_sample.saturating_sub(1))) as f32;
-                reader.samples::<i32>().filter_map(|s| s.ok()).map(|s| s as f32 / max).collect()
-            }
-        };
-        if samples.is_empty() {
-            return Err(anyhow!("WAV contains no samples: {}", path.display()));
-        }
-        // Mix to mono
-        let mut mono: Vec<f32> = Vec::with_capacity(samples.len() / channels);
-        for frame in samples.chunks(channels) {
-            let sum: f32 = frame.iter().copied().sum();
-            mono.push(sum / frame.len() as f32);
-        }
-
-        let frame_size = 1024usize;
-        let hop = 512usize;
-        let mut feats = vec![0.0f32; FEATURE_BINS];
+        let (mono, sample_rate) = read_wav_mono(path)?;
+        // Use the exact same feature extraction path as live processing (FFT + log bands).
+        let mut proc = Processor::new(crate::config::Config::default(), self.clone());
+        let frame_size = proc.fft_len();
+        let hop = proc.hop();
         let mut count = 0u64;
         let mut i = 0usize;
         while i + frame_size <= mono.len() {
-            let frame = &mono[i..i + frame_size];
-            if frame_rms(frame) > db_to_linear(-50.0) {
-                compute_features(frame, sample_rate, &mut feats);
-                let pitch = detect_pitch(frame, sample_rate);
-                self.update(&feats, pitch, is_me);
-                count += 1;
-            }
+            let before = if is_me { proc.profile.me_count } else { proc.profile.not_me_count };
+            proc.learn_frame(&mono[i..i + frame_size], sample_rate, is_me);
+            let after = if is_me { proc.profile.me_count } else { proc.profile.not_me_count };
+            if after > before { count += 1; }
             i += hop;
         }
         if count == 0 {
             return Err(anyhow!("no voiced frames found in {}", path.display()));
         }
+        *self = proc.profile;
         Ok(())
     }
+}
+
+/// Read any supported WAV (8/16/24/32-bit int or 32-bit float) and mix it down to mono f32.
+pub fn read_wav_mono(path: &Path) -> Result<(Vec<f32>, u32)> {
+    let mut reader = hound::WavReader::open(path)
+        .with_context(|| format!("failed to open WAV {}", path.display()))?;
+    let spec = reader.spec();
+    let channels = spec.channels.max(1) as usize;
+    let sample_rate = spec.sample_rate;
+    let samples: Vec<f32> = match spec.sample_format {
+        hound::SampleFormat::Float => reader.samples::<f32>().filter_map(|s| s.ok()).collect(),
+        hound::SampleFormat::Int => {
+            let max = (1i64 << (spec.bits_per_sample.saturating_sub(1))) as f32;
+            reader.samples::<i32>().filter_map(|s| s.ok()).map(|s| s as f32 / max).collect()
+        }
+    };
+    if samples.is_empty() {
+        return Err(anyhow!("WAV contains no samples: {}", path.display()));
+    }
+    let mut mono: Vec<f32> = Vec::with_capacity(samples.len() / channels);
+    for frame in samples.chunks(channels) {
+        let sum: f32 = frame.iter().copied().sum();
+        mono.push(sum / frame.len() as f32);
+    }
+    Ok((mono, sample_rate))
+}
+
+/// Write mono f32 samples as a 16-bit PCM WAV.
+pub fn write_wav_mono(path: &Path, sample_rate: u32, samples: &[f32]) -> Result<()> {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(path, spec)
+        .with_context(|| format!("failed to create WAV {}", path.display()))?;
+    for &s in samples {
+        let v = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+        writer.write_sample(v)?;
+    }
+    writer.finalize()?;
+    Ok(())
 }
 
 fn sigmoid(x: f32) -> f32 {
@@ -240,50 +267,8 @@ pub fn frame_rms(frame: &[f32]) -> f32 {
     (sum / frame.len() as f32).sqrt()
 }
 
-/// Compute a compact log-mel-like magnitude feature vector for a frame.
-/// `out` must have length FEATURE_BINS.
-pub fn compute_features(frame: &[f32], sample_rate: u32, out: &mut [f32]) {
-    let n = frame.len();
-    out.fill(0.0);
-    if n == 0 { return; }
-
-    // Simple Hann-windowed DFT magnitudes via Goertzel-style bins is overkill to write;
-    // use a small real FFT via rustfft/realfft from the caller in the processor.
-    // This fallback computes coarse band energies in the time domain using zero-crossing
-    // and bandpassed energy approximations is not ideal. Instead we do a direct DFT
-    // for the small fixed sizes we use (1024) only when called standalone (enrollment).
-    // For live processing we use `compute_features_from_spectrum` below.
-    // Direct DFT (O(n*bins)) - fine for enrollment/offline.
-    let mut windowed = vec![0.0f32; n];
-    for i in 0..n {
-        let w = 0.5 * (1.0 - (2.0 * PI * i as f32 / (n as f32 - 1.0)).cos());
-        windowed[i] = frame[i] * w;
-    }
-    let min_hz = 60.0f32;
-    let max_hz = (sample_rate as f32 * 0.45).min(8000.0);
-    for (b, outv) in out.iter_mut().enumerate() {
-        let t = b as f32 / (FEATURE_BINS as f32 - 1.0);
-        let hz = min_hz * (max_hz / min_hz).powf(t);
-        let k = (hz * n as f32 / sample_rate as f32).round() as usize;
-        if k == 0 || k >= n / 2 { continue; }
-        // Goertzel for a single bin
-        let w = 2.0 * PI * k as f32 / n as f32;
-        let coeff = 2.0 * w.cos();
-        let mut s1 = 0.0f32;
-        let mut s2 = 0.0f32;
-        for &x in &windowed {
-            let s0 = x + coeff * s1 - s2;
-            s2 = s1;
-            s1 = s0;
-        }
-        let power = s1 * s1 + s2 * s2 - coeff * s1 * s2;
-        *outv = (power.max(1e-12)).ln();
-    }
-    // Normalize
-    normalize_vec(out);
-}
-
 /// Compute features from a real-FFT magnitude spectrum (length n/2+1).
+/// Used identically for live processing, enrollment, and offline WAV labeling.
 pub fn compute_features_from_spectrum(mags: &[f32], sample_rate: u32, out: &mut [f32]) {
     out.fill(0.0);
     let n_bins = mags.len();
@@ -326,14 +311,10 @@ fn normalize_vec(v: &mut [f32]) {
 pub fn detect_pitch(frame: &[f32], sample_rate: u32) -> Option<f32> {
     let n = frame.len();
     if n < 256 { return None; }
-    // Remove DC
+    // Remove DC. A rectangular window keeps the autocorrelation peak unbiased at low
+    // fundamental frequencies where only a few periods fit in the frame.
     let mean: f32 = frame.iter().sum::<f32>() / n as f32;
-    let mut buf: Vec<f32> = frame.iter().map(|s| s - mean).collect();
-    // Apply Hann window
-    for i in 0..n {
-        let w = 0.5 * (1.0 - (2.0 * PI * i as f32 / (n as f32 - 1.0)).cos());
-        buf[i] *= w;
-    }
+    let buf: Vec<f32> = frame.iter().map(|s| s - mean).collect();
     let energy: f32 = buf.iter().map(|s| s * s).sum();
     if energy < 1e-6 { return None; }
 
@@ -341,32 +322,89 @@ pub fn detect_pitch(frame: &[f32], sample_rate: u32) -> Option<f32> {
     let max_lag = ((sample_rate as f32 / 60.0) as usize).min(n - 2); // 60 Hz min
     if min_lag >= max_lag { return None; }
 
+    let mut correlations = vec![0.0f32; max_lag + 1];
     let mut best_lag = 0usize;
     let mut best_corr = 0.0f32;
-    // Normalized autocorrelation
+    // Energy-normalized autocorrelation
     for lag in min_lag..=max_lag {
         let mut corr = 0.0f32;
-        let mut e1 = 0.0f32;
-        let mut e2 = 0.0f32;
         let mut j = 0usize;
         while j + lag < n {
-            let a = buf[j];
-            let b = buf[j + lag];
-            corr += a * b;
-            e1 += a * a;
-            e2 += b * b;
+            corr += buf[j] * buf[j + lag];
             j += 1;
         }
-        let denom = (e1 * e2).sqrt().max(1e-9);
-        let norm = corr / denom;
+        let norm = corr / energy;
+        correlations[lag] = norm;
         if norm > best_corr {
             best_corr = norm;
             best_lag = lag;
         }
     }
 
-    if best_corr < 0.6 || best_lag == 0 {
+    if best_corr < 0.5 || best_lag == 0 {
         return None;
     }
-    Some(sample_rate as f32 / best_lag as f32)
+    // Parabolic interpolation around the peak for sub-sample lag accuracy.
+    let refined_lag = if best_lag > min_lag && best_lag < max_lag {
+        let y0 = correlations[best_lag - 1];
+        let y1 = correlations[best_lag];
+        let y2 = correlations[best_lag + 1];
+        let denom = y0 - 2.0 * y1 + y2;
+        if denom.abs() > 1e-9 {
+            let delta = (0.5 * (y0 - y2) / denom).clamp(-0.5, 0.5);
+            best_lag as f32 + delta
+        } else {
+            best_lag as f32
+        }
+    } else {
+        best_lag as f32
+    };
+    Some(sample_rate as f32 / refined_lag)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f32::consts::PI;
+
+    fn sine(freq_hz: f32, sample_rate: u32, n: usize, amp: f32) -> Vec<f32> {
+        (0..n)
+            .map(|i| amp * (2.0 * PI * freq_hz * i as f32 / sample_rate as f32).sin())
+            .collect()
+    }
+
+    #[test]
+    fn pitch_detection_finds_fundamental() {
+        let frame = sine(150.0, 48000, 1024, 0.3);
+        let pitch = detect_pitch(&frame, 48000).expect("should detect pitch");
+        assert!((pitch - 150.0).abs() < 3.0, "detected {:.1} Hz, expected ~150 Hz", pitch);
+    }
+
+    #[test]
+    fn pitch_detection_rejects_silence() {
+        assert_eq!(detect_pitch(&vec![0.0; 1024], 48000), None);
+    }
+
+    #[test]
+    fn cosine_similarity_basics() {
+        assert!((cosine_similarity(&[1.0, 0.0], &[1.0, 0.0]) - 1.0).abs() < 1e-5);
+        assert!((cosine_similarity(&[1.0, 0.0], &[-1.0, 0.0]) + 1.0).abs() < 1e-5);
+        assert!(cosine_similarity(&[1.0, 0.0], &[0.0, 1.0]).abs() < 1e-5);
+    }
+
+    #[test]
+    fn profile_prefers_enrolled_voice() {
+        let mut proc = Processor::new(crate::config::Config::default(), VoiceProfile::default());
+        for _ in 0..40 {
+            proc.learn_frame(&sine(160.0, 48000, 1024, 0.25), 48000, true);
+            proc.learn_frame(&sine(260.0, 48000, 1024, 0.25), 48000, false);
+        }
+        // Score an "me"-like frame vs a "not-me"-like frame using learned means directly.
+        let me_feat = proc.profile.me_mean.clone();
+        let not_me_feat = proc.profile.not_me_mean.clone();
+        assert!(proc.profile.score(&me_feat, Some(160.0)) > proc.profile.score(&not_me_feat, Some(260.0)));
+        let mut f = [0.0; FEATURE_BINS];
+        compute_features_from_spectrum(&vec![0.1; 513], 48000, &mut f);
+        assert_eq!(f.len(), FEATURE_BINS);
+    }
 }

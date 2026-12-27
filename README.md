@@ -6,17 +6,19 @@ The goal: **only your voice gets through** — even when parents, roommates, or 
 
 Choose between a **plain background process** (lowest overhead, no UI) or an optional **system-tray mode** with a menu for quick controls.
 
-> **Honest expectations:** This is v0.1 built with lightweight DSP + an enrolled acoustic profile, **not** a neural source-separation model. It can strongly suppress voices that don't match your enrolled pitch/spectral signature and environmental noise, but a single mic physically capturing overlapping speech cannot be separated perfectly. See [TODO](#todo--notes-for-future-agents) for the planned ML upgrade path.
+> **Honest expectations:** This is v0.1 built with lightweight DSP + an enrolled acoustic profile, **not** a neural source-separation model. It can strongly suppress voices that don't match your enrolled pitch/spectral signature and environmental noise, but a single mic physically capturing overlapping speech cannot be separated perfectly. See [TODO](#todo-and-notes-for-future-agents) for the planned ML upgrade path.
 
 ## Features
 
-- **Your-voice isolation** — enroll ~20 s of your voice; the app builds a pitch + log-spaced spectral profile and gates out frames that don't match. You can explicitly teach it with `label ... --as me` / `--as not-me` when someone sounds similar to you.
-- **Live correction from the tray** — "Label last audio: ME" and "Label last audio: NOT ME" adjust the profile on the fly and save it.
-- **Extreme gain control** — `--gain-db` accepts large positive boosts (e.g. `+30`) or large negative attenuation (e.g. `-60`) on your voice only.
-- **Automatic dynamic leveling (AGC)** — target RMS in dBFS (`--target-dbfs`, default `-16`); fast attack on loud voice, slow release so quiet speech comes up smoothly without clipping or pumping.
+- **Your-voice isolation** — enroll ~20 s of your voice; the app builds a pitch + log-spaced spectral profile and gates out frames that don't match. Explicit `me` / `not-me` labeling teaches it about lookalike voices or the TV.
+- **Live correction** — label the most recent audio from the tray menu or from any script/hotkey via localhost IPC (`microphone-utilities send me`, `send not-me`).
+- **Extreme gain control** — `--gain-db` accepts large positive boosts (e.g. `+30`) or large negative attenuation (e.g. `-60`) on your voice only; a soft-knee brickwall limiter prevents clipping at extreme boosts.
+- **Automatic dynamic leveling (AGC)** — target RMS in dBFS (`--target-dbfs`, default `-16`); fast attack on loud voice, slow release so quiet speech comes up smoothly. AGC holds during pauses so it never lifts the noise floor.
 - **Stereo presence from mono** — subtle high-mid presence EQ (2–5 kHz) + stereo decorrelation/widening so a sideways mono mic sounds more direct and front-facing.
+- **Persistent settings + hot reload** — `settings.toml` next to `profile.toml` stores gain, AGC target, isolation, limiter ceiling, and device names. Editing it while running takes effect immediately.
+- **Offline WAV processing** — `process in.wav out.wav` runs the exact same DSP pipeline without audio hardware; handy for testing and batch cleanup.
 - **Two run modes** — `--mode background` (default, no GUI, smallest footprint) and `--mode tray` (requires `--features tray`).
-- **Low CPU / small binary** — optimized Rust release build, 1024-point real FFT per 256-sample hop, no Python runtime, no model inference at runtime.
+- **Low CPU** — optimized Rust release build, 1024-point real FFT per 256-sample hop with 4x pitch decimation; ~100–150 µs/frame (~2% of one core) on typical hardware, no Python runtime, no model inference.
 
 ## How routing works
 
@@ -63,7 +65,7 @@ rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
 cargo +stable-x86_64-pc-windows-gnu build --release --features tray
 ```
 
-The binary is at `target\release\microphone-utilities.exe`. Omit `--features tray` if you only want the lean background process.
+The binary is at `target\release\microphone-utilities.exe`. Omit `--features tray` if you only want the lean background process. Run `cargo test` for the unit test suite.
 
 ### 2. Enroll your voice
 
@@ -93,7 +95,18 @@ And add more of your own voice when needed:
 microphone-utilities label me_quiet.wav --as me
 ```
 
-In tray mode you can also click **Label last audio: ME / NOT ME** right after hearing a false rejection or false acceptance.
+Offline processing also uses the same feature extraction as live audio:
+
+```powershell
+microphone-utilities process parent.wav cleaned.wav --gain-db 6 --no-auto-level
+```
+
+While running, you can label the last voiced frame without tray mode:
+
+```powershell
+microphone-utilities send me
+microphone-utilities send not-me
+```
 
 ### 4. Run
 
@@ -103,41 +116,90 @@ microphone-utilities --output "CABLE Input"
 
 # With tray controls:
 microphone-utilities --mode tray --output "CABLE Input"
+
+# Save current settings as defaults for future runs:
+microphone-utilities --gain-db 6 --output "CABLE Input" --save-settings
 ```
 
-Check the profile anytime:
+Check the profile and resolved settings anytime:
 
 ```powershell
 microphone-utilities profile-info
+microphone-utilities settings
 ```
 
 ## CLI reference
+
+Global options may appear before or after the subcommand.
 
 | Option / command | Description |
 | --- | --- |
 | `--mode background\|tray` | No-UI process (default) or system tray menu |
 | `--input <substr>` | Input device to capture (default device if omitted) |
 | `--output <substr>` | Output device (use a virtual cable to act as a mic) |
-| `--gain-db <f32>` | Extra dB gain on your voice; large positive or negative values allowed (default `0`) |
+| `--gain-db <f32>` | Extra dB gain on your voice; large positive or negative values allowed (can be negative, e.g. `--gain-db -12`) |
 | `--target-dbfs <f32>` | AGC target loudness, lower is quieter (default `-16`, typical `-18` to `-12`) |
-| `--no-auto-level` | Turn off AGC (on by default) |
+| `--auto-level` / `--no-auto-level` | Force AGC on/off, overriding `settings.toml` |
 | `--isolation <0..1>` | Strength of non-matching voice suppression (default `0.92`) |
-| `--no-presence` | Turn off stereo presence enhancement (on by default) |
+| `--presence` / `--no-presence` | Force stereo presence enhancement on/off |
+| `--limiter-dbfs <f32>` | Brickwall peak ceiling in dBFS (default `-0.5`) |
+| `--stats` | Print DSP/CPU telemetry every 1 s instead of 5 s |
+| `--save-settings` | Persist effective settings to `settings.toml` |
 | `--profile <path>` | Custom profile TOML path |
 | `list-devices` | List input/output devices |
 | `enroll --seconds N [--sample-out FILE]` | Record and learn your voice |
 | `label FILE --as me\|not-me` | Train on an existing WAV sample |
 | `profile-info` | Print profile stats |
+| `settings` | Print resolved settings and config paths |
+| `send <command>` | Send a live control command over localhost IPC |
+| `process IN_WAV OUT_WAV` | Offline WAV → WAV processing |
+| `run` | Run the live processor (default if no subcommand given) |
+
+### Settings file
+
+`settings.toml` lives beside `profile.toml` (`%APPDATA%\Microphone Utilities\Microphone Utilities\config\settings.toml`):
+
+```toml
+gain_db = 0.0
+target_dbfs = -16.0
+auto_level = true
+isolation = 0.92
+presence = true
+noise_floor_dbfs = -55.0
+max_agc_gain_db = 36.0
+limiter_dbfs = -0.5
+input = "HP Webcam"          # optional device substring
+output = "CABLE Input"       # optional device substring
+```
+
+Explicit CLI flags override the file for that run. Edit the file while running to hot-reload settings; live `send` / tray changes are saved back to `settings.toml` on exit.
+
+### Live IPC commands
+
+The running instance listens on `127.0.0.1:47891` (localhost only):
+
+```powershell
+microphone-utilities send status
+microphone-utilities send me
+microphone-utilities send not-me
+microphone-utilities send bypass
+microphone-utilities send gain 6
+microphone-utilities send gain -12
+microphone-utilities send isolation 0.8
+microphone-utilities send auto-level off
+microphone-utilities send presence on
+microphone-utilities send quit
+```
 
 ## How the current pipeline works
 
 1. `cpal` captures input, mixes to mono, and feeds 1024-sample Hann-windowed frames with a 256-sample hop.
-2. `realfft` computes magnitudes → 64 log-spaced bands → L2-normalized feature vector.
-3. Autocorrelation estimates fundamental pitch (60–500 Hz).
-4. `VoiceProfile::score` blends cosine similarity against enrolled `me` / `not-me` means with a pitch-range match (soft falloff outside your pitch distribution).
-5. A noise-floor tracker + profile score produce a smoothed voice probability and gain envelope (fast attack, slower release to avoid choppiness).
-6. AGC drives post-gate RMS toward `--target-dbfs`, then applies `--gain-db` and a high-pass + presence shelf.
-7. Inverse FFT + overlap-add → linear resampling → subtle stereo widening → output ring buffer → `cpal` output stream.
+2. `realfft` computes magnitudes → 64 log-spaced bands → z-scored feature vector (identical for live, enrollment, offline labeling, and offline processing).
+3. Energy-normalized autocorrelation with parabolic interpolation estimates fundamental pitch (60–500 Hz) every 4th frame.
+4. `VoiceProfile::score` blends cosine similarity against enrolled `me` / `not-me` means with an out-of-range pitch gate.
+5. Noise-floor EMA, spectral-flatness penalty, and profile score produce a smoothed voice probability and gain envelope.
+6. AGC drives post-gate RMS toward `--target-dbfs` (holding during silence), then applies `--gain-db` and a high-pass + presence shelf.
+7. Exact Hann COLA overlap-add → soft-knee brickwall limiter → stateful fractional linear resampling → subtle stereo widening → ring buffer → `cpal` output stream.
 
 ## License
 
@@ -147,48 +209,51 @@ GNU General Public License v3.0 (or any later version). See [LICENSE](LICENSE).
 
 ## TODO (and notes for future agents)
 
-### Product / feature TODO
+### Remaining product / feature TODO
 
 - [ ] **Neural speaker isolation (optional feature flag):** integrate a lightweight speaker-embedding + mask estimator (e.g. Silero VAD / SpeechBrain-style ECAPA embedding + small GRU/CNN mask, or `ort` / ONNX Runtime with a quantized model) as an optional `--ml` backend while keeping the DSP path as the zero-dependency fast path.
-- [ ] **Better non-voice rejection:** TV/music often has wideband spectra; add a dedicated music/noise classifier or spectral-flatness + harmonicity features so TV speech and music are rejected even at high volume.
 - [ ] **True spatial/direct stereo:** replace the current amplitude-imbalance widening with short ITD (Haas delay, ~10–30 µs) + mild HRTF-ish shelf and mono-compatibility check; expose `--presence-strength`.
-- [ ] **Real-time labeling FIFO/IPC:** let external scripts/hotkeys send `ControlMsg::LabelMe` / `LabelNotMe` while running in background mode (currently only tray mode has live buttons).
 - [ ] **Auto-start on login + Windows service / scheduled task helper** and a `--daemon` flag that detaches cleanly.
-- [ ] **Config file for persistent settings** (gain, target dBFS, isolation, device names) separate from `profile.toml`; hot-reload on change.
-- [ ] **Clipping/limiter stage** after `--gain-db` so extreme boosts can't distort downstream apps.
-- [ ] **Latency and CPU telemetry** (`--stats`) plus an benchmark harness with recorded WAV fixtures.
-- [ ] **Cross-platform support:** macOS (CoreAudio) and Linux (PulseAudio/PipeWire) via `cpal`, plus a CPU-only/offline WAV processor mode (`microphone-utilities process in.wav out.wav`) that doesn't require audio hardware.
+- [ ] **Cross-platform verification:** macOS (CoreAudio) and Linux (PulseAudio/PipeWire) via `cpal` (code is largely portable but only Windows WASAPI has been built/tested).
 - [ ] **GUI calibration wizard** showing live voice probability and pitch vs enrolled range.
+- [ ] **IPC authentication token:** localhost TCP currently has no auth; any local process can send control commands. Add a per-run random token written to a user-only file and required by `send`.
+- [ ] **Higher-quality resampler:** current stateful fractional linear resampler is continuous but not band-limited; consider a windowed-sinc / polyphase resampler when input/output rates differ substantially.
+- [ ] **End-to-end latency & underrun telemetry:** current `--stats` reports DSP µs/frame; add measured capture-to-output latency and ring-buffer underrun counts.
 
-### Known issues to fix first
+### Completed (v0.1)
 
-- [ ] `audio.rs::push_processed_to_rb` resampling: the phase bookkeeping (`resamp_phase` carried across hops) is approximate. At `in_rate == out_rate` it works cleanly; at mismatched rates it can drift or drop samples. Replace with a proper fractional-delay / sinc resampler or force device rates to match.
-- [ ] `dsp.rs::process_frame` inverse-FFT normalization uses an approximate Hann COLA constant; verify unity gain with a sine-wave test and derive the exact factor (`1 / sum(window^2) * hop` style constant).
-- [ ] AGC decay toward `1.0` during silence multiplies the noise floor; gate AGC update properly when `p < 0.45` and hold instead of decaying.
-- [ ] `ControlMsg` channel (`tx`/`rx`) is only consumed in background mode; tray mode sends `SetGainDb` into an unconsumed channel. Either run `run_control_loop` on a thread in tray mode or apply control messages directly inside `tray.rs` (gain already applied directly; other variants need wiring).
-- [ ] `profile.rs::compute_features` (Goertzel fallback used by `learn_from_wav`) and `dsp.rs::compute_features_from_spectrum` compute different scalings per band; unify them so offline labeling and live scoring use identical features.
-- [ ] `tray.rs` uses deprecated `EventLoop::run`; migrate to `ApplicationHandler` / `run_app` when convenient.
-- [ ] No unit tests yet. Add tests for `detect_pitch`, `compute_features_from_spectrum`, `VoiceProfile::score`, and the DSP unity-gain / gate attenuation behavior.
+- [x] Exact Hann COLA normalization + unity-gain sine test.
+- [x] Unified spectral feature extraction for live, enrollment, and offline labeling.
+- [x] AGC hold during silence (no noise-floor lifting).
+- [x] Spectral-flatness noise penalty + out-of-range pitch gating.
+- [x] Soft-knee brickwall limiter after extreme gain.
+- [x] Stateful fractional resampler (no phase drift across hops).
+- [x] `ApplicationHandler` / `run_app` tray migration + threaded control loop shared with background mode.
+- [x] `settings.toml` persistence, CLI overrides, and hot reload.
+- [x] Localhost IPC control (`send <command>`) including live `me` / `not-me` labeling.
+- [x] Offline `process IN_WAV OUT_WAV` mode and `--stats` telemetry.
+- [x] Unit test suite (pitch, features, profile scoring, unity gain, limiter, gate, resampler, IPC parsing).
 
 ### Notes for future agents
 
 **Architecture (start here):**
-- `src/main.rs` — clap CLI, `SharedState`, `ControlMsg`, thread orchestration, `run_control_loop`.
-- `src/config.rs` — `Config` (runtime DSP params) + `resolve_profile_path` (`directories` crate → `%APPDATA%\Microphone Utilities\Microphone Utilities\config\profile.toml`).
-- `src/profile.rs` — `VoiceProfile` (serde TOML), `FEATURE_BINS = 64` log-spaced bands 60 Hz..min(8 kHz, nyquist), `cosine_similarity`, `detect_pitch` (normalized autocorrelation, 60–500 Hz), `compute_features` (Goertzel, offline) and `compute_features_from_spectrum` (live), `learn_from_wav` (hound).
-- `src/dsp.rs` — `Processor`: 1024-pt `realfft` FFT, 256 hop, Hann window, overlap-add, VAD/noise-EMA, profile scoring, smoothed gain, AGC, frequency-domain gain + presence EQ, `mark_last_as_me/not_me` for live labeling.
-- `src/audio.rs` — `cpal` device selection (`pick_input`/`pick_output`, substring match, prefer f32/48 kHz), `enroll`, `run_live`, ring buffer, stereo widening, resampling.
-- `src/tray.rs` — optional (`--features tray`) `tray-icon` 0.19 + `muda` 0.15 + `winit` 0.30 event loop with `UserEvent` forwarding.
+- `src/main.rs` — clap CLI (global options), `resolve_config`, `SharedState`, `ControlMsg`, `run_control_loop` (with settings hot-reload), thread orchestration.
+- `src/config.rs` — `Config` (runtime DSP params + optional device substrings), `Config::load`/`save`/`apply_cli`, `settings_path`, `resolve_profile_path` (`directories` → `%APPDATA%\Microphone Utilities\Microphone Utilities\config\profile.toml`).
+- `src/profile.rs` — `VoiceProfile` (serde TOML), `FEATURE_BINS = 64`, `compute_features_from_spectrum`, `detect_pitch`, `score`, `learn_from_wav`, `read_wav_mono`/`write_wav_mono`, tests.
+- `src/dsp.rs` — `Processor`: 1024-pt `realfft` FFT, 256 hop, Hann + exact COLA OLA, noise EMA, flatness penalty, VAD, profile scoring, smoothed gain, AGC hold, high-pass + presence shelf, soft limiter, telemetry, `mark_last_as_me/not_me`, `learn_frame`, tests.
+- `src/audio.rs` — `cpal` device selection, `enroll`, `Resampler`, `process_wav`, `run_live`, ring buffer, stereo widening, tests.
+- `src/ipc.rs` — localhost TCP control server (`127.0.0.1:47891`), `parse_command`, `send_command`, tests.
+- `src/tray.rs` — optional (`--features tray`) `tray-icon` 0.19 + `winit` 0.30 `ApplicationHandler` menu; forwards all actions through `ControlMsg`.
 
 **Invariants & conventions:**
 - Keep `--mode background` free of GUI dependencies; tray is behind the `tray` Cargo feature.
 - Preserve GPL-3.0-or-later licensing (`Cargo.toml` `license`, `LICENSE` file, README notice).
-- Profile TOML schema must stay backward-compatible (`version = 1` field); if feature layout changes, bump `version` and migrate in `VoiceProfile::load`.
+- Profile TOML schema must stay backward-compatible (`version = 1`); if feature layout changes, bump `version` and migrate in `VoiceProfile::load`. `Config` uses `#[serde(default)]` so new fields can be added safely.
 - Any new ML dependency must be optional behind a feature so default builds stay small and fast.
+- `process`, `label`, and live processing must share `Processor::learn_frame` / `process_frame` so features never drift.
 
 **Build environment gotcha (this machine):**
-- Default Rust toolchain is `stable-x86_64-pc-windows-msvc`, but Visual Studio's `link.exe` is **not installed**, so MSVC builds fail at link time. Use `cargo +stable-x86_64-pc-windows-gnu build --release --features tray` with MinGW-w64 on `PATH` (a portable WinLibs GCC was extracted to `C:\Users\Vboys.V4ALIENWARE\AppData\Local\Temp\opencode\mingw\mingw64\bin` for local verification; don't commit that path).
-- Verified working: `cargo +stable-x86_64-pc-windows-gnu build --release --features tray` produces `target\release\microphone-utilities.exe`; `--help` and `list-devices` run cleanly.
+- Default Rust toolchain is `stable-x86_64-pc-windows-msvc`, but Visual Studio's `link.exe` is **not installed**, so MSVC builds fail at link time. Use `cargo +stable-x86_64-pc-windows-gnu` with MinGW-w64 on `PATH` (a portable WinLibs GCC was extracted under `C:\Users\Vboys.V4ALIENWARE\AppData\Local\Temp\opencode\mingw\mingw64\bin` for local verification; don't commit that path).
 
 **Useful verification commands:**
 ```powershell
@@ -197,4 +262,6 @@ cargo +stable-x86_64-pc-windows-gnu build --release
 cargo +stable-x86_64-pc-windows-gnu build --release --features tray
 .\target\release\microphone-utilities.exe list-devices
 .\target\release\microphone-utilities.exe profile-info
+.\target\release\microphone-utilities.exe settings --gain-db 6
+.\target\release\microphone-utilities.exe process in.wav out.wav
 ```
