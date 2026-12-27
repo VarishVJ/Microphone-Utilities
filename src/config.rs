@@ -39,7 +39,7 @@ pub fn resolve_profile_path(explicit: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(p) = explicit {
         return Ok(p);
     }
-    let dirs = ProjectDirs::from("dev", "mic-isolator", "mic-isolator")
+    let dirs = ProjectDirs::from("dev", "Microphone Utilities", "Microphone Utilities")
         .ok_or_else(|| anyhow!("could not resolve config directory"))?;
     let dir = dirs.config_dir();
     std::fs::create_dir_all(dir)?;

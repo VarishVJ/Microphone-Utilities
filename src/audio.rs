@@ -145,7 +145,7 @@ pub fn enroll(cli: &Cli, profile: &mut VoiceProfile, seconds: u32, sample_out: O
 
     let captured: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::with_capacity(sample_rate as usize * seconds as usize)));
     let captured_cb = captured.clone();
-    let err_fn = |e| eprintln!("[mic-isolator] input stream error: {}", e);
+    let err_fn = |e| eprintln!("[Microphone Utilities] input stream error: {}", e);
 
     let stream = match sup.sample_format() {
         cpal::SampleFormat::F32 => device.build_input_stream(&cfg, move |data: &[f32], _| push_mono(data, channels, &captured_cb), err_fn, None)?,
@@ -236,12 +236,12 @@ pub fn run_live(cli: Cli, processor: Arc<Mutex<Processor>>, state: Arc<SharedSta
     let out_rate = out_cfg.sample_rate.0;
     let out_channels = out_cfg.channels as usize;
 
-    eprintln!("[mic-isolator] input : {} ({} Hz, {} ch, {:?})", in_name, in_rate, in_channels, in_sup.sample_format());
-    eprintln!("[mic-isolator] output: {} ({} Hz, {} ch, {:?})", out_name, out_rate, out_channels, out_sup.sample_format());
+    eprintln!("[Microphone Utilities] input : {} ({} Hz, {} ch, {:?})", in_name, in_rate, in_channels, in_sup.sample_format());
+    eprintln!("[Microphone Utilities] output: {} ({} Hz, {} ch, {:?})", out_name, out_rate, out_channels, out_sup.sample_format());
     if out_rate != in_rate {
-        eprintln!("[mic-isolator] NOTE: input/output sample rates differ ({} vs {}). Basic linear resampling will be used.", in_rate, out_rate);
+        eprintln!("[Microphone Utilities] NOTE: input/output sample rates differ ({} vs {}). Basic linear resampling will be used.", in_rate, out_rate);
     }
-    eprintln!("[mic-isolator] Tip: set --output to a virtual cable (e.g. 'CABLE Input' / VB-CABLE) and select that cable as your mic in apps.");
+    eprintln!("[Microphone Utilities] Tip: set --output to a virtual cable (e.g. 'CABLE Input' / VB-CABLE) and select that cable as your mic in apps.");
 
     // Ring buffer between input and output callbacks.
     let rb = Arc::new(Mutex::new(std::collections::VecDeque::<f32>::with_capacity(out_rate as usize)));
@@ -261,7 +261,7 @@ pub fn run_live(cli: Cli, processor: Arc<Mutex<Processor>>, state: Arc<SharedSta
     let resamp_step = in_rate as f64 / out_rate as f64;
     let mut last_sample: f32 = 0.0;
 
-    let err_fn = |e| eprintln!("[mic-isolator] stream error: {}", e);
+    let err_fn = |e| eprintln!("[Microphone Utilities] stream error: {}", e);
 
     // Input stream: capture -> mono -> process -> push stereo (or mono) samples at input rate into ring
     let in_stream = match in_sup.sample_format() {
@@ -302,7 +302,7 @@ pub fn run_live(cli: Cli, processor: Arc<Mutex<Processor>>, state: Arc<SharedSta
         std::thread::sleep(Duration::from_millis(100));
         if last_status.elapsed() >= Duration::from_secs(5) {
             let p = processor.lock();
-            eprintln!("[mic-isolator] voice_prob={:.2} rms={:.1} dBFS pitch={:?} agc_active={}",
+            eprintln!("[Microphone Utilities] voice_prob={:.2} rms={:.1} dBFS pitch={:?} agc_active={}",
                 p.last_voice_prob, p.last_rms_dbfs, p.last_pitch.map(|x| x.round() as i32), p.config.auto_level);
             last_status = Instant::now();
         }

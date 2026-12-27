@@ -1,6 +1,6 @@
-# mic-isolator
+# Microphone Utilities
 
-A small, low-overhead Rust background microphone processor for Windows.
+A small, low-overhead Rust background microphone utility for Windows.
 
 The goal: **only your voice gets through** — even when parents, roommates, or the TV are loud in the same room — with adjustable extreme gain boost or attenuation, automatic dynamic volume leveling (AGC), and a "talking directly to you" stereo presence effect from a mono microphone.
 
@@ -20,7 +20,7 @@ Choose between a **plain background process** (lowest overhead, no UI) or an opt
 
 ## How routing works
 
-`mic-isolator` reads from a physical mic (WASAPI via `cpal`) and writes processed audio to an **output device**. For apps (Discord, Zoom, OBS, games) to receive the cleaned audio, point `--output` at a **virtual audio cable input**, then select that cable's playback endpoint as your microphone in those apps.
+`Microphone Utilities` reads from a physical mic (WASAPI via `cpal`) and writes processed audio to an **output device**. For apps (Discord, Zoom, OBS, games) to receive the cleaned audio, point `--output` at a **virtual audio cable input**, then select that cable's playback endpoint as your microphone in those apps.
 
 Examples on Windows:
 - [VB-CABLE](https://vb-audio.com/Cable/) → output device named `CABLE Input`
@@ -30,19 +30,19 @@ Examples on Windows:
 List your devices first:
 
 ```powershell
-mic-isolator list-devices
+microphone-utilities list-devices
 ```
 
 Typical launch:
 
 ```powershell
-mic-isolator --input "HP Webcam" --output "CABLE Input" --gain-db 6
+microphone-utilities --input "HP Webcam" --output "CABLE Input" --gain-db 6
 ```
 
 Tray mode:
 
 ```powershell
-mic-isolator --mode tray --output "CABLE Input"
+microphone-utilities --mode tray --output "CABLE Input"
 ```
 
 ## Quick start
@@ -63,34 +63,34 @@ rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
 cargo +stable-x86_64-pc-windows-gnu build --release --features tray
 ```
 
-The binary is at `target\release\mic-isolator.exe`. Omit `--features tray` if you only want the lean background process.
+The binary is at `target\release\microphone-utilities.exe`. Omit `--features tray` if you only want the lean background process.
 
 ### 2. Enroll your voice
 
 ```powershell
-mic-isolator enroll --seconds 20
+microphone-utilities enroll --seconds 20
 ```
 
 Speak naturally at different volumes and distances. Optionally save the raw sample for review:
 
 ```powershell
-mic-isolator enroll --seconds 20 --sample-out my_voice.wav
+microphone-utilities enroll --seconds 20 --sample-out my_voice.wav
 ```
 
-The profile is stored in `%APPDATA%\mic-isolator\mic-isolator\config\profile.toml` (override with `--profile PATH`).
+The profile is stored in `%APPDATA%\Microphone Utilities\Microphone Utilities\config\profile.toml` (override with `--profile PATH`).
 
 ### 3. Teach it about lookalike voices
 
 Record a clip of the person who sounds similar (or the TV), then label it:
 
 ```powershell
-mic-isolator label parent.wav --as not-me
+microphone-utilities label parent.wav --as not-me
 ```
 
 And add more of your own voice when needed:
 
 ```powershell
-mic-isolator label me_quiet.wav --as me
+microphone-utilities label me_quiet.wav --as me
 ```
 
 In tray mode you can also click **Label last audio: ME / NOT ME** right after hearing a false rejection or false acceptance.
@@ -99,16 +99,16 @@ In tray mode you can also click **Label last audio: ME / NOT ME** right after he
 
 ```powershell
 # Efficient background process:
-mic-isolator --output "CABLE Input"
+microphone-utilities --output "CABLE Input"
 
 # With tray controls:
-mic-isolator --mode tray --output "CABLE Input"
+microphone-utilities --mode tray --output "CABLE Input"
 ```
 
 Check the profile anytime:
 
 ```powershell
-mic-isolator profile-info
+microphone-utilities profile-info
 ```
 
 ## CLI reference
@@ -157,7 +157,7 @@ GNU General Public License v3.0 (or any later version). See [LICENSE](LICENSE).
 - [ ] **Config file for persistent settings** (gain, target dBFS, isolation, device names) separate from `profile.toml`; hot-reload on change.
 - [ ] **Clipping/limiter stage** after `--gain-db` so extreme boosts can't distort downstream apps.
 - [ ] **Latency and CPU telemetry** (`--stats`) plus an benchmark harness with recorded WAV fixtures.
-- [ ] **Cross-platform support:** macOS (CoreAudio) and Linux (PulseAudio/PipeWire) via `cpal`, plus a CPU-only/offline WAV processor mode (`mic-isolator process in.wav out.wav`) that doesn't require audio hardware.
+- [ ] **Cross-platform support:** macOS (CoreAudio) and Linux (PulseAudio/PipeWire) via `cpal`, plus a CPU-only/offline WAV processor mode (`microphone-utilities process in.wav out.wav`) that doesn't require audio hardware.
 - [ ] **GUI calibration wizard** showing live voice probability and pitch vs enrolled range.
 
 ### Known issues to fix first
@@ -174,7 +174,7 @@ GNU General Public License v3.0 (or any later version). See [LICENSE](LICENSE).
 
 **Architecture (start here):**
 - `src/main.rs` — clap CLI, `SharedState`, `ControlMsg`, thread orchestration, `run_control_loop`.
-- `src/config.rs` — `Config` (runtime DSP params) + `resolve_profile_path` (`directories` crate → `%APPDATA%\mic-isolator\mic-isolator\config\profile.toml`).
+- `src/config.rs` — `Config` (runtime DSP params) + `resolve_profile_path` (`directories` crate → `%APPDATA%\Microphone Utilities\Microphone Utilities\config\profile.toml`).
 - `src/profile.rs` — `VoiceProfile` (serde TOML), `FEATURE_BINS = 64` log-spaced bands 60 Hz..min(8 kHz, nyquist), `cosine_similarity`, `detect_pitch` (normalized autocorrelation, 60–500 Hz), `compute_features` (Goertzel, offline) and `compute_features_from_spectrum` (live), `learn_from_wav` (hound).
 - `src/dsp.rs` — `Processor`: 1024-pt `realfft` FFT, 256 hop, Hann window, overlap-add, VAD/noise-EMA, profile scoring, smoothed gain, AGC, frequency-domain gain + presence EQ, `mark_last_as_me/not_me` for live labeling.
 - `src/audio.rs` — `cpal` device selection (`pick_input`/`pick_output`, substring match, prefer f32/48 kHz), `enroll`, `run_live`, ring buffer, stereo widening, resampling.
@@ -188,13 +188,13 @@ GNU General Public License v3.0 (or any later version). See [LICENSE](LICENSE).
 
 **Build environment gotcha (this machine):**
 - Default Rust toolchain is `stable-x86_64-pc-windows-msvc`, but Visual Studio's `link.exe` is **not installed**, so MSVC builds fail at link time. Use `cargo +stable-x86_64-pc-windows-gnu build --release --features tray` with MinGW-w64 on `PATH` (a portable WinLibs GCC was extracted to `C:\Users\Vboys.V4ALIENWARE\AppData\Local\Temp\opencode\mingw\mingw64\bin` for local verification; don't commit that path).
-- Verified working: `cargo +stable-x86_64-pc-windows-gnu build --release --features tray` produces `target\release\mic-isolator.exe`; `--help` and `list-devices` run cleanly.
+- Verified working: `cargo +stable-x86_64-pc-windows-gnu build --release --features tray` produces `target\release\microphone-utilities.exe`; `--help` and `list-devices` run cleanly.
 
 **Useful verification commands:**
 ```powershell
 cargo +stable-x86_64-pc-windows-gnu test
 cargo +stable-x86_64-pc-windows-gnu build --release
 cargo +stable-x86_64-pc-windows-gnu build --release --features tray
-.\target\release\mic-isolator.exe list-devices
-.\target\release\mic-isolator.exe profile-info
+.\target\release\microphone-utilities.exe list-devices
+.\target\release\microphone-utilities.exe profile-info
 ```

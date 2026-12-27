@@ -21,7 +21,7 @@ use dsp::Processor;
 use profile::VoiceProfile;
 
 #[derive(Parser, Debug, Clone)]
-#[command(name = "mic-isolator", version, about = "Background mic processor: isolates your voice, auto-levels, and enhances presence.")]
+#[command(name = "Microphone Utilities", version, about = "Microphone Utilities: background voice isolation, auto-leveling, and stereo presence.")]
 pub struct Cli {
     /// Run mode.
     #[arg(long, value_enum, default_value_t = RunMode::Background)]
@@ -171,11 +171,11 @@ fn run_processor(cli: Cli, config_path: PathBuf) -> Result<()> {
     let profile = VoiceProfile::load(&config_path).unwrap_or_default();
     if !profile.is_trained() {
         eprintln!(
-            "[mic-isolator] No voice profile found yet. Run `mic-isolator enroll` first for best isolation. \
+            "[Microphone Utilities] No voice profile found yet. Run `Microphone Utilities enroll` first for best isolation. \
              Continuing with generic voice detection."
         );
     } else {
-        eprintln!("[mic-isolator] Loaded voice profile: {}", config_path.display());
+        eprintln!("[Microphone Utilities] Loaded voice profile: {}", config_path.display());
     }
 
     let state = SharedState::new();
@@ -211,12 +211,12 @@ fn run_processor(cli: Cli, config_path: PathBuf) -> Result<()> {
         .name("mic-audio".into())
         .spawn(move || {
             if let Err(e) = audio::run_live(audio_cli, audio_processor, audio_state) {
-                eprintln!("[mic-isolator] audio error: {:#}", e);
+                eprintln!("[Microphone Utilities] audio error: {:#}", e);
             }
         })
         .context("failed to spawn audio thread")?;
 
-    eprintln!("[mic-isolator] Running. Press Ctrl+C to stop.");
+    eprintln!("[Microphone Utilities] Running. Press Ctrl+C to stop.");
     eprintln!("  mode={:?} gain_db={} auto_level={} isolation={} presence={}",
         cli.mode, cli.gain_db, status.0, status.1, status.2);
 
@@ -232,7 +232,7 @@ fn run_processor(cli: Cli, config_path: PathBuf) -> Result<()> {
             }
             #[cfg(not(feature = "tray"))]
             {
-                eprintln!("[mic-isolator] Tray mode requested but binary was built without --features tray. Running in background mode.");
+                eprintln!("[Microphone Utilities] Tray mode requested but binary was built without --features tray. Running in background mode.");
                 run_control_loop(rx, processor.clone(), state.clone(), config_path.clone())?;
             }
         }
@@ -243,9 +243,9 @@ fn run_processor(cli: Cli, config_path: PathBuf) -> Result<()> {
     // Save profile on exit (it may have been refined live)
     let prof = processor.lock().profile.clone();
     if let Err(e) = prof.save(&config_path) {
-        eprintln!("[mic-isolator] failed to save profile on exit: {:#}", e);
+        eprintln!("[Microphone Utilities] failed to save profile on exit: {:#}", e);
     }
-    eprintln!("[mic-isolator] Stopped.");
+    eprintln!("[Microphone Utilities] Stopped.");
     Ok(())
 }
 
@@ -264,7 +264,7 @@ fn run_control_loop(
                 }
                 ControlMsg::ToggleBypass => {
                     let prev = state.bypass.fetch_xor(true, Ordering::SeqCst);
-                    eprintln!("[mic-isolator] bypass = {}", !prev);
+                    eprintln!("[Microphone Utilities] bypass = {}", !prev);
                 }
                 ControlMsg::SetGainDb(v) => processor.lock().config.gain_db = v,
                 ControlMsg::SetIsolation(v) => processor.lock().config.isolation = v.clamp(0.0, 1.0),
@@ -274,13 +274,13 @@ fn run_control_loop(
                     let mut p = processor.lock();
                     p.mark_last_as_me();
                     let _ = p.profile.save(&config_path);
-                    eprintln!("[mic-isolator] labeled recent audio as ME and updated profile");
+                    eprintln!("[Microphone Utilities] labeled recent audio as ME and updated profile");
                 }
                 ControlMsg::LabelNotMe => {
                     let mut p = processor.lock();
                     p.mark_last_as_not_me();
                     let _ = p.profile.save(&config_path);
-                    eprintln!("[mic-isolator] labeled recent audio as NOT ME and updated profile");
+                    eprintln!("[Microphone Utilities] labeled recent audio as NOT ME and updated profile");
                 }
             },
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}

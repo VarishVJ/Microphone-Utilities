@@ -59,7 +59,7 @@ pub fn run_tray(
 
     let _tray_icon = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_tooltip("mic-isolator: voice isolated, auto-leveled")
+        .with_tooltip("Microphone Utilities: voice isolated, auto-leveled")
         .with_icon(make_icon()?)
         .build()?;
 

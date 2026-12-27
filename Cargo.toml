@@ -1,8 +1,8 @@
 ﻿[package]
-name = "mic-isolator"
+name = "microphone-utilities"
 version = "0.1.0"
 edition = "2021"
-description = "Background microphone processor that isolates your voice, auto-levels volume, and enhances presence."
+description = "Microphone Utilities: background voice isolation, auto-leveling, and stereo presence."
 license = "GPL-3.0-or-later"
 readme = "README.md"
 

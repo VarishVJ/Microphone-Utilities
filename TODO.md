@@ -1,6 +1,6 @@
 # TODO
 
-Tracking board for `mic-isolator`. See [README.md](README.md) for architecture and usage.
+Tracking board for **Microphone Utilities**. See [README.md](README.md) for architecture and usage.
 
 ## Product / feature TODO
 
@@ -31,7 +31,7 @@ Tracking board for `mic-isolator`. See [README.md](README.md) for architecture a
 
 **File map:**
 - `src/main.rs` — CLI (`clap`), `SharedState`, `ControlMsg`, background control loop.
-- `src/config.rs` — `Config` and profile path resolution (`%APPDATA%\mic-isolator\mic-isolator\config\profile.toml`).
+- `src/config.rs` — `Config` and profile path resolution (`%APPDATA%\Microphone Utilities\Microphone Utilities\config\profile.toml`).
 - `src/profile.rs` — `VoiceProfile` (TOML via `serde`), 64 log-spaced spectral bands (60 Hz..min(8 kHz, nyquist)), normalized autocorrelation pitch detector (60–500 Hz), `score` blending `me` vs `not-me` cosine similarity with pitch range, `learn_from_wav` via `hound`.
 - `src/dsp.rs` — `Processor`: 1024-pt `realfft` FFT / 256 hop, Hann + OLA, noise-floor EMA, VAD, smoothed voice gain, AGC, high-pass + 2–5 kHz presence shelf, live `mark_last_as_me/not_me`.
 - `src/audio.rs` — `cpal` capture/playback, substring device selection (prefers f32/48 kHz), `enroll`, `run_live`, ring buffer, resampling, stereo widening.
@@ -53,6 +53,6 @@ Tracking board for `mic-isolator`. See [README.md](README.md) for architecture a
 cargo +stable-x86_64-pc-windows-gnu test
 cargo +stable-x86_64-pc-windows-gnu build --release
 cargo +stable-x86_64-pc-windows-gnu build --release --features tray
-.\target\release\mic-isolator.exe list-devices
-.\target\release\mic-isolator.exe profile-info
+.\target\release\microphone-utilities.exe list-devices
+.\target\release\microphone-utilities.exe profile-info
 ```
