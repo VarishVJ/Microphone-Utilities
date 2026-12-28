@@ -1,0 +1,666 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Microphone Utilities - Feature Manager</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f4f6f8;
+    --panel: #ffffff;
+    --panel-2: #f8fafb;
+    --text: #172027;
+    --muted: #5d6b76;
+    --border: #dfe5ea;
+    --accent: #1f9d6f;
+    --accent-strong: #16825b;
+    --accent-soft: #e3f6ee;
+    --danger: #c0392b;
+    --danger-soft: #fdecea;
+    --warn-bg: #fff8e6;
+    --warn-border: #f0c36d;
+    --warn-text: #6b4a05;
+    --shadow: 0 12px 32px rgba(19, 35, 48, 0.12);
+    --radius: 14px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1419;
+      --panel: #171e25;
+      --panel-2: #1b242c;
+      --text: #e9eff4;
+      --muted: #9aabb8;
+      --border: #2a3641;
+      --accent: #40c88c;
+      --accent-strong: #2fae78;
+      --accent-soft: #15352a;
+      --danger: #ff7b6e;
+      --danger-soft: #3a201d;
+      --warn-bg: #2c2412;
+      --warn-border: #6b521d;
+      --warn-text: #f2d18a;
+      --shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 15px/1.45 "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+  }
+  button, input { font: inherit; color: inherit; }
+  .hidden { display: none !important; }
+  .top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 18px clamp(16px, 4vw, 40px);
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    position: sticky;
+    top: 0;
+    z-index: 5;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .logo {
+    width: 40px; height: 40px; border-radius: 12px;
+    background: var(--accent);
+    display: grid; place-items: center;
+    color: #fff;
+    box-shadow: 0 4px 14px rgba(31, 157, 111, 0.35);
+  }
+  .brand h1 { margin: 0; font-size: 17px; letter-spacing: 0.1px; }
+  .brand p { margin: 0; font-size: 12.5px; color: var(--muted); }
+  .chip {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 6px 11px; border-radius: 999px;
+    background: var(--panel-2); border: 1px solid var(--border);
+    font-size: 12.5px; color: var(--muted); white-space: nowrap;
+  }
+  .chip .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
+  .chip.off .dot { background: var(--muted); }
+  main { max-width: 980px; margin: 0 auto; padding: 26px clamp(16px, 4vw, 40px) 64px; }
+  h2 { margin: 0; font-size: 18px; }
+  .section-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 14px; }
+  .section-head p { margin: 4px 0 0; font-size: 13px; color: var(--muted); }
+  .panel {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 20px;
+    margin-bottom: 22px; box-shadow: 0 1px 2px rgba(0,0,0,0.03);
+  }
+  .panel.muted-panel { background: var(--panel-2); color: var(--muted); }
+  .cards { display: grid; gap: 12px; }
+  .card {
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 16px;
+    padding: 15px 16px; border: 1px solid var(--border); border-radius: 12px;
+    background: var(--panel-2);
+  }
+  .card-body { min-width: 0; }
+  .card-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-weight: 650; }
+  .badge {
+    font-size: 11px; padding: 2px 7px; border-radius: 999px;
+    background: var(--accent-soft); color: var(--accent-strong); font-weight: 650;
+  }
+  .badge.core { background: var(--panel); color: var(--muted); border: 1px solid var(--border); }
+  .card-desc { margin: 4px 0 7px; font-size: 13.5px; color: var(--muted); }
+  .meta { font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 6px 14px; }
+  .btn {
+    border: 1px solid transparent; border-radius: 9px; cursor: pointer;
+    padding: 8px 14px; font-weight: 600; font-size: 13.5px;
+    background: var(--panel); color: var(--text);
+    transition: background .12s, border-color .12s, transform .05s;
+    white-space: nowrap;
+  }
+  .btn:active { transform: translateY(1px); }
+  .btn.primary { background: var(--accent); color: #fff; }
+  .btn.primary:hover { background: var(--accent-strong); }
+  .btn.ghost { background: transparent; border-color: var(--border); }
+  .btn.ghost:hover { background: var(--panel-2); }
+  .btn.danger { background: var(--danger); color: #fff; }
+  .btn.danger:hover { filter: brightness(1.07); }
+  .btn.soft-danger { background: var(--danger-soft); color: var(--danger); border-color: transparent; }
+  .btn.soft-danger:hover { border-color: var(--danger); }
+  .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .icon-btn {
+    width: 34px; height: 34px; display: inline-grid; place-items: center;
+    border-radius: 9px; border: 1px solid var(--border);
+    background: var(--panel); cursor: pointer; color: var(--muted);
+    transition: background .12s, color .12s, border-color .12s;
+    position: relative; flex: none;
+  }
+  .icon-btn:hover { color: var(--text); background: var(--panel-2); border-color: var(--muted); }
+  .icon-btn.danger-icon:hover { color: var(--danger); border-color: var(--danger); background: var(--danger-soft); }
+  /* Hover/focus tooltips */
+  .tip { position: relative; }
+  .tip::after {
+    content: attr(data-tip);
+    position: absolute; bottom: calc(100% + 8px); left: 50%;
+    transform: translateX(-50%) translateY(4px);
+    background: #0d1117; color: #f4f7fa;
+    border: 1px solid rgba(255,255,255,0.12);
+    padding: 6px 10px; border-radius: 7px;
+    font-size: 12px; font-weight: 500; line-height: 1.25;
+    white-space: nowrap; pointer-events: none;
+    opacity: 0; transition: opacity .12s ease, transform .12s ease;
+    box-shadow: 0 6px 18px rgba(0,0,0,0.28);
+    z-index: 40;
+  }
+  .tip:hover::after, .tip:focus-visible::after, .tip:focus::after {
+    opacity: 1; transform: translateX(-50%) translateY(0);
+  }
+  .tip.tip-left::after { left: auto; right: 0; transform: translateY(4px); }
+  .tip.tip-left:hover::after, .tip.tip-left:focus-visible::after { transform: translateY(0); }
+  /* Recommendations */
+  #recSection { margin-bottom: 22px; }
+  .rec-list { display: grid; gap: 10px; }
+  .rec-card {
+    background: var(--warn-bg); border: 1px solid var(--warn-border);
+    color: var(--warn-text); border-radius: var(--radius);
+    padding: 15px 16px; display: flex; gap: 14px; align-items: flex-start;
+    justify-content: space-between;
+  }
+  .rec-main { display: flex; gap: 12px; align-items: flex-start; min-width: 0; }
+  .rec-icon {
+    width: 30px; height: 30px; border-radius: 9px; flex: none;
+    display: grid; place-items: center; font-weight: 800;
+    background: rgba(240, 195, 109, 0.28); color: var(--warn-text);
+  }
+  .rec-title { margin: 0; font-size: 14.5px; font-weight: 650; }
+  .rec-desc { margin: 3px 0 0; font-size: 13px; opacity: 0.9; }
+  .rec-actions { display: flex; align-items: center; gap: 7px; flex: none; }
+  .rec-actions .icon-btn { background: transparent; border-color: transparent; color: inherit; }
+  .rec-actions .icon-btn:hover { background: rgba(0,0,0,0.07); border-color: currentColor; color: inherit; }
+  .rec-actions .btn.danger { box-shadow: 0 2px 8px rgba(192, 57, 43, 0.25); }
+  .rec-disabled {
+    display: flex; align-items: center; justify-content: space-between; gap: 14px;
+    background: var(--panel); border: 1px dashed var(--border);
+    border-radius: var(--radius); padding: 14px 16px; margin-bottom: 22px;
+    color: var(--muted); font-size: 13.5px;
+  }
+  /* Install panel */
+  .install-panel { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+  .presets { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; margin: 14px 0; }
+  .preset {
+    text-align: left; padding: 12px 14px; border-radius: 11px; cursor: pointer;
+    border: 1px solid var(--border); background: var(--panel-2);
+    display: flex; flex-direction: column; gap: 2px;
+  }
+  .preset strong { font-size: 14px; }
+  .preset span { font-size: 12px; color: var(--muted); }
+  .preset:hover, .preset.selected { border-color: var(--accent); background: var(--accent-soft); }
+  .check-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 10px; margin: 12px 0 16px; }
+  .check-card {
+    display: flex; gap: 10px; align-items: flex-start;
+    padding: 12px; border: 1px solid var(--border); border-radius: 11px;
+    background: var(--panel-2); cursor: pointer;
+  }
+  .check-card:hover { border-color: var(--accent); }
+  .check-card input { margin-top: 3px; accent-color: var(--accent); width: 16px; height: 16px; }
+  .check-card.unavailable { opacity: 0.55; cursor: not-allowed; }
+  .check-card strong { display: block; font-size: 13.5px; }
+  .check-card small { display: block; color: var(--muted); font-size: 12.5px; margin-top: 2px; }
+  .install-actions { display: flex; align-items: center; gap: 12px; justify-content: flex-end; }
+  /* Toast */
+  #toast {
+    position: fixed; left: 50%; bottom: 24px; transform: translate(-50%, 16px);
+    background: #10161c; color: #fff; padding: 11px 16px; border-radius: 10px;
+    box-shadow: var(--shadow); font-size: 13.5px; opacity: 0; pointer-events: none;
+    transition: opacity .18s ease, transform .18s ease; z-index: 100; max-width: min(90vw, 640px);
+  }
+  #toast.show { opacity: 1; transform: translate(-50%, 0); }
+  /* Dialog */
+  dialog {
+    border: 1px solid var(--border); border-radius: 16px; padding: 0;
+    background: var(--panel); color: var(--text); width: min(560px, 92vw);
+    box-shadow: var(--shadow);
+  }
+  dialog::backdrop { background: rgba(9, 14, 19, 0.55); backdrop-filter: blur(2px); }
+  .dialog-inner { padding: 20px 22px 18px; }
+  .dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .dialog-head h2 { font-size: 17px; }
+  .dialog-sub { margin: 6px 0 16px; color: var(--muted); font-size: 13px; }
+  .switch-row { display: flex; gap: 11px; align-items: flex-start; padding: 12px; border: 1px solid var(--border); border-radius: 11px; background: var(--panel-2); cursor: pointer; }
+  .switch-row input { margin-top: 2px; width: 17px; height: 17px; accent-color: var(--accent); }
+  .switch-row strong { display: block; font-size: 14px; }
+  .switch-row small { display: block; color: var(--muted); font-size: 12.5px; margin-top: 2px; }
+  .field { display: flex; flex-direction: column; gap: 6px; margin: 14px 0; font-size: 13.5px; }
+  .field input[type="number"] {
+    width: 130px; padding: 8px 10px; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--panel-2);
+  }
+  fieldset { border: 1px solid var(--border); border-radius: 11px; padding: 10px 12px 12px; margin: 14px 0; }
+  legend { padding: 0 6px; font-size: 13px; color: var(--muted); }
+  .never-item { display: flex; align-items: center; gap: 9px; padding: 5px 0; font-size: 13.5px; cursor: pointer; }
+  .never-item input { accent-color: var(--accent); width: 15px; height: 15px; }
+  .never-empty { color: var(--muted); font-size: 13px; padding: 4px 0; }
+  .dialog-actions { display: flex; align-items: center; gap: 8px; margin-top: 16px; flex-wrap: wrap; }
+  .dialog-actions .spacer { flex: 1; }
+  p.hint { margin: 10px 0 0; font-size: 12px; color: var(--muted); }
+  @media (max-width: 640px) {
+    .card { flex-direction: column; }
+    .rec-card { flex-direction: column; }
+    .rec-actions { align-self: flex-end; }
+  }
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <div class="logo" aria-hidden="true">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="9" y="3" width="6" height="11" rx="3"></rect>
+        <path d="M5 11a7 7 0 0 0 14 0"></path>
+        <path d="M12 18v3"></path>
+      </svg>
+    </div>
+    <div>
+      <h1>Microphone Utilities</h1>
+      <p>Feature Manager</p>
+    </div>
+  </div>
+  <div style="display:flex;align-items:center;gap:8px;">
+    <div id="recStatus" class="chip"><span class="dot"></span><span id="recStatusText">Loading...</span></div>
+    <button type="button" class="icon-btn tip tip-left" id="recSettingsHeader" data-open-settings data-tip="Recommendation settings" title="Recommendation settings" aria-label="Recommendation settings">
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="3"></circle>
+        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1.08-1.5 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.5-1.08 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+      </svg>
+    </button>
+  </div>
+</header>
+
+<main>
+  <section id="installSection" class="panel install-panel hidden">
+    <div class="section-head">
+      <div>
+        <h2>Choose what to install</h2>
+        <p>Pick only the segments you need. You can install or uninstall any feature later from this page.</p>
+      </div>
+    </div>
+    <div class="presets">
+      <button type="button" class="preset" id="presetMinimal" data-preset="minimal">
+        <strong>Voice isolation only</strong>
+        <span>Minimal install - just the enrolled voice isolation segment</span>
+      </button>
+      <button type="button" class="preset" id="presetAll" data-preset="all">
+        <strong>Everything</strong>
+        <span>All features available in this build</span>
+      </button>
+    </div>
+    <div id="installList" class="check-grid"></div>
+    <div class="install-actions">
+      <button type="button" class="btn primary" id="applyInstall">Install selected features</button>
+    </div>
+    <p class="hint">Unchecking a previously installed feature uninstalls it and turns off its related settings.</p>
+  </section>
+
+  <section id="recSection" class="hidden">
+    <div class="section-head">
+      <div>
+        <h2>Uninstall recommendations</h2>
+        <p>Installed features you have not used for a while. Uninstalling removes the segment and its controls.</p>
+      </div>
+      <div class="section-tools">
+        <button type="button" class="icon-btn tip tip-left" id="recSettingsTop" data-tip="Recommendation settings" title="Recommendation settings" aria-label="Recommendation settings">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1.08-1.5 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.5-1.08 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+        </button>
+      </div>
+    </div>
+    <div id="recList" class="rec-list"></div>
+  </section>
+
+  <div id="recDisabled" class="rec-disabled hidden">
+    <span>Uninstall recommendations are turned off.</span>
+    <div style="display:flex; gap:8px; align-items:center;">
+      <button type="button" class="btn ghost" id="enableRecBtn">Turn on</button>
+      <button type="button" class="icon-btn tip tip-left" id="recSettingsTop2" data-tip="Recommendation settings" title="Recommendation settings" aria-label="Recommendation settings">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="3"></circle>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1.08-1.5 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.5-1.08 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+        </svg>
+      </button>
+    </div>
+  </div>
+
+  <section class="panel">
+    <div class="section-head">
+      <div>
+        <h2>Installed features</h2>
+        <p>Segments currently active in Microphone Utilities. Uninstall any segment you no longer need.</p>
+      </div>
+    </div>
+    <div id="installedList" class="cards"></div>
+  </section>
+
+  <section class="panel">
+    <div class="section-head">
+      <div>
+        <h2>Available features</h2>
+        <p>Install additional segments at any time. Changes apply immediately to the Feature Manager state.</p>
+      </div>
+    </div>
+    <div id="availableList" class="cards"></div>
+  </section>
+</main>
+
+<dialog id="settingsDialog" aria-labelledby="settingsTitle">
+  <form id="settingsForm" class="dialog-inner">
+    <div class="dialog-head">
+      <h2 id="settingsTitle">Recommendation settings</h2>
+      <button type="button" class="icon-btn" id="closeSettings" aria-label="Close settings" title="Close">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>
+      </button>
+    </div>
+    <p class="dialog-sub">Control when Microphone Utilities recommends uninstalling features you have not used for a long time.</p>
+    <label class="switch-row">
+      <input type="checkbox" id="setEnabled">
+      <span>
+        <strong>Recommend uninstalling unused features</strong>
+        <small>When off, no uninstall recommendations are shown anywhere (including the tray and startup hint).</small>
+      </span>
+    </label>
+    <label class="field">
+      <span>Recommend after this many days without use</span>
+      <input type="number" id="setDays" min="1" max="3650" step="1">
+    </label>
+    <fieldset>
+      <legend>Never recommend uninstalling</legend>
+      <div id="neverList"></div>
+      <p class="hint">Core features such as Voice isolation are never recommended for uninstall.</p>
+    </fieldset>
+    <div class="dialog-actions">
+      <button type="button" class="btn ghost" id="resetUsage">Reset usage data</button>
+      <div class="spacer"></div>
+      <button type="button" class="btn ghost" id="cancelSettings">Cancel</button>
+      <button type="submit" class="btn primary">Save settings</button>
+    </div>
+  </form>
+</dialog>
+
+<div id="toast" role="status" aria-live="polite"></div>
+
+<script>
+(function () {
+  "use strict";
+  var token = new URLSearchParams(location.search).get("token") || "";
+  var state = null;
+  var installSelection = null;
+  var recSelection = null;
+
+  var X_ICON = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>';
+  var GEAR_ICON = '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1.08-1.5 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.5-1.08 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>';
+
+  function $(id) { return document.getElementById(id); }
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+  function formatAgo(secs) {
+    secs = Math.max(0, Number(secs) || 0);
+    if (secs < 60) return "just now";
+    if (secs < 3600) return Math.floor(secs / 60) + "m ago";
+    if (secs < 86400) return Math.floor(secs / 3600) + "h ago";
+    var d = Math.floor(secs / 86400);
+    return d + (d === 1 ? " day ago" : " days ago");
+  }
+  var toastTimer = null;
+  function toast(msg, isError) {
+    var el = $("toast");
+    el.textContent = msg;
+    el.style.background = isError ? "#7c241c" : "#10161c";
+    el.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.classList.remove("show"); }, 3200);
+  }
+  async function api(path, options) {
+    options = options || {};
+    var headers = Object.assign({ "X-MU-Token": token }, options.headers || {});
+    var res = await fetch(path, Object.assign({}, options, { headers: headers, cache: "no-store" }));
+    var text = await res.text();
+    var data;
+    try { data = JSON.parse(text); } catch (_) { data = { ok: false, message: text || ("HTTP " + res.status) }; }
+    if (!res.ok || data.ok === false) {
+      throw new Error(data.message || ("Request failed (" + res.status + ")"));
+    }
+    return data;
+  }
+  async function loadState() {
+    state = await api("/api/state");
+    if (state.mode === "install" && installSelection === null) {
+      installSelection = new Set();
+      state.features.forEach(function (f) {
+        if (!f.available) return;
+        if (!state.initialized || f.installed) installSelection.add(f.id);
+      });
+      if (!state.initialized) {
+        // First-time install defaults to everything selected, with a one-click minimal preset.
+        state.features.forEach(function (f) { if (f.available) installSelection.add(f.id); });
+      }
+    }
+    render();
+  }
+  async function sendAction(params) {
+    var body = new URLSearchParams();
+    Object.keys(params).forEach(function (k) { body.set(k, params[k]); });
+    return api("/api/action", { method: "POST", body: body.toString(), headers: { "Content-Type": "application/x-www-form-urlencoded" } });
+  }
+  async function doAction(params, preserveRecDialog) {
+    try {
+      var res = await sendAction(params);
+      toast(res.message || "Done");
+      await loadState();
+      if (preserveRecDialog && $("settingsDialog").open) populateSettings();
+      return true;
+    } catch (e) {
+      toast(e.message || String(e), true);
+      return false;
+    }
+  }
+
+  function featureCard(f, installed) {
+    var meta = "";
+    if (installed) {
+      meta = '<span>Installed ' + esc(formatAgo(f.installed_secs_ago)) + '</span>' +
+             '<span>Last used ' + esc(formatAgo(f.last_used_secs_ago)) + '</span>';
+      if (f.never_recommend) meta += '<span>Never recommend uninstall</span>';
+    } else {
+      meta = '<span>Not installed</span>';
+    }
+    var action = installed
+      ? '<button type="button" class="btn soft-danger" data-action="uninstall" data-id="' + esc(f.id) + '">Uninstall</button>'
+      : '<button type="button" class="btn primary" data-action="install" data-id="' + esc(f.id) + '">Install</button>';
+    return '<div class="card">' +
+      '<div class="card-body">' +
+        '<div class="card-title">' + esc(f.name) +
+          (f.core ? ' <span class="badge core">core</span>' : '') +
+          ' <span class="badge">' + esc(f.id) + '</span>' +
+        '</div>' +
+        '<p class="card-desc">' + esc(f.description) + '</p>' +
+        '<div class="meta">' + meta + '</div>' +
+      '</div>' +
+      action +
+    '</div>';
+  }
+
+  function render() {
+    if (!state) return;
+    // Header status chip
+    var enabled = state.recommendations.enabled;
+    var count = state.recommendations.count;
+    $("recStatus").classList.toggle("off", !enabled || count === 0);
+    $("recStatusText").textContent = !enabled
+      ? "Uninstall recommendations off"
+      : (count > 0 ? count + (count === 1 ? " uninstall recommendation" : " uninstall recommendations") : "Recommendations on · none due");
+
+    // Installer panel
+    if (state.mode === "install") {
+      $("installSection").classList.remove("hidden");
+      if (installSelection === null) installSelection = new Set(state.features.filter(function (f) { return f.available && f.installed; }).map(function (f) { return f.id; }));
+      var minimal = installSelection.size === 1 && installSelection.has("voice-isolation");
+      var everything = state.features.filter(function (f) { return f.available; }).every(function (f) { return installSelection.has(f.id); });
+      $("presetMinimal").classList.toggle("selected", minimal);
+      $("presetAll").classList.toggle("selected", everything);
+      $("installList").innerHTML = state.features.map(function (f) {
+        var checked = f.available && installSelection.has(f.id);
+        return '<label class="check-card' + (f.available ? '' : ' unavailable') + '">' +
+          '<input type="checkbox" data-install-id="' + esc(f.id) + '"' + (checked ? ' checked' : '') + (f.available ? '' : ' disabled') + '>' +
+          '<span><strong>' + esc(f.name) + '</strong><small>' + esc(f.description) + (f.available ? '' : ' (not included in this build/platform)') + '</small></span>' +
+        '</label>';
+      }).join("");
+    } else {
+      $("installSection").classList.add("hidden");
+    }
+
+    // Recommendations
+    var recs = state.features.filter(function (f) { return f.recommended; });
+    if (!enabled) {
+      $("recSection").classList.add("hidden");
+      $("recDisabled").classList.remove("hidden");
+    } else if (recs.length === 0) {
+      $("recSection").classList.add("hidden");
+      $("recDisabled").classList.add("hidden");
+    } else {
+      $("recDisabled").classList.add("hidden");
+      $("recSection").classList.remove("hidden");
+      $("recList").innerHTML = recs.map(function (f) {
+        var days = Math.round(f.last_used_secs_ago / 86400);
+        return '<div class="rec-card">' +
+          '<div class="rec-main">' +
+            '<div class="rec-icon" aria-hidden="true">!</div>' +
+            '<div>' +
+              '<h3 class="rec-title">Uninstall unused feature: ' + esc(f.name) + '?</h3>' +
+              '<p class="rec-desc">' + esc(f.name) + ' has not been used for ' + days + (days === 1 ? ' day' : ' days') +
+                '. Uninstalling removes it from Microphone Utilities and turns off its related settings.</p>' +
+            '</div>' +
+          '</div>' +
+          '<div class="rec-actions">' +
+            '<button type="button" class="btn danger" data-action="uninstall" data-id="' + esc(f.id) + '">Uninstall</button>' +
+            '<button type="button" class="icon-btn danger-icon tip" data-disable-recommendations data-tip="Turn off these recommendations" title="Turn off these recommendations" aria-label="Turn off these recommendations">' + X_ICON + '</button>' +
+            '<button type="button" class="icon-btn tip" data-open-settings data-tip="Recommendation settings" title="Recommendation settings" aria-label="Recommendation settings">' + GEAR_ICON + '</button>' +
+          '</div>' +
+        '</div>';
+      }).join("");
+    }
+
+    // Feature lists
+    var installed = state.features.filter(function (f) { return f.available && f.installed; });
+    var available = state.features.filter(function (f) { return f.available && !f.installed; });
+    $("installedList").innerHTML = installed.length
+      ? installed.map(function (f) { return featureCard(f, true); }).join("")
+      : '<div class="card"><div class="card-body"><div class="card-desc" style="margin:0">No features are installed. Pick features in the installation panel above.</div></div></div>';
+    $("availableList").innerHTML = available.length
+      ? available.map(function (f) { return featureCard(f, false); }).join("")
+      : '<div class="card"><div class="card-body"><div class="card-desc" style="margin:0">Every available feature is installed.</div></div></div>';
+  }
+
+  function populateSettings() {
+    if (!state) return;
+    $("setEnabled").checked = !!state.recommendations.enabled;
+    $("setDays").value = state.recommendations.inactive_days;
+    var candidates = state.features.filter(function (f) { return f.available && f.installed && !f.core; });
+    $("neverList").innerHTML = candidates.length
+      ? candidates.map(function (f) {
+          return '<label class="never-item"><input type="checkbox" data-never-id="' + esc(f.id) + '"' +
+            (f.never_recommend ? ' checked' : '') + '><span>' + esc(f.name) + '</span></label>';
+        }).join("")
+      : '<div class="never-empty">No non-core features are installed.</div>';
+  }
+  function openSettings() {
+    populateSettings();
+    var dlg = $("settingsDialog");
+    if (dlg.showModal) dlg.showModal(); else dlg.setAttribute("open", "");
+  }
+  function closeSettings() {
+    var dlg = $("settingsDialog");
+    if (dlg.close) dlg.close(); else dlg.removeAttribute("open");
+  }
+
+  document.addEventListener("click", function (ev) {
+    var target = ev.target.closest("button, [data-action]");
+    if (!target) return;
+    if (target.dataset.disableRecommendations !== undefined) {
+      doAction({ action: "recommendations", enabled: "false" }).then(function (ok) {
+        if (ok) toast("Uninstall recommendations turned off. You can turn them back on in recommendation settings.");
+      });
+      return;
+    }
+    if (target.dataset.openSettings !== undefined || target.id === "recSettingsTop" || target.id === "recSettingsTop2") {
+      openSettings();
+      return;
+    }
+    if (target.id === "enableRecBtn") {
+      doAction({ action: "recommendations", enabled: "true" });
+      return;
+    }
+    if (target.dataset.action === "install") {
+      doAction({ action: "install", features: target.dataset.id });
+      return;
+    }
+    if (target.dataset.action === "uninstall") {
+      doAction({ action: "uninstall", features: target.dataset.id });
+      return;
+    }
+    if (target.dataset.preset === "minimal") {
+      installSelection = new Set(["voice-isolation"]);
+      render();
+      return;
+    }
+    if (target.dataset.preset === "all") {
+      installSelection = new Set(state.features.filter(function (f) { return f.available; }).map(function (f) { return f.id; }));
+      render();
+      return;
+    }
+    if (target.id === "applyInstall") {
+      var ids = Array.from(installSelection || []);
+      doAction({ action: "set_installed", features: ids.join(",") }).then(function (ok) {
+        if (ok && state) installSelection = new Set(state.features.filter(function (f) { return f.installed; }).map(function (f) { return f.id; }));
+      });
+      return;
+    }
+  });
+
+  document.addEventListener("change", function (ev) {
+    var t = ev.target;
+    if (t && t.dataset && t.dataset.installId) {
+      if (!installSelection) installSelection = new Set();
+      if (t.checked) installSelection.add(t.dataset.installId); else installSelection.delete(t.dataset.installId);
+      render();
+    }
+  });
+
+  $("closeSettings").addEventListener("click", closeSettings);
+  $("cancelSettings").addEventListener("click", closeSettings);
+  $("resetUsage").addEventListener("click", function () {
+    doAction({ action: "recommendations", reset_usage: "true" }, true);
+  });
+  $("settingsForm").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    var days = parseInt($("setDays").value, 10);
+    if (!isFinite(days)) days = 30;
+    days = Math.min(3650, Math.max(1, days));
+    var never = [];
+    Array.prototype.forEach.call(document.querySelectorAll("[data-never-id]"), function (cb) {
+      if (cb.checked) never.push(cb.dataset.neverId);
+    });
+    doAction({
+      action: "recommendations",
+      enabled: $("setEnabled").checked ? "true" : "false",
+      inactive_days: String(days),
+      never_recommend: never.join(",")
+    }).then(function (ok) { if (ok) closeSettings(); });
+  });
+
+  loadState().catch(function (e) {
+    toast("Could not load feature state: " + (e.message || e), true);
+  });
+})();
+</script>
+</body>
+</html>

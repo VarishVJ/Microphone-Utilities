@@ -8,6 +8,7 @@
 use anyhow::Result;
 
 pub const INSTANCE_MUTEX_NAME: &str = "Local\\Microphone Utilities live processor";
+pub const FEATURE_STATE_LOCK_NAME: &str = "Local\\Microphone Utilities feature state";
 
 #[cfg(windows)]
 pub struct InstanceGuard {
@@ -53,6 +54,66 @@ pub struct InstanceGuard;
 #[cfg(not(windows))]
 pub fn acquire(_name: &str) -> Result<Option<InstanceGuard>> {
     Ok(Some(InstanceGuard))
+}
+
+/// Short-lived cross-process lock for read-modify-write updates to shared state
+/// files (e.g. `features.toml`). Waits up to `timeout_ms` for a concurrent
+/// holder and returns `Ok(None)` on timeout.
+#[cfg(windows)]
+pub struct NamedLock {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl Drop for NamedLock {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::System::Threading::ReleaseMutex(self.handle);
+            windows_sys::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
+}
+
+#[cfg(windows)]
+pub fn lock_wait(name: &str, timeout_ms: u32) -> Result<Option<NamedLock>> {
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let handle = CreateMutexW(ptr::null(), 0, wide.as_ptr());
+        if handle.is_null() {
+            return Err(anyhow::anyhow!(
+                "CreateMutexW failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let wait = WaitForSingleObject(handle, timeout_ms);
+        if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+            Ok(Some(NamedLock { handle }))
+        } else {
+            CloseHandle(handle);
+            if wait == WAIT_TIMEOUT {
+                Ok(None)
+            } else {
+                Err(anyhow::anyhow!(
+                    "WaitForSingleObject failed: {}",
+                    std::io::Error::last_os_error()
+                ))
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub struct NamedLock;
+
+#[cfg(not(windows))]
+pub fn lock_wait(_name: &str, _timeout_ms: u32) -> Result<Option<NamedLock>> {
+    Ok(Some(NamedLock))
 }
 
 #[cfg(all(test, windows))]

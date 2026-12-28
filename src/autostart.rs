@@ -13,12 +13,19 @@ fn launch_parts() -> Result<(PathBuf, String)> {
     let exe = std::env::current_exe().context("failed to locate current executable")?;
     let mut args: Vec<String> = std::env::args()
         .skip(1)
-        .filter(|a| !matches!(a.as_str(), "--daemon" | "--install-autostart" | "--uninstall-autostart"))
+        .filter(|a| {
+            !matches!(
+                a.as_str(),
+                "--daemon" | "--install-autostart" | "--uninstall-autostart" | "--autostarted"
+            )
+        })
         .map(|a| quote_arg(&a))
         .collect();
     // Always detach at logon so auto-start never leaves a console window or a
-    // foreground process attached to the user's desktop.
+    // foreground process attached to the user's desktop. `--autostarted` lets
+    // the launched process mark the auto-start feature as used.
     args.push("--daemon".to_string());
+    args.push("--autostarted".to_string());
     Ok((exe, args.join(" ")))
 }
 

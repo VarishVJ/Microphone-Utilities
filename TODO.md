@@ -53,6 +53,7 @@ Tracking board for **Microphone Utilities**. See [README.md](README.md) for usag
 - [x] **Tray checkbox synchronization:** tray mirrors processor state every `WaitUntil` wake (200 ms, no busy `Poll` loop); tray gain clamp matches config/CLI/IPC (±120 dB).
 - [x] **Config hygiene:** `--input ""` / `--output ""` clears persisted devices; `Config::sanitize` clamps and repairs NaN/inf/out-of-range TOML values on load and hot-reload; atomic temp+rename writes for settings/profile; live control changes persist only the changed field immediately (one-off CLI flags are not baked into `settings.toml`); invalid hot-reload edits are ignored.
 - [x] **Labeling feedback:** live `me` / `not-me` (IPC, tray) reports when no voiced frame is available, reports save failures, and saves a cloned profile outside the DSP lock.
+- [x] **Modular feature install/uninstall + Feature Manager UI + usage recommendations:** single binary with per-feature gates stored in `features.toml` beside the profile; install-time selection (`install`, `install --only`, `install --ui` browser picker with a minimal preset), post-install `features install/uninstall` (CLI or localhost token-protected browser UI), side effects (turn off settings, remove HKCU Run entry when `autostart` is removed), gated commands/IPC/tray/audio segments, per-feature usage tracking (live heartbeat, IPC, one-shot commands, `--autostarted` for autostart), unused-feature uninstall recommendations (default 30 days, core excluded, per-feature never-recommend, reset usage), recommendation cancel icon ("Turn off these recommendations") and gear settings dialog, and cross-process feature-state locking with merge on flush.
 
 ### Known baseline items (from the original v0.1 list)
 - [x] **Better TV/music rejection:** spectral-flatness penalty + out-of-range pitch gate in `VoiceProfile::score`.
@@ -65,7 +66,7 @@ Tracking board for **Microphone Utilities**. See [README.md](README.md) for usag
 - [x] `ControlMsg` channel drained on a dedicated thread in both background and tray modes.
 - [x] Unified feature extraction (`Processor::learn_frame`) for live, enrollment, offline labeling, and offline processing.
 - [x] Tray migrated to `ApplicationHandler` / `run_app`.
-- [x] Unit test suite (now **23 tests** across pitch, features, profile scoring/corruption handling, unity gain, limiter, raw RMS, AGC disable reset, isolation gate, resamplers, monotonic spatial widening, drift servo, 8-bit/16-bit/float WAV, sanitize, IPC parsing/token, argument quoting, single-instance mutex).
+- [x] Unit test suite (now **32 tests** across pitch, features, profile scoring/corruption handling, unity gain, limiter, raw RMS, AGC disable reset, isolation gate, resamplers, monotonic spatial widening, drift servo, 8-bit/16-bit/float WAV, sanitize, IPC parsing/token, argument quoting, single-instance mutex, feature catalog/install/uninstall/gates/recommendations, usage-tracker merge under concurrent CLI writes, and Feature Manager HTTP actions).
 
 ---
 

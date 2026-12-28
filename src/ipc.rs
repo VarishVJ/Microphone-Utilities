@@ -39,7 +39,7 @@ pub fn start_server(
     let handle = thread::Builder::new()
         .name("mu-ipc".into())
         .spawn(move || {
-            while state.running.load(Ordering::SeqCst) {
+            while state.running.load(Ordering::SeqCst) && state.ipc_enabled.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((s, _)) => {
                         let _ = handle_connection(s, &state, &tx, &processor, &token);
@@ -116,6 +116,7 @@ fn handle_connection(
         return Ok(());
     }
     writeln!(out, "ok")?;
+    state.ipc_used.store(true, Ordering::SeqCst);
 
     let mut line = String::new();
     reader.read_line(&mut line)?;

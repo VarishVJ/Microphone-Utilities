@@ -7,13 +7,15 @@ use std::sync::{
     Arc,
 };
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod audio;
 mod autostart;
 mod calibrate;
 mod config;
 mod dsp;
+mod feature_ui;
+mod features;
 mod instance;
 mod ipc;
 mod profile;
@@ -22,6 +24,7 @@ mod tray;
 
 use config::Config;
 use dsp::Processor;
+use features::FeatureState;
 use profile::VoiceProfile;
 
 #[derive(Parser, Debug, Clone)]
@@ -83,6 +86,10 @@ pub struct Cli {
     /// Detach into a clean background process and return immediately (Windows).
     #[arg(long, global = true)]
     pub daemon: bool,
+
+    /// Internal: set by the logon auto-start entry to record auto-start usage.
+    #[arg(long, global = true, hide = true)]
+    pub autostarted: bool,
 
     /// Append daemon logs to this file (rotated at 5 MB); only applies to --daemon.
     #[arg(long, global = true, value_name = "PATH")]
@@ -166,8 +173,76 @@ pub enum Command {
     },
     /// Interactive terminal calibration HUD with live probability and m/n hotkeys.
     Calibrate,
+    /// Install feature segments during setup (default: all available; use --only to choose).
+    Install {
+        /// Install only these feature ids (comma-separated or repeated); replaces the installed set.
+        #[arg(long, value_delimiter = ',', value_name = "FEATURE")]
+        only: Vec<String>,
+        /// Open the interactive Feature Manager installation picker in your browser.
+        #[arg(long, conflicts_with = "only")]
+        ui: bool,
+        /// Print the Feature Manager URL instead of opening the browser (with --ui).
+        #[arg(long)]
+        no_open: bool,
+    },
+    /// Manage optional feature segments and unused-feature uninstall recommendations.
+    Features {
+        #[command(subcommand)]
+        action: Option<FeaturesAction>,
+    },
+    /// Open the Feature Manager UI to install/uninstall features and edit recommendations.
+    Manage {
+        /// Print the Feature Manager URL instead of opening the browser.
+        #[arg(long)]
+        no_open: bool,
+    },
     /// Run the live processor (default if no subcommand given).
     Run,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum FeaturesAction {
+    /// List installed/available features, usage, and uninstall recommendations.
+    List,
+    /// Install one or more available features.
+    Install {
+        /// Feature ids to install (comma-separated or repeated).
+        #[arg(required = true, value_delimiter = ',', value_name = "FEATURE")]
+        features: Vec<String>,
+    },
+    /// Uninstall one or more installed features and apply their side effects.
+    Uninstall {
+        /// Feature ids to uninstall (comma-separated or repeated).
+        #[arg(required = true, value_delimiter = ',', value_name = "FEATURE")]
+        features: Vec<String>,
+    },
+    /// Show, preview, or edit uninstall recommendation settings.
+    Recommend {
+        /// Preview which features would be recommended after N unused days (does not change settings).
+        #[arg(long, value_name = "DAYS")]
+        days: Option<u32>,
+        /// Turn uninstall recommendations off everywhere.
+        #[arg(long, conflicts_with = "on")]
+        off: bool,
+        /// Turn uninstall recommendations on.
+        #[arg(long)]
+        on: bool,
+        /// Never recommend uninstalling these features (comma-separated; replaces the list).
+        #[arg(long, value_delimiter = ',', value_name = "FEATURE", conflicts_with = "clear_never")]
+        never: Vec<String>,
+        /// Clear the never-recommend list.
+        #[arg(long)]
+        clear_never: bool,
+        /// Reset usage timestamps to now so nothing is recommended until unused again.
+        #[arg(long)]
+        reset_usage: bool,
+    },
+    /// Open the Feature Manager UI.
+    Manage {
+        /// Print the Feature Manager URL instead of opening the browser.
+        #[arg(long)]
+        no_open: bool,
+    },
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
@@ -207,6 +282,11 @@ pub struct AudioTelemetry {
 pub struct SharedState {
     pub bypass: AtomicBool,
     pub running: AtomicBool,
+    /// True while the `ipc-control` feature is installed and the IPC server is live.
+    pub ipc_enabled: AtomicBool,
+    /// Set by the IPC server after an authenticated command so the control loop
+    /// can record `ipc-control` usage.
+    pub ipc_used: AtomicBool,
     pub telemetry: Arc<AudioTelemetry>,
 }
 
@@ -215,6 +295,8 @@ impl SharedState {
         Arc::new(Self {
             bypass: AtomicBool::new(false),
             running: AtomicBool::new(true),
+            ipc_enabled: AtomicBool::new(false),
+            ipc_used: AtomicBool::new(false),
             telemetry: Arc::new(AudioTelemetry::default()),
         })
     }
@@ -247,12 +329,16 @@ fn resolve_config(cli: &Cli) -> Result<(PathBuf, PathBuf, Config)> {
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    if cli.install_autostart {
-        autostart::install()?;
-        return Ok(());
-    }
     if cli.uninstall_autostart {
         autostart::uninstall()?;
+        return Ok(());
+    }
+    if cli.install_autostart {
+        let profile_path = config::resolve_profile_path(cli.profile.clone())?;
+        let now = features::now_unix();
+        features::require_installed(&profile_path, "autostart")?;
+        autostart::install()?;
+        features::mark_features_used(&profile_path, &["autostart"], now)?;
         return Ok(());
     }
     if cli.daemon
@@ -263,20 +349,26 @@ fn main() -> Result<()> {
     }
 
     let profile_path = config::resolve_profile_path(cli.profile.clone())?;
+    let now = features::now_unix();
 
     match cli.command.clone().unwrap_or(Command::Run) {
         Command::ListDevices => {
             audio::list_devices()?;
         }
         Command::Enroll { seconds, sample_out } => {
+            features::require_installed(&profile_path, "voice-isolation")?;
             let _instance = acquire_profile_writer()?;
-            let (_, _, cfg) = resolve_config(&cli)?;
+            let (_, _, mut cfg) = resolve_config(&cli)?;
+            let feature_state = FeatureState::load_or_default(&profile_path, now)?;
+            features::apply_gates(&mut cfg, &feature_state);
             let mut profile = VoiceProfile::load_or_default(&profile_path)?;
             audio::enroll(cfg.input.as_deref(), &mut profile, seconds, sample_out)?;
             profile.save(&profile_path)?;
+            features::mark_features_used(&profile_path, &["voice-isolation"], now)?;
             println!("Profile saved to {}", profile_path.display());
         }
         Command::Label { file, as_ } => {
+            features::require_installed(&profile_path, "voice-isolation")?;
             let _instance = acquire_profile_writer()?;
             let mut profile = VoiceProfile::load_or_default(&profile_path)?;
             let (label_is_me, name) = match as_ {
@@ -285,6 +377,7 @@ fn main() -> Result<()> {
             };
             profile.learn_from_wav(&file, label_is_me)?;
             profile.save(&profile_path)?;
+            features::mark_features_used(&profile_path, &["voice-isolation"], now)?;
             println!("Learned sample as '{}' and updated profile at {}", name, profile_path.display());
         }
         Command::ProfileInfo => {
@@ -295,33 +388,201 @@ fn main() -> Result<()> {
             let (_, path, cfg) = resolve_config(&cli)?;
             println!("Settings file: {}", path.display());
             println!("Profile file : {}", profile_path.display());
+            println!("Features file: {}", features::state_path(&profile_path).display());
             println!("{}", toml::to_string_pretty(&cfg)?);
         }
+        Command::Install { only, ui, no_open } => {
+            if ui {
+                run_feature_ui(profile_path, "install", no_open)?;
+            } else {
+                let ids = if only.is_empty() { features::available_ids() } else { only };
+                let msg = features::set_installed_features(&profile_path, &ids, now)?;
+                println!("{}", msg);
+                let state = FeatureState::load_or_default(&profile_path, now)?;
+                println!("Installed feature ids: {}", state.installed.join(", "));
+                println!("Feature state saved to {}", features::state_path(&profile_path).display());
+                println!("Open the Feature Manager any time with `microphone-utilities features manage`.");
+            }
+        }
+        Command::Features { action } => match action.unwrap_or(FeaturesAction::List) {
+            FeaturesAction::List => {
+                let state = FeatureState::load_or_default(&profile_path, now)?;
+                print!("{}", features::format_state_summary(&profile_path, &state, now));
+            }
+            FeaturesAction::Install { features: ids } => {
+                let msg = features::install_features(&profile_path, &ids, now)?;
+                println!("{}", msg);
+                let state = FeatureState::load_or_default(&profile_path, now)?;
+                print!("{}", features::format_state_summary(&profile_path, &state, now));
+            }
+            FeaturesAction::Uninstall { features: ids } => {
+                let msg = features::uninstall_features(&profile_path, &ids, now)?;
+                println!("{}", msg);
+                let state = FeatureState::load_or_default(&profile_path, now)?;
+                print!("{}", features::format_state_summary(&profile_path, &state, now));
+            }
+            FeaturesAction::Recommend { days, off, on, never, clear_never, reset_usage } => {
+                let enabled = if off {
+                    Some(false)
+                } else if on {
+                    Some(true)
+                } else {
+                    None
+                };
+                let never_list = if clear_never {
+                    Some(Vec::new())
+                } else if !never.is_empty() {
+                    Some(never)
+                } else {
+                    None
+                };
+                if enabled.is_some() || never_list.is_some() || reset_usage {
+                    let msg = features::update_recommendation_settings(
+                        &profile_path,
+                        enabled,
+                        None,
+                        never_list,
+                        reset_usage,
+                        now,
+                    )?;
+                    println!("{}", msg);
+                }
+                let state = FeatureState::load_or_default(&profile_path, now)?;
+                print_recommendation_list(&state, now, days);
+            }
+            FeaturesAction::Manage { no_open } => {
+                run_feature_ui(profile_path, "manage", no_open)?;
+            }
+        },
+        Command::Manage { no_open } => {
+            run_feature_ui(profile_path, "manage", no_open)?;
+        }
         Command::Send { args } => {
+            features::require_installed(&profile_path, "ipc-control")?;
             ipc::send_command(&args, &config::ipc_token_path(&profile_path), cli.token.as_deref())?;
+            features::mark_features_used(&profile_path, &["ipc-control"], now)?;
         }
         Command::Process { in_file, out_file } => {
-            let (_, _, cfg) = resolve_config(&cli)?;
+            features::require_installed(&profile_path, "offline-processing")?;
+            let (_, _, mut cfg) = resolve_config(&cli)?;
+            let feature_state = FeatureState::load_or_default(&profile_path, now)?;
+            features::apply_gates(&mut cfg, &feature_state);
+            let mut used: Vec<&str> = vec!["offline-processing"];
+            if cfg.auto_level && feature_state.is_installed("auto-level") {
+                used.push("auto-level");
+            }
+            if cfg.presence && feature_state.is_installed("stereo-presence") {
+                used.push("stereo-presence");
+            }
+            if cfg.isolation > 0.0 && feature_state.is_installed("voice-isolation") {
+                used.push("voice-isolation");
+            }
             let profile = VoiceProfile::load_or_default(&profile_path)?;
             audio::process_wav(&in_file, &out_file, &profile, cfg)?;
+            features::mark_features_used(&profile_path, &used, now)?;
         }
         Command::Calibrate => {
+            features::require_installed(&profile_path, "calibration")?;
             let _instance = acquire_profile_writer()?;
-            let (_, _, cfg) = resolve_config(&cli)?;
+            let (_, _, mut cfg) = resolve_config(&cli)?;
+            let feature_state = FeatureState::load_or_default(&profile_path, now)?;
+            features::apply_gates(&mut cfg, &feature_state);
             let mut profile = VoiceProfile::load_or_default(&profile_path)?;
             let input = cfg.input.clone();
             calibrate::run_calibrate(input.as_deref(), cfg, &mut profile, &profile_path)?;
+            features::mark_features_used(&profile_path, &["calibration"], now)?;
         }
         Command::Run => {
-            let (_, settings_path, cfg) = resolve_config(&cli)?;
-            run_processor(cli, profile_path, settings_path, cfg)?;
+            let (_, settings_path, mut cfg) = resolve_config(&cli)?;
+            let feature_state = FeatureState::load_or_init(&profile_path, now)?;
+            features::apply_gates(&mut cfg, &feature_state);
+            run_processor(cli, profile_path, settings_path, cfg, feature_state)?;
         }
     }
 
     Ok(())
 }
 
-fn run_processor(cli: Cli, profile_path: PathBuf, settings_path: PathBuf, cfg: Config) -> Result<()> {
+fn print_recommendation_list(state: &FeatureState, now: u64, days_override: Option<u32>) {
+    if let Some(days) = days_override {
+        let recs = state.recommendations_with(now, Some(days));
+        if recs.is_empty() {
+            println!(
+                "No uninstall recommendations after {} unused days.",
+                days.clamp(1, 3650)
+            );
+        } else {
+            println!("Preview: unused after {} days:", days.clamp(1, 3650));
+            for r in recs {
+                println!(
+                    "  - {} ({}) has not been used for {} days",
+                    r.name, r.id, r.days_unused
+                );
+            }
+        }
+        if !state.recommendations.enabled {
+            println!("Note: uninstall recommendations are currently turned off; preview only.");
+        }
+        return;
+    }
+    if !state.recommendations.enabled {
+        println!(
+            "Uninstall recommendations are turned off. Turn on with `microphone-utilities features recommend --on`."
+        );
+        return;
+    }
+    let recs = state.recommendations(now);
+    if recs.is_empty() {
+        println!(
+            "No features are currently recommended for uninstall (threshold: {} unused days).",
+            state.recommendations.inactive_days
+        );
+    } else {
+        println!(
+            "Unused-feature uninstall recommendations (threshold: {} days):",
+            state.recommendations.inactive_days
+        );
+        for r in recs {
+            println!(
+                "  - {} ({}) has not been used for {} days",
+                r.name, r.id, r.days_unused
+            );
+        }
+        println!(
+            "Uninstall with `microphone-utilities features uninstall <FEATURE>` or manage in the Feature Manager UI."
+        );
+    }
+}
+
+/// Serve the Feature Manager UI until Ctrl+C. The random per-session token in
+/// the URL protects the localhost server from other local processes/pages.
+fn run_feature_ui(profile_path: PathBuf, mode: &'static str, no_open: bool) -> Result<()> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_handler = stop.clone();
+    ctrlc::set_handler(move || stop_handler.store(true, Ordering::SeqCst))
+        .context("failed to install Ctrl+C handler")?;
+    let server = feature_ui::FeatureUiServer::start(profile_path, mode)?;
+    println!("Feature Manager: {}", server.url());
+    if no_open {
+        println!("Open the URL above in your browser, then press Ctrl+C here to stop the server.");
+    } else if server.open_browser() {
+        println!("Opened the Feature Manager in your browser. Press Ctrl+C here to stop the server.");
+    } else {
+        println!("Could not launch a browser automatically; open the URL above. Press Ctrl+C to stop.");
+    }
+    while !stop.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
+fn run_processor(
+    cli: Cli,
+    profile_path: PathBuf,
+    settings_path: PathBuf,
+    mut cfg: Config,
+    feature_state: FeatureState,
+) -> Result<()> {
     // Reject a second live instance before it opens audio devices or touches
     // the shared IPC port/token file.
     let _instance = instance::acquire(instance::INSTANCE_MUTEX_NAME)?.ok_or_else(|| {
@@ -332,6 +593,25 @@ fn run_processor(cli: Cli, profile_path: PathBuf, settings_path: PathBuf, cfg: C
     if cli.log_file.is_some() {
         eprintln!("[Microphone Utilities] --log-file only applies with --daemon; foreground logs go to stderr.");
     }
+
+    let changes = features::apply_gates(&mut cfg, &feature_state);
+    if changes.any() {
+        let mut gated = Vec::new();
+        if changes.isolation {
+            gated.push("voice-isolation");
+        }
+        if changes.auto_level {
+            gated.push("auto-level");
+        }
+        if changes.presence {
+            gated.push("stereo-presence");
+        }
+        eprintln!(
+            "[Microphone Utilities] ignoring settings for uninstalled feature(s): {}",
+            gated.join(", ")
+        );
+    }
+
     let profile = VoiceProfile::load_or_default(&profile_path)?;
     if !profile.is_trained() {
         eprintln!(
@@ -340,6 +620,23 @@ fn run_processor(cli: Cli, profile_path: PathBuf, settings_path: PathBuf, cfg: C
         );
     } else {
         eprintln!("[Microphone Utilities] Loaded voice profile: {}", profile_path.display());
+    }
+
+    // Surface unused-feature uninstall recommendations on startup; the Feature
+    // Manager UI provides the cancel/gear controls next to each recommendation.
+    let startup_recs = feature_state.recommendations(features::now_unix());
+    if !startup_recs.is_empty() {
+        let summary: Vec<String> = startup_recs
+            .iter()
+            .map(|r| format!("{} (unused {}d)", r.name, r.days_unused))
+            .collect();
+        eprintln!(
+            "[Microphone Utilities] Uninstall recommendations: {}",
+            summary.join(", ")
+        );
+        eprintln!(
+            "  Review/uninstall with `microphone-utilities features manage`, or turn these off with `features recommend --off`."
+        );
     }
 
     let state = SharedState::new();
@@ -373,45 +670,102 @@ fn run_processor(cli: Cli, profile_path: PathBuf, settings_path: PathBuf, cfg: C
         })
         .context("failed to spawn audio thread")?;
 
-    // Start localhost IPC control server (`microphone-utilities send ...`).
+    // Start localhost IPC control server (`microphone-utilities send ...`) only
+    // when the ipc-control feature is installed.
     let token_path = config::ipc_token_path(&profile_path);
-    let ipc_handle = ipc::start_server(state.clone(), tx.clone(), processor.clone(), token_path.clone())?;
+    let ipc_handle = if feature_state.is_installed("ipc-control") {
+        ipc::start_server(state.clone(), tx.clone(), processor.clone(), token_path.clone())?
+    } else {
+        eprintln!("[Microphone Utilities] Live IPC control skipped: the 'ipc-control' feature is not installed.");
+        None
+    };
+    state.ipc_enabled.store(ipc_handle.is_some(), Ordering::SeqCst);
 
+    let ipc_banner = if ipc_handle.is_some() {
+        format!("127.0.0.1:{}", ipc::IPC_PORT)
+    } else {
+        "disabled".to_string()
+    };
     eprintln!("[Microphone Utilities] Running. Press Ctrl+C to stop.");
-    eprintln!("  mode={:?} gain_db={} auto_level={} isolation={} presence={} limiter={} dBFS stats={} ipc=127.0.0.1:{}",
-        cli.mode, cfg.gain_db, cfg.auto_level, cfg.isolation, cfg.presence, cfg.limiter_dbfs, cli.stats, ipc::IPC_PORT);
+    eprintln!("  mode={:?} gain_db={} auto_level={} isolation={} presence={} limiter={} dBFS stats={} ipc={}",
+        cli.mode, cfg.gain_db, cfg.auto_level, cfg.isolation, cfg.presence, cfg.limiter_dbfs, cli.stats, ipc_banner);
     if ipc_handle.is_some() {
         eprintln!("  IPC token: {} (read by `send` automatically, or pass --token <TOKEN>)", token_path.display());
     }
 
+    let mut startup_used: Vec<&'static str> = Vec::new();
+    if cli.autostarted {
+        startup_used.push("autostart");
+    }
+
     match cli.mode {
         RunMode::Background => {
-            run_control_loop(rx, processor.clone(), state.clone(), profile_path.clone(), settings_path.clone())?;
+            run_control_loop(
+                rx,
+                processor.clone(),
+                state.clone(),
+                profile_path.clone(),
+                settings_path.clone(),
+                startup_used,
+            )?;
         }
         RunMode::Tray => {
             #[cfg(feature = "tray")]
             {
-                // Control loop runs on a dedicated thread while the tray event loop owns the main thread.
-                let loop_state = state.clone();
-                let loop_processor = processor.clone();
-                let loop_profile = profile_path.clone();
-                let loop_settings = settings_path.clone();
-                let loop_handle = thread::Builder::new()
-                    .name("mu-control".into())
-                    .spawn(move || {
-                        let _ = run_control_loop(rx, loop_processor, loop_state, loop_profile, loop_settings);
-                    })
-                    .context("failed to spawn control loop thread")?;
-                let tray_result = tray::run_tray(state.clone(), tx.clone(), processor.clone(), settings_path.clone());
-                state.running.store(false, Ordering::SeqCst);
-                // Let the control loop finish any in-flight save before closing.
-                let _ = loop_handle.join();
-                tray_result?;
+                if feature_state.is_installed("tray-ui") {
+                    startup_used.push("tray-ui");
+                    // Control loop runs on a dedicated thread while the tray event loop owns the main thread.
+                    let loop_state = state.clone();
+                    let loop_processor = processor.clone();
+                    let loop_profile = profile_path.clone();
+                    let loop_settings = settings_path.clone();
+                    let loop_handle = thread::Builder::new()
+                        .name("mu-control".into())
+                        .spawn(move || {
+                            let _ = run_control_loop(
+                                rx,
+                                loop_processor,
+                                loop_state,
+                                loop_profile,
+                                loop_settings,
+                                startup_used,
+                            );
+                        })
+                        .context("failed to spawn control loop thread")?;
+                    let tray_result = tray::run_tray(
+                        state.clone(),
+                        tx.clone(),
+                        processor.clone(),
+                        settings_path.clone(),
+                        profile_path.clone(),
+                    );
+                    state.running.store(false, Ordering::SeqCst);
+                    // Let the control loop finish any in-flight save before closing.
+                    let _ = loop_handle.join();
+                    tray_result?;
+                } else {
+                    eprintln!("[Microphone Utilities] System tray feature 'tray-ui' is not installed. Running in background mode.");
+                    run_control_loop(
+                        rx,
+                        processor.clone(),
+                        state.clone(),
+                        profile_path.clone(),
+                        settings_path.clone(),
+                        startup_used,
+                    )?;
+                }
             }
             #[cfg(not(feature = "tray"))]
             {
                 eprintln!("[Microphone Utilities] Tray mode requested but binary was built without --features tray. Running in background mode.");
-                run_control_loop(rx, processor.clone(), state.clone(), profile_path.clone(), settings_path.clone())?;
+                run_control_loop(
+                    rx,
+                    processor.clone(),
+                    state.clone(),
+                    profile_path.clone(),
+                    settings_path.clone(),
+                    startup_used,
+                )?;
             }
         }
     }
@@ -443,8 +797,23 @@ fn run_control_loop(
     state: Arc<SharedState>,
     profile_path: PathBuf,
     settings_path: PathBuf,
+    startup_used: Vec<&'static str>,
 ) -> Result<()> {
+    let start_now = features::now_unix();
+    let mut tracker = match features::UsageTracker::load(&profile_path, start_now) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("[Microphone Utilities] failed to load feature state: {:#}", e);
+            state.running.store(false, Ordering::SeqCst);
+            return Ok(());
+        }
+    };
+    for id in &startup_used {
+        tracker.mark_used(id, start_now);
+    }
     let mut last_settings = std::fs::read_to_string(&settings_path).unwrap_or_default();
+    let mut last_usage_probe: Option<Instant> = None;
+
     while state.running.load(Ordering::SeqCst) {
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(msg) => match msg {
@@ -464,29 +833,82 @@ fn run_control_loop(
                 ControlMsg::SetGainDb(_) => {}
                 ControlMsg::SetIsolation(v) if v.is_finite() => {
                     let v = v.clamp(0.0, 1.0);
-                    processor.lock().config.isolation = v;
-                    persist_live_change(&settings_path, &mut last_settings, |c| c.isolation = v);
+                    if v > 0.0 && !tracker.state().is_installed("voice-isolation") {
+                        eprintln!("[Microphone Utilities] isolation ignored: 'voice-isolation' feature is not installed.");
+                    } else {
+                        processor.lock().config.isolation = v;
+                        persist_live_change(&settings_path, &mut last_settings, |c| c.isolation = v);
+                    }
                 }
                 ControlMsg::SetIsolation(_) => {}
                 ControlMsg::SetAutoLevel(v) => {
-                    processor.lock().config.auto_level = v;
-                    persist_live_change(&settings_path, &mut last_settings, |c| c.auto_level = v);
+                    if v && !tracker.state().is_installed("auto-level") {
+                        eprintln!("[Microphone Utilities] auto-level ignored: 'auto-level' feature is not installed.");
+                    } else {
+                        processor.lock().config.auto_level = v;
+                        persist_live_change(&settings_path, &mut last_settings, |c| c.auto_level = v);
+                        if v {
+                            tracker.mark_used("auto-level", features::now_unix());
+                        }
+                    }
                 }
                 ControlMsg::SetPresence(v) => {
-                    processor.lock().config.presence = v;
-                    persist_live_change(&settings_path, &mut last_settings, |c| c.presence = v);
+                    if v && !tracker.state().is_installed("stereo-presence") {
+                        eprintln!("[Microphone Utilities] presence ignored: 'stereo-presence' feature is not installed.");
+                    } else {
+                        processor.lock().config.presence = v;
+                        persist_live_change(&settings_path, &mut last_settings, |c| c.presence = v);
+                        if v {
+                            tracker.mark_used("stereo-presence", features::now_unix());
+                        }
+                    }
                 }
                 ControlMsg::SetPresenceStrength(v) if v.is_finite() => {
-                    let v = v.clamp(0.0, 1.0);
-                    processor.lock().config.presence_strength = v;
-                    persist_live_change(&settings_path, &mut last_settings, |c| c.presence_strength = v);
+                    if !tracker.state().is_installed("stereo-presence") {
+                        eprintln!("[Microphone Utilities] presence-strength ignored: 'stereo-presence' feature is not installed.");
+                    } else {
+                        let v = v.clamp(0.0, 1.0);
+                        processor.lock().config.presence_strength = v;
+                        persist_live_change(&settings_path, &mut last_settings, |c| c.presence_strength = v);
+                    }
                 }
                 ControlMsg::SetPresenceStrength(_) => {}
-                ControlMsg::LabelMe => handle_live_label(&processor, &profile_path, true),
-                ControlMsg::LabelNotMe => handle_live_label(&processor, &profile_path, false),
+                ControlMsg::LabelMe => {
+                    if tracker.state().is_installed("voice-isolation") {
+                        handle_live_label(&processor, &profile_path, true);
+                    } else {
+                        eprintln!("[Microphone Utilities] live label ignored: 'voice-isolation' feature is not installed.");
+                    }
+                }
+                ControlMsg::LabelNotMe => {
+                    if tracker.state().is_installed("voice-isolation") {
+                        handle_live_label(&processor, &profile_path, false);
+                    } else {
+                        eprintln!("[Microphone Utilities] live label ignored: 'voice-isolation' feature is not installed.");
+                    }
+                }
             },
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+        }
+
+        let now = features::now_unix();
+
+        // Hot-reload features.toml when edited externally (CLI or Feature Manager UI).
+        match tracker.reload_if_changed(now) {
+            Ok(true) => {
+                eprintln!(
+                    "[Microphone Utilities] reloaded feature state from {}",
+                    features::state_path(&profile_path).display()
+                );
+                let wants_ipc = tracker.state().is_installed("ipc-control");
+                if !wants_ipc && state.ipc_enabled.swap(false, Ordering::SeqCst) {
+                    eprintln!("[Microphone Utilities] 'ipc-control' feature uninstalled; live IPC stopped.");
+                }
+                apply_gates_live(&processor, tracker.state());
+            }
+            Ok(false) => {}
+            Err(e) => eprintln!("[Microphone Utilities] ignoring invalid features.toml: {:#}", e),
         }
 
         // Hot-reload settings.toml when edited externally.
@@ -496,6 +918,12 @@ fn run_control_loop(
                 match toml::from_str::<Config>(&last_settings) {
                     Ok(mut new_cfg) => {
                         new_cfg.sanitize();
+                        let gated = features::apply_gates(&mut new_cfg, tracker.state());
+                        if gated.any() {
+                            eprintln!(
+                                "[Microphone Utilities] settings reload kept uninstalled segments off."
+                            );
+                        }
                         processor.lock().config = new_cfg;
                         eprintln!("[Microphone Utilities] reloaded settings from {}", settings_path.display());
                     }
@@ -503,8 +931,49 @@ fn run_control_loop(
                 }
             }
         }
+
+        // Record IPC feature usage promptly whenever an authenticated command arrives.
+        if state.ipc_used.swap(false, Ordering::SeqCst) {
+            tracker.mark_used("ipc-control", now);
+        }
+
+        // Heartbeat usage for features actively working in the live path.
+        if last_usage_probe
+            .map(|t| t.elapsed() >= Duration::from_secs(300))
+            .unwrap_or(true)
+        {
+            last_usage_probe = Some(Instant::now());
+            let (auto_level, presence) = {
+                let p = processor.lock();
+                (p.config.auto_level, p.config.presence)
+            };
+            tracker.mark_used("voice-isolation", now);
+            if auto_level {
+                tracker.mark_used("auto-level", now);
+            }
+            if presence {
+                tracker.mark_used("stereo-presence", now);
+            }
+        }
+
+        tracker.maybe_flush(now);
     }
+    tracker.flush(features::now_unix());
     Ok(())
+}
+
+/// Enforce feature gates on the live processor config after a feature change.
+fn apply_gates_live(
+    processor: &Arc<parking_lot::Mutex<Processor>>,
+    feature_state: &FeatureState,
+) {
+    let mut p = processor.lock();
+    let changes = features::apply_gates(&mut p.config, feature_state);
+    if changes.any() {
+        eprintln!(
+            "[Microphone Utilities] feature gates disabled uninstalled audio segments."
+        );
+    }
 }
 
 /// Label the most recent voiced frame and persist the profile without holding

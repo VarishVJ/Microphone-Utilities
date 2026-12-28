@@ -4,7 +4,7 @@ A small, low-overhead Rust background microphone utility for Windows.
 
 The goal: **only your voice gets through** — even when parents, roommates, or the TV are loud in the same room — with adjustable extreme gain boost or attenuation, automatic dynamic volume leveling (AGC), and a "talking directly to you" stereo presence effect from a mono microphone.
 
-Choose between a **plain background process** (lowest overhead, no UI) or an optional **system-tray mode** with a menu for quick controls. A terminal calibration HUD, daemon detach, and per-user logon auto-start are included.
+Choose between a **plain background process** (lowest overhead, no UI) or an optional **system-tray mode** with a menu for quick controls. A terminal calibration HUD, daemon detach, and per-user logon auto-start are included. Features are modular: pick just the voice-isolation segment at install time, add or remove features later, and optionally get recommendations for uninstalling features you have not used for a long time.
 
 > **Honest expectations:** This is v0.1 built with lightweight DSP + an enrolled acoustic profile, **not** a neural source-separation model. It can strongly suppress voices that don't match your enrolled pitch/spectral signature and environmental noise, but a single mic physically capturing overlapping speech cannot be separated perfectly. See [TODO.md](TODO.md) for the planned ML upgrade path and [AGENTS.md](AGENTS.md) for architecture and maintainer notes.
 
@@ -23,6 +23,51 @@ Choose between a **plain background process** (lowest overhead, no UI) or an opt
 - **Offline WAV processing** — `process in.wav out.wav` runs the exact same DSP pipeline without audio hardware; handy for testing and batch cleanup.
 - **Two run modes** — `--mode background` (default, no GUI, smallest footprint) and `--mode tray` (requires `--features tray`).
 - **Low CPU** — optimized Rust release build, 1024-point real FFT per 256-sample hop with 4x pitch decimation and zero audio-thread allocations; DSP costs roughly 20–50 µs per frame on typical hardware (~0.5–1% of one core), no Python runtime, no model inference.
+- **Modular features + Feature Manager** — install/uninstall feature segments during setup or later (CLI or the local browser UI), track feature usage, and surface uninstall recommendations for features unused for a long time (with a one-click off switch and a settings gear right on the recommendation).
+
+## Modular features & Feature Manager
+
+The app ships as one binary; **installing a feature** enables its segment in `features.toml` (stored beside `profile.toml`/`settings.toml`) and **uninstalling** disables it, turns off related settings, and removes related side effects.
+
+| Feature id | What it adds |
+| --- | --- |
+| `voice-isolation` | Core voice profile, isolation gate, enrollment and live `me`/`not-me` labeling (never recommended for uninstall) |
+| `auto-level` | Automatic dynamic leveling (AGC) |
+| `stereo-presence` | Stereo ITD/ILD widening and 2–5 kHz presence lift |
+| `calibration` | Interactive terminal calibration HUD (`calibrate`) |
+| `ipc-control` | Authenticated localhost IPC (`send ...`, `ipc.token`) |
+| `offline-processing` | Batch WAV cleanup (`process in.wav out.wav`) |
+| `tray-ui` | System tray menu (only in builds with `--features tray`) |
+| `autostart` | Per-user HKCU Run logon entry (`--install-autostart`, Windows only) |
+
+- **Choose features at install time:**
+  ```powershell
+  microphone-utilities install                         # install everything available
+  microphone-utilities install --only voice-isolation  # minimal voice-isolation install
+  microphone-utilities install --only voice-isolation,ipc-control
+  microphone-utilities install --ui                    # browser-based picker (with a "Voice isolation only" preset)
+  ```
+  `install --only` replaces the installed set and applies uninstall side effects for everything not selected (e.g. minimal install writes `auto_level = false` and `presence = false` to `settings.toml`). If `features.toml` does not exist yet, the default is all available features installed, so existing users keep everything.
+- **Add/remove features later:**
+  ```powershell
+  microphone-utilities features list
+  microphone-utilities features install auto-level,offline-processing
+  microphone-utilities features uninstall stereo-presence
+  microphone-utilities features manage
+  ```
+- **Gating:** commands and live paths for an uninstalled segment are rejected or turned off. Uninstalling `auto-level` or `stereo-presence` takes effect live (and updates `settings.toml`); uninstalling `ipc-control` stops the live IPC server and removes `ipc.token`; without `tray-ui`, `--mode tray` falls back to background mode; `--install-autostart` requires `autostart` and removing `autostart` removes the HKCU Run entry.
+- **Usage tracking & recommendations:** the live processor and one-shot commands record last-used timestamps. By default a non-core installed feature unused for **30 days** is recommended for uninstall (shown at startup, in `features list`, in the tray menu, and in the Feature Manager UI). Core features are never recommended.
+  ```powershell
+  microphone-utilities features recommend                       # show current recommendations
+  microphone-utilities features recommend --days 7              # preview a different threshold (does not change settings)
+  microphone-utilities features recommend --off                 # master off switch
+  microphone-utilities features recommend --on --days 45
+  microphone-utilities features recommend --never auto-level    # never recommend one feature
+  microphone-utilities features recommend --clear-never
+  microphone-utilities features recommend --reset-usage         # reset all usage timestamps to now
+  ```
+- **Feature Manager UI:** `features manage` (or `manage`, or the tray menu's "Features and recommendations…") starts a small token-protected localhost server and opens your browser. The random per-session token protects actions from other local pages; press Ctrl+C in the terminal to stop the server. Each recommendation card has a **cancel icon** (hover: *"Turn off these recommendations"*) that turns recommendations off everywhere, and a **gear icon** that opens detailed settings (master toggle, inactivity threshold in days, per-feature never-recommend, reset usage). The header gear opens the same settings dialog at any time. Installer mode (`install --ui --no-open` prints the URL without launching a browser) shows the feature picker and presets.
+- **Auto-start usage:** the HKCU Run entry launches the app with `--daemon --autostarted`; the hidden `--autostarted` flag marks the `autostart` feature as used so it is not recommended for removal.
 
 ## How routing works
 
@@ -69,7 +114,7 @@ rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
 cargo +stable-x86_64-pc-windows-gnu build --release --features tray
 ```
 
-The binary is at `target\release\microphone-utilities.exe`. Omit `--features tray` if you only want the lean background process. Run `cargo test` for the unit test suite (23 tests; `--features tray` also passes).
+The binary is at `target\release\microphone-utilities.exe`. Omit `--features tray` if you only want the lean background process. Run `cargo test` for the unit test suite (32 tests; `--features tray` also passes). After building, choose features with `microphone-utilities install` (all available), `install --only voice-isolation` (minimal), or `install --ui` (browser picker).
 
 ### 2. Enroll your voice
 
@@ -145,7 +190,7 @@ microphone-utilities --install-autostart --output "CABLE Input"
 microphone-utilities --uninstall-autostart
 ```
 
-The auto-start entry stores the executable plus your flags (always including `--daemon`) so it launches detached in the background. Prefer an absolute `--profile` path if you customize it; relative paths would resolve from the logon working directory.
+The auto-start entry stores the executable plus your flags (always including `--daemon --autostarted`) so it launches detached in the background and records `autostart` feature usage. The `autostart` feature must be installed first (`microphone-utilities features install autostart`). Prefer an absolute `--profile` path if you customize it; relative paths would resolve from the logon working directory.
 
 Check the profile and resolved settings anytime:
 
@@ -184,9 +229,14 @@ Global options may appear before or after the subcommand.
 | `profile-info` | Print profile stats |
 | `settings` | Print resolved settings and config paths |
 | `send <command>` | Send a live control command over authenticated localhost IPC |
-| `process IN_WAV OUT_WAV` | Offline WAV → WAV processing |
-| `calibrate` | Interactive terminal calibration HUD |
+| `process IN_WAV OUT_WAV` | Offline WAV → WAV processing (requires `offline-processing`) |
+| `calibrate` | Interactive terminal calibration HUD (requires `calibration`) |
 | `run` | Run the live processor (default if no subcommand given) |
+| `install [--only FEATURE,...] [--ui] [--no-open]` | Install all available features, a chosen subset, or open the browser feature picker |
+| `features [list]` | Show installed/available features, usage, and uninstall recommendations |
+| `features install FEATURE,...` / `features uninstall FEATURE,...` | Add/remove feature segments; uninstall applies related side effects |
+| `features recommend [--days N] [--off\|--on] [--never FEATURE,...] [--clear-never] [--reset-usage]` | View/preview or configure unused-feature uninstall recommendations |
+| `features manage [--no-open]` / `manage [--no-open]` | Start the local Feature Manager UI (print URL with `--no-open`) |
 
 ### Settings file
 
@@ -211,10 +261,12 @@ output = "CABLE Input"       # optional device substring
 - Editing DSP fields in the file while running hot-reloads immediately; malformed files are ignored with a log message and numeric values are sanitized/clamped (NaN/inf replaced). Device name changes (`input`/`output`) take effect on the next start.
 - Live changes from `send` or the tray (gain, isolation, auto-level, presence, presence strength) are saved immediately to `settings.toml` by updating only that field.
 - Writes are atomic (temp file + rename) so a crash cannot leave half-written settings or profile files.
+- Uninstalling `auto-level`, `stereo-presence`, or `voice-isolation` persists the corresponding `settings.toml` fields as off (`false`/`0.0`), even if `settings.toml` did not exist yet. Reloading settings keeps uninstalled segments off.
+- `features.toml` (same folder) stores the installed feature list, per-feature installed/last-used timestamps, and recommendation settings; `ipc.token` is the per-run IPC token.
 
 ### Live IPC commands
 
-The running instance listens on `127.0.0.1:47891` (localhost only) and requires a per-run token. On startup it writes a random token to `ipc.token` next to `profile.toml`; `send` reads it automatically, or pass `--token <TOKEN>` / set `MU_IPC_TOKEN`:
+When the `ipc-control` feature is installed, the running instance listens on `127.0.0.1:47891` (localhost only) and requires a per-run token. On startup it writes a random token to `ipc.token` next to `profile.toml`; `send` reads it automatically, or pass `--token <TOKEN>` / set `MU_IPC_TOKEN`:
 
 ```powershell
 microphone-utilities send status
@@ -281,7 +333,8 @@ See [TODO.md](TODO.md) for the full tracking board and [AGENTS.md](AGENTS.md) fo
 - [x] Authenticated localhost IPC (per-run token, constant-time compare, clean thread shutdown/token removal, non-finite rejection).
 - [x] Per-user HKCU Run auto-start (`--install-autostart` / `--uninstall-autostart`) + `CreateProcessW` handle-list `--daemon` detach + `--log-file` append logging with 5 MB `<path>.old` rotation.
 - [x] Single-instance named-mutex guard (live processor + profile-writing commands), true high-water ring telemetry (`peak_buf`), AGC gain reset when auto-level is disabled, profile corruption validation (`load_or_default`), mono output fallback, `i32`/`u32`/`f64` live formats, and WAV decode error propagation.
-- [x] Unit test suite (23 tests covering pitch, features, profile scoring/corruption handling, unity gain, limiter, raw RMS, AGC disable reset, isolation gate, windowed-sinc resampler/chunk invariance, drift servo, spatial mono compatibility, 8-bit/16-bit/float WAV, config sanitize, IPC parse/token, Windows arg quoting, single-instance mutex).
+- [x] **Modular feature management + Feature Manager UI:** install-time feature selection (`install`, `install --only`, `install --ui`), post-install install/uninstall (`features install/uninstall`, browser UI), `features.toml` state beside the profile, runtime gates for audio segments/CLI commands/IPC/tray/auto-start, per-feature usage tracking, unused-feature uninstall recommendations (default 30 days), cancel icon ("Turn off these recommendations") and gear settings dialog, and cross-process feature-state locking with usage-merge on flush.
+- [x] Unit test suite (32 tests covering pitch, features, profile scoring/corruption handling, unity gain, limiter, raw RMS, AGC disable reset, isolation gate, windowed-sinc resampler/chunk invariance, drift servo, spatial mono compatibility, 8-bit/16-bit/float WAV, config sanitize, IPC parse/token, Windows arg quoting, single-instance mutex, feature catalog/install/uninstall/gates/recommendations, usage-tracker merge, and Feature Manager HTTP actions).
 
 ### Agent notes
 
