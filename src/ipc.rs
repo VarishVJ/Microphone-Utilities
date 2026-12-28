@@ -143,11 +143,23 @@ fn handle_connection(
             t.peak_buffered_frames.load(Ordering::Relaxed),
             t.underruns.load(Ordering::Relaxed),
         )
+    } else if cmd == "noise-status" || cmd == "noise_status" || cmd == "noise-snapshot" {
+        let p = processor.lock();
+        let snap = p.noise_snapshot();
+        format!(
+            "noise_bands_learned={}/24 noise_gate_mean={:.3} noise_ema_dbfs={:.1} adaptive={} strength={:.2} attack={:.3}",
+            snap.learned_bands,
+            snap.mean_gate,
+            snap.noise_ema_dbfs,
+            p.config.adaptive_noise_floor,
+            p.config.adaptive_noise_strength,
+            p.config.adaptive_noise_attack,
+        )
     } else if let Some(msg) = parse_command(&cmd) {
         tx.send(msg)?;
         "ok".into()
     } else {
-        "unknown command (try: me, not-me, bypass, gain N, isolation N, auto-level on|off, presence on|off, presence-strength N, status, quit)".into()
+        "unknown command (try: me, not-me, bypass, gain N, isolation N, auto-level on|off, presence on|off, presence-strength N, noise-reset, noise-status, status, quit)".into()
     };
     writeln!(out, "{}", response)?;
     Ok(())
@@ -156,7 +168,7 @@ fn handle_connection(
 pub fn send_command(args: &[String], token_path: &Path, token_override: Option<&str>) -> Result<()> {
     if args.is_empty() {
         return Err(anyhow!(
-            "usage: microphone-utilities send <me|not-me|bypass|gain N|isolation N|auto-level on|off|presence on|off|presence-strength N|status|quit>"
+            "usage: microphone-utilities send <me|not-me|bypass|gain N|isolation N|auto-level on|off|presence on|off|presence-strength N|noise-reset|noise-status|status|quit>"
         ));
     }
     let token = load_token(token_override, token_path)?;
@@ -197,6 +209,7 @@ pub fn parse_command(line: &str) -> Option<ControlMsg> {
         ["auto-level", v] | ["auto_level", v] => parse_bool(v).map(ControlMsg::SetAutoLevel),
         ["presence", v] => parse_bool(v).map(ControlMsg::SetPresence),
         ["presence-strength", v] | ["presence_strength", v] => parse_num(v).map(ControlMsg::SetPresenceStrength),
+        ["noise-reset"] | ["noise_reset"] | ["reset-noise"] => Some(ControlMsg::ResetNoiseFloor),
         ["quit"] | ["stop"] => Some(ControlMsg::Quit),
         _ => None,
     }
@@ -216,6 +229,7 @@ mod tests {
         assert!(matches!(parse_command("auto-level off"), Some(ControlMsg::SetAutoLevel(false))));
         assert!(matches!(parse_command("presence on"), Some(ControlMsg::SetPresence(true))));
         assert!(matches!(parse_command("presence-strength 0.4"), Some(ControlMsg::SetPresenceStrength(v)) if v == 0.4));
+        assert!(matches!(parse_command("noise-reset"), Some(ControlMsg::ResetNoiseFloor)));
         assert_eq!(parse_command("nonsense"), None);
         assert_eq!(parse_command("gain nan"), None);
         assert_eq!(parse_command("isolation inf"), None);

@@ -4,9 +4,9 @@ A small, low-overhead Rust background microphone utility for Windows.
 
 The goal: **only your voice gets through** — even when parents, roommates, or the TV are loud in the same room — with adjustable extreme gain boost or attenuation, automatic dynamic volume leveling (AGC), and a "talking directly to you" stereo presence effect from a mono microphone.
 
-Choose between a **plain background process** (lowest overhead, no UI) or an optional **system-tray mode** with a menu for quick controls. A terminal calibration HUD, daemon detach, and per-user logon auto-start are included. Features are modular: pick just the voice-isolation segment at install time, add or remove features later, and optionally get recommendations for uninstalling features you have not used for a long time.
+Choose between a **plain background process** (lowest overhead, no UI) or an optional **system-tray mode** with a menu for quick controls. A Windows setup EXE, terminal calibration HUD, daemon detach, and per-user logon auto-start are included. Features are modular: pick just the voice-isolation segment at install time, add or remove features later, and optionally get recommendations for uninstalling features you have not used for a long time.
 
-> **Honest expectations:** This is v0.2 built with lightweight DSP + an enrolled acoustic profile, **not** a neural source-separation model. It can strongly suppress voices that don't match your enrolled pitch/spectral signature and environmental noise, but a single mic physically capturing overlapping speech cannot be separated perfectly. See [TODO.md](TODO.md) for the planned ML upgrade path and [AGENTS.md](AGENTS.md) for architecture and maintainer notes.
+> **Honest expectations:** This is v0.3 built with lightweight DSP + an enrolled acoustic profile, **not** a neural source-separation model. It can strongly suppress voices that don't match your enrolled pitch/spectral signature and environmental noise, but a single mic physically capturing overlapping speech cannot be separated perfectly. See [TODO.md](TODO.md) for the planned ML upgrade path and [AGENTS.md](AGENTS.md) for architecture and maintainer notes.
 
 ## Features
 
@@ -14,16 +14,17 @@ Choose between a **plain background process** (lowest overhead, no UI) or an opt
 - **Live correction** — label the most recent audio from the tray menu, the calibration HUD, or any script/hotkey via authenticated localhost IPC (`microphone-utilities send me`, `send not-me`).
 - **Extreme gain control** — `--gain-db` accepts large positive boosts or attenuation (clamped ±120 dB) on your voice only; a soft-knee brickwall limiter prevents clipping at extreme boosts.
 - **Automatic dynamic leveling (AGC)** — target RMS in dBFS (`--target-dbfs`, default `-16`); fast attack on loud voice, slow release so quiet speech comes up smoothly. AGC holds during pauses so it never lifts the noise floor.
-- **Per-band adaptive noise floor** — 24 log-spaced bands learn steady hum/fan noise and smoothly attenuate noise-only bands (scaled by `--isolation`), so broadband noise and tonal hum are reduced without gating speech formants. Toggle with `--adaptive-noise` / `--no-adaptive-noise` or `adaptive_noise_floor` in `settings.toml`.
+- **Per-band adaptive noise floor** — 24 log-spaced bands learn steady hum/fan noise and smoothly attenuate noise-only bands (scaled by `--isolation`), so broadband noise and tonal hum are reduced without gating speech formants. Toggle with `--adaptive-noise` / `--no-adaptive-noise` or `adaptive_noise_floor` in `settings.toml`; tune the maximum attenuation with `--noise-gate-strength` (0..1, default 0.9) and the EMA learning rate with `--noise-gate-attack` (0.001..0.25, default 0.02). Inspect the learned state over IPC with `send noise-status` and clear it with `send noise-reset`.
 - **Latency presets** — `--latency-ms normal` (default 1024/256, ~16 ms lookahead), `low` (512/128, ~8 ms), or `ultra` (256/64, ~4 ms, highest CPU, coarsest spectral resolution). The same geometry is used consistently by live processing, enrollment, calibration, and offline WAV processing.
 - **Stereo presence from mono** — subtle high-mid presence EQ (2–5 kHz) plus a short interaural time difference (`--spatial-itd-us`, default 20 µs) and complementary level difference (`--presence-strength`, default 0.7) so a sideways mono mic sounds more direct and front-facing. Mono-compatible (L+R ≈ 2·mono), with fractional-delay interpolation that is sample-accurate at 0 µs and updates live on settings reload.
 - **Calibration HUD** — `microphone-utilities calibrate` shows live voice probability, RMS, detected pitch vs. your enrolled range, and `m` / `n` / `s` / `q` hotkeys.
 - **Robust live audio path** — windowed-sinc resampler with continuous phase, PI drift correction for mismatched capture/playback clocks, jitter-buffer prefill, latency/underrun telemetry, and zero-allocation real-time callbacks.
 - **Persistent settings + hot reload** — `settings.toml` next to `profile.toml` stores gain, AGC target, isolation, presence, limiter ceiling, FFT/hop geometry, adaptive noise floor, and device names. Editing DSP fields while running takes effect immediately; FFT/hop and device changes are saved for the next restart and logged instead of breaking the active stream. Live changes are saved back one field at a time.
-- **Profile backup & transfer** — `profile export`, `profile import`, and `profile reset` make it easy to back up a trained voice or move to another machine. Import/reset back up the previous profile to `profile.toml.bak`, and profiles carry a guarded schema `version = 1` (missing/legacy versions migrate; newer versions are rejected instead of being silently overwritten).
+- **Profile backup, transfer & integrity** — `profile export`, `profile import`, `profile reset`, and `profile migrate` make it easy to back up a trained voice or move it to another machine. Import/reset/migrate back up the previous profile to `profile.toml.bak`. Profiles use schema `version = 2` with an explicit 64-bin layout marker and embedded CRC32 checksum: legacy v0/v1 profiles migrate automatically on load, tampered or checksum-missing v2 files are rejected, and newer versions are refused instead of being silently overwritten.
 - **Authenticated localhost IPC** — `send` commands are gated by a per-run random token stored beside the profile (`ipc.token`); override with `--token` or `MU_IPC_TOKEN`.
-- **Background friendly** — `--daemon` detaches cleanly (`CreateProcessW` with an explicit handle list, so shells/pipes don't hang), `--log-file <PATH>` captures daemon stdout/stderr with 5 MB rotation to `<path>.old`, and `--install-autostart` / `--uninstall-autostart` manage a per-user HKCU Run entry with no admin rights. The Run value launches a generated hidden VBScript wrapper (`autostart-hidden.vbs`, run via `wscript.exe //B //Nologo`) so logon has no console flash; uninstall removes both the registry value and wrapper script. A single-instance guard prevents two live processors from competing for the mic, and profile-editing commands refuse to overwrite a running instance's profile.
-- **Offline WAV processing** — `process in.wav out.wav` runs the exact same DSP pipeline without audio hardware, zero-pads the final partial frame, flushes the resampler tail on both resampling passes, and preserves the exact input length; handy for testing and batch cleanup.
+- **Background friendly** — `--daemon` detaches cleanly (`CreateProcessW` with an explicit handle list, so shells/pipes don't hang), `--log-file <PATH>` captures daemon stdout/stderr with 5 MB rotation to `<path>.old`, and `--install-autostart` / `--uninstall-autostart` manage a per-user HKCU Run entry with no admin rights. The Run value launches a generated hidden VBScript wrapper (`autostart-hidden.vbs`, run via `wscript.exe //B //Nologo`) so logon has no console flash; uninstall removes both the registry value and wrapper script. If the executable moves while auto-start is installed, the next live run self-heals a missing/stale wrapper and registry pointer for the current executable (without creating an entry if you never opted in). A single-instance guard prevents two live processors from competing for the mic, and profile-editing commands refuse to overwrite a running instance's profile.
+- **Offline WAV processing** — `process in.wav out.wav` runs the exact same DSP pipeline without audio hardware, zero-pads the final partial frame, flushes the resampler tail on both resampling passes, and preserves the exact input length. Batch mode accepts a directory of top-level `.wav` files and an output directory, prints per-file progress, continues past individual failures, and never overwrites existing output files (`name.processed.wav`, `name.processed.2.wav`, ...).
+- **Windows setup & portable builds** — the release ships a self-extracting setup EXE with an interactive or silent per-user installer, Start Menu/Desktop shortcuts, optional logon auto-start, an Apps & Features uninstaller, and embedded `README.md`/`LICENSE`, plus portable tray and lean zip builds with SHA-256 checksums.
 - **Two run modes** — `--mode background` (default, no GUI, smallest footprint) and `--mode tray` (requires `--features tray`).
 - **Low CPU** — optimized Rust release build, default 1024-point real FFT per 256-sample hop with 4x pitch decimation, preallocated allocation-free pitch scratch buffers, and zero audio-thread allocations. DSP costs roughly 20–50 µs per frame at normal latency on typical hardware (~0.5–1% of one core); choose `--latency-ms ultra` only when the extra CPU is acceptable. No Python runtime, no model inference.
 - **Modular features + Feature Manager** — install/uninstall feature segments during setup or later (CLI or the local browser UI), track feature usage, and surface uninstall recommendations for features unused for a long time (with a one-click off switch and a settings gear right on the recommendation).
@@ -39,7 +40,7 @@ The app ships as one binary; **installing a feature** enables its segment in `fe
 | `stereo-presence` | Stereo ITD/ILD widening and 2–5 kHz presence lift |
 | `calibration` | Interactive terminal calibration HUD (`calibrate`) |
 | `ipc-control` | Authenticated localhost IPC (`send ...`, `ipc.token`) |
-| `offline-processing` | Batch WAV cleanup (`process in.wav out.wav`) |
+| `offline-processing` | Offline WAV cleanup and batch folder processing (`process in.wav out.wav` or `process in_dir out_dir`) |
 | `tray-ui` | System tray menu (only in builds with `--features tray`) |
 | `autostart` | Per-user HKCU Run logon entry (`--install-autostart`, Windows only) |
 
@@ -101,7 +102,23 @@ microphone-utilities --mode tray --output "CABLE Input"
 
 ## Quick start
 
-### 1. Build
+### 1. Install or build
+
+#### Install from the Windows setup EXE (recommended)
+
+Download `microphone-utilities-v0.3.0-windows-x64-setup.exe` from [GitHub Releases](https://github.com/VarishVJ/Microphone-Utilities/releases). Double-click to install for the current user (no admin rights needed). It installs the tray-enabled build to `%LOCALAPPDATA%\Programs\Microphone Utilities`, creates a Start Menu shortcut that launches `--mode tray`, optionally creates a Desktop shortcut and enables logon auto-start, and registers an uninstaller under **Settings → Apps → Installed apps** (or run `uninstall.cmd` in the install folder). Uninstalling removes the app files, shortcuts, auto-start entry, and install directory while keeping your voice profile, settings, and feature state.
+
+Silent/scripted install examples:
+
+```powershell
+.\microphone-utilities-v0.3.0-windows-x64-setup.exe /S
+.\microphone-utilities-v0.3.0-windows-x64-setup.exe /S /DIR="D:\Apps\Microphone Utilities" /AUTOSTART /DESKTOP /STARTMENU
+.\microphone-utilities-v0.3.0-windows-x64-setup.exe /S /NOADDREMOVE /NOSTARTMENU /NODESKTOP
+```
+
+Run the setup with `--help` for all options (`/S` or `--silent`, `/DIR=<path>` or `--dir <path>`, `/AUTOSTART`, `/NOAUTOSTART`, `/DESKTOP`, `/NODESKTOP`, `/STARTMENU`, `/NOSTARTMENU`, `/NOADDREMOVE`). Silent install defaults to no auto-start and no Desktop shortcut, with a Start Menu shortcut. Prefer a portable copy? The release also includes `...-windows-x64-tray.zip` and `...-windows-x64-lean.zip` (no tray), plus `SHA256SUMS.txt` and per-asset `.sha256` files.
+
+#### Build from source
 
 With Visual Studio Build Tools (MSVC linker) installed:
 
@@ -117,7 +134,7 @@ rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
 cargo +stable-x86_64-pc-windows-gnu build --release --features tray
 ```
 
-The binary is at `target\release\microphone-utilities.exe`. Omit `--features tray` if you only want the lean background process. Run `cargo test` for the unit test suite (39 tests; `--features tray` also passes). After building, choose features with `microphone-utilities install` (all available), `install --only voice-isolation` (minimal), or `install --ui` (browser picker).
+The binary is at `target\release\microphone-utilities.exe`. Omit `--features tray` if you only want the lean background process. Run `cargo test` for the unit test suite (46 tests: 43 main + 3 setup stub; `--features tray` also passes). After building, choose features with `microphone-utilities install` (all available), `install --only voice-isolation` (minimal), or `install --ui` (browser picker).
 
 ### 2. Enroll your voice
 
@@ -137,9 +154,11 @@ The profile is stored in `%APPDATA%\Microphone Utilities\Microphone Utilities\co
 microphone-utilities profile export D:\backups\my-voice.toml   # save a portable copy
 microphone-utilities profile import D:\backups\my-voice.toml   # backs up current profile to profile.toml.bak
 microphone-utilities profile reset                             # back up + reset to untrained default
+microphone-utilities profile migrate                           # backup + rewrite active profile as schema v2
+microphone-utilities profile migrate D:\backups\my-voice.toml  # migrate a profile file in place
 ```
 
-`profile export` requires an existing profile; `import` and `reset` require the `voice-isolation` feature and refuse to write while a live processor is running. Import validates the source profile (feature vector, finiteness, schema version) before backing up/replacing the current profile.
+`profile export` requires an existing profile; `import`, `reset`, and `migrate` require the `voice-isolation` feature and refuse to write while a live processor is running. Import validates the source profile (feature vector, finiteness, schema version, embedded checksum) before backing up/replacing the current profile. Profiles use schema v2 with an explicit `feature_bins = 64` layout marker and a `checksum = "crc32:…"` over the numeric payload; legacy v0/v1 profiles migrate on load and `profile migrate` rewrites them explicitly (backing up to `.bak`). A v2 profile with a missing or mismatched checksum is rejected as corrupt/tampered, and `profile-info` reports the schema/bin layout/checksum status.
 
 ### 3. Teach it about lookalike voices
 
@@ -160,6 +179,14 @@ Offline processing also uses the same feature extraction as live audio:
 ```powershell
 microphone-utilities process parent.wav cleaned.wav --gain-db 6 --no-auto-level
 ```
+
+Batch mode processes every top-level `.wav` file in an input directory, sorted by name, and writes into the output directory (created if needed):
+
+```powershell
+microphone-utilities process .\raw_clips .\cleaned --gain-db 6 --no-auto-level
+```
+
+Each file prints progress. Existing outputs are never overwritten: `take.wav` becomes `take.processed.wav`, then `take.processed.2.wav`, and so on. A single-file `process input.wav out_dir\` also picks a unique name inside an existing output directory. Individual file failures are reported while the rest of the batch continues, and the command exits non-zero if any file failed.
 
 While running, you can label the last voiced frame without tray mode:
 
@@ -201,7 +228,7 @@ microphone-utilities --install-autostart --output "CABLE Input"
 microphone-utilities --uninstall-autostart
 ```
 
-The auto-start entry launches a generated hidden VBScript wrapper (`autostart-hidden.vbs`, stored in the app config directory and invoked as `wscript.exe //B //Nologo ...`) which runs the executable plus your flags (always including `--daemon --autostarted`) with a hidden window, so logon has no console flash. The wrapper contains the exact launch command; `--uninstall-autostart` (or uninstalling the `autostart` feature) removes both the HKCU Run value and the wrapper script, and re-running `--install-autostart` after moving the executable refreshes it. The `autostart` feature must be installed first (`microphone-utilities features install autostart`). Prefer an absolute `--profile` path if you customize it; relative paths would resolve from the logon working directory.
+The auto-start entry launches a generated hidden VBScript wrapper (`autostart-hidden.vbs`, stored in the app config directory and invoked as `wscript.exe //B //Nologo ...`) which runs the executable plus your flags (always including `--daemon --autostarted`) with a hidden window, so logon has no console flash. The wrapper contains the exact launch command; `--uninstall-autostart` (or uninstalling the `autostart` feature) removes both the HKCU Run value and the wrapper script. If the executable moves or the wrapper is deleted/corrupted while a Run entry exists, the next live run with the `autostart` feature installed self-heals the wrapper and registry pointer for the current executable automatically (re-running `--install-autostart` still works too). It never creates an auto-start entry for users who did not opt in. The `autostart` feature must be installed first (`microphone-utilities features install autostart`). Prefer an absolute `--profile` path if you customize it; relative paths would resolve from the logon working directory.
 
 Check the profile and resolved settings anytime:
 
@@ -229,6 +256,8 @@ Global options may appear before or after the subcommand.
 | `--limiter-dbfs <f32>` | Brickwall peak ceiling in dBFS (default `-0.5`, clamped -60..-0.1) |
 | `--latency-ms low\|normal\|ultra` | FFT/hop latency preset: `normal` 1024/256 (~16 ms lookahead, default), `low` 512/128 (~8 ms), `ultra` 256/64 (~4 ms, highest CPU) |
 | `--adaptive-noise` / `--no-adaptive-noise` | Force the 24-band adaptive noise-floor attenuation on/off, overriding `settings.toml` |
+| `--noise-gate-strength <0..1>` | Maximum per-band adaptive noise attenuation multiplier (default `0.9`) |
+| `--noise-gate-attack <0.001..0.25>` | EMA learning rate for the adaptive noise floor (default `0.02`; higher adapts faster) |
 | `--stats` | Print DSP/CPU/latency telemetry every 1 s instead of 5 s |
 | `--save-settings` | Persist effective settings (including CLI overrides) to `settings.toml` |
 | `--daemon` | Detach into a clean background process and return immediately (Windows) |
@@ -241,9 +270,10 @@ Global options may appear before or after the subcommand.
 | `label FILE --as me\|not-me` | Train on an existing WAV sample |
 | `profile-info` | Print profile stats |
 | `profile export FILE` / `profile import FILE` / `profile reset` | Export/import/reset the voice profile (`import`/`reset` back up to `profile.toml.bak`) |
+| `profile migrate [FILE]` | Rewrite the active (or given) profile as schema v2 with checksum, backing it up first |
 | `settings` | Print resolved settings and config paths |
 | `send <command>` | Send a live control command over authenticated localhost IPC |
-| `process IN_WAV OUT_WAV` | Offline WAV → WAV processing (requires `offline-processing`) |
+| `process IN_WAV OUT_WAV` | Offline WAV → WAV processing; directories are batch-processed into an output directory (requires `offline-processing`) |
 | `calibrate` | Interactive terminal calibration HUD (requires `calibration`) |
 | `run` | Run the live processor (default if no subcommand given) |
 | `install [--only FEATURE,...] [--ui] [--no-open]` | Install all available features, a chosen subset, or open the browser feature picker |
@@ -270,12 +300,14 @@ limiter_dbfs = -0.5
 fft_len = 1024               # 256..4096 power of two
 hop = 256                    # must divide fft_len; overlap 2x..8x
 adaptive_noise_floor = true
+adaptive_noise_strength = 0.9  # max per-band attenuation multiplier, 0..1
+adaptive_noise_attack = 0.02   # noise-floor EMA rate, 0.001..0.25
 input = "HP Webcam"          # optional device substring
 output = "CABLE Input"       # optional device substring
 ```
 
-- Explicit CLI flags override the file for that run; they are **not** written on exit. Use `--save-settings` to commit them. `--latency-ms` writes the corresponding `fft_len`/`hop` pair when saved.
-- Editing DSP fields in the file while running hot-reloads immediately; malformed files are ignored with a log message and numeric values are sanitized/clamped (NaN/inf replaced, invalid FFT/hop geometry repaired). Device name changes (`input`/`output`) and FFT/hop changes take effect on the next start (the live stream logs the deferred change).
+- Explicit CLI flags override the file for that run; they are **not** written on exit. Use `--save-settings` to commit them. `--latency-ms` writes the corresponding `fft_len`/`hop` pair when saved; `--noise-gate-strength`/`--noise-gate-attack` override `adaptive_noise_strength`/`adaptive_noise_attack`.
+- Editing DSP fields in the file while running hot-reloads immediately; malformed files are ignored with a log message and numeric values are sanitized/clamped (NaN/inf replaced, invalid FFT/hop geometry repaired). Device name changes (`input`/`output`) and FFT/hop changes take effect on the next start (the live stream logs the deferred change). Older `settings.toml` files without the new noise fields get the defaults `0.9`/`0.02`.
 - Live changes from `send` or the tray (gain, isolation, auto-level, presence, presence strength) are saved immediately to `settings.toml` by updating only that field.
 - Writes are atomic (temp file + rename) so a crash cannot leave half-written settings or profile files.
 - Uninstalling `auto-level`, `stereo-presence`, or `voice-isolation` persists the corresponding `settings.toml` fields as off (`false`/`0.0`), even if `settings.toml` did not exist yet. Reloading settings keeps uninstalled segments off.
@@ -297,6 +329,8 @@ microphone-utilities send isolation 0.8
 microphone-utilities send auto-level off
 microphone-utilities send presence on
 microphone-utilities send presence-strength 0.5
+microphone-utilities send noise-status
+microphone-utilities send noise-reset
 microphone-utilities send quit
 ```
 
@@ -306,9 +340,15 @@ microphone-utilities send quit
 bypass=false voice_prob=0.00 rms_dbfs=-42.1 gain_db=6.0 target_dbfs=-16.0 auto_level=true isolation=0.92 presence=true frames=589 dsp_us=25.0 lat_ms=52 buf=2656/96000 peak_buf=2740 underruns=0
 ```
 
-Wrong tokens return `TCP authentication failed` (`auth failed` from the server); `status` and `send` use a simple `auth <token>` → `ok` → command → response protocol. The token file is removed when the process exits. `buf=used/capacity` shows current ring occupancy against the 2 s capacity at the actual output sample rate, while `peak_buf` tracks the observed high-water occupancy (useful for tuning jitter-buffer health).
+`noise-status` (alias `noise-snapshot`) reports the learned adaptive noise-floor state without changing it, e.g.:
 
-A second live instance fails immediately (`Microphone Utilities is already running`) instead of competing for devices; `enroll`, `label`, `calibrate`, `profile import`, and `profile reset` also refuse to run while a live instance is active (use `send me` / `send not-me` to label live). Corrupt, wrong-sized, or newer-schema-version profile files are reported as errors instead of being silently replaced with defaults.
+```text
+noise_bands_learned=18/24 noise_gate_mean=0.742 noise_ema_dbfs=-38.4 adaptive=true strength=0.90 attack=0.020
+```
+
+`noise-reset` clears the learned per-band noise floor and reopens all band gates (without touching stream smoothing/OLA state). Wrong tokens return `TCP authentication failed` (`auth failed` from the server); `status` and `send` use a simple `auth <token>` → `ok` → command → response protocol. The token file is removed when the process exits. `buf=used/capacity` shows current ring occupancy against the 2 s capacity at the actual output sample rate, while `peak_buf` tracks the observed high-water occupancy (useful for tuning jitter-buffer health).
+
+A second live instance fails immediately (`Microphone Utilities is already running`) instead of competing for devices; `enroll`, `label`, `calibrate`, `profile import`, `profile reset`, and `profile migrate` also refuse to run while a live instance is active (use `send me` / `send not-me` to label live). Corrupt, wrong-sized, checksum-failing, or newer-schema-version profile files are reported as errors instead of being silently replaced with defaults.
 
 ## How the current pipeline works
 
@@ -316,7 +356,7 @@ A second live instance fails immediately (`Microphone Utilities is already runni
 2. Raw (unwindowed) frame RMS drives VAD/AGC/telemetry. `realfft` computes magnitudes → 64 log-spaced bands → z-scored feature vector (identical for live, enrollment, offline labeling, and offline processing) plus 24 log-band powers for the adaptive noise floor.
 3. Energy-normalized autocorrelation with parabolic interpolation estimates fundamental pitch (60–500 Hz) every 4th frame using preallocated scratch (no per-frame heap allocation).
 4. `VoiceProfile::score` blends cosine similarity against enrolled `me` / `not-me` means with an out-of-range pitch gate.
-5. Broadband noise-floor EMA + per-band adaptive noise floor (noise-only bands smoothly attenuated, scaled by `isolation`), spectral-flatness penalty, and profile score produce a smoothed voice probability and gain envelope.
+5. Broadband noise-floor EMA + per-band adaptive noise floor (noise-only bands smoothly attenuated, scaled by `isolation` and `adaptive_noise_strength`, learned at `adaptive_noise_attack`), spectral-flatness penalty, and profile score produce a smoothed voice probability and gain envelope.
 6. AGC drives post-gate RMS toward `--target-dbfs` while holding during silence, then applies `--gain-db`, a high-pass filter, and a 2–5 kHz presence shelf.
 7. Exact Hann COLA overlap-add (normalization recomputed for the active frame/hop) → soft-knee brickwall limiter → windowed-sinc resampler with PI drift correction against ring occupancy (~50 ms jitter buffer; ring capacity = 2 s at the actual output rate) → stereo ITD/ILD fractional-delay widener scaled by voice probability → preallocated ring buffer → `cpal` output stream. Bypass resets OLA/filter/resampler/widener state to switch click-free.
 
@@ -331,9 +371,18 @@ GNU General Public License v3.0 (or any later version). See [LICENSE](LICENSE).
 See [TODO.md](TODO.md) for the full tracking board and [AGENTS.md](AGENTS.md) for architecture, invariants, and agent/maintainer notes. Summary of what remains:
 
 - [ ] **Neural speaker isolation (optional `--ml` feature):** quantized ONNX speaker embedding + mask estimator via `ort`, with automatic fallback to the DSP path.
-- [ ] **Audio-quality upgrades:** acoustic echo cancellation, spectral-flux transient suppression, Silero VAD option, WASAPI loopback `not-me` reference, true-peak lookahead limiter, live device hot-swap without restart, adaptive noise-floor tuning/reset controls.
-- [ ] **Controls & packaging:** GUI calibration wizard (`egui`), multi-profile switching, diagnostics recorder, autostart launcher self-heal when the exe moves, profile schema v2 migration/checksum tooling, MSI/winget/Scoop packaging, macOS/Linux verification, localization/accessibility.
-- [ ] **Security, reliability & benchmarks:** Windows named-pipe IPC with user DACL, live FFT/hop change without restart, batch folder offline processing, speech-fixture benchmark harness (SI-SDR / PESQ / STOI).
+- [ ] **Audio-quality upgrades:** acoustic echo cancellation, spectral-flux transient suppression, Silero VAD option, WASAPI loopback `not-me` reference, true-peak lookahead limiter, live device hot-swap without restart, per-input-device noise profiles, speech-preservation regression fixtures.
+- [ ] **Controls & packaging:** GUI calibration wizard (`egui`), multi-profile switching, diagnostics recorder, MSI/winget/Scoop packaging and Windows Service option, macOS/Linux verification, localization/accessibility.
+- [ ] **Security, reliability & benchmarks:** Windows named-pipe IPC with user DACL, live FFT/hop change without restart, speech-fixture benchmark harness (SI-SDR / PESQ / STOI).
+
+### Completed (v0.3)
+
+- [x] **Adaptive noise-floor tuning & reset/snapshot controls:** `adaptive_noise_strength` (0..1, default 0.9) and `adaptive_noise_attack` (0.001..0.25, default 0.02) in `settings.toml` plus `--noise-gate-strength` / `--noise-gate-attack`; IPC `noise-status`/`noise-snapshot` reports learned bands, mean gate, and noise EMA; `noise-reset` clears learned bands and reopens band gates without resetting stream state.
+- [x] **Profile schema v2 migration & checksum:** explicit `feature_bins = 64` layout marker and embedded CRC32 (`crc32:…`) over the numeric payload; v0/v1 profiles migrate on load; missing/mismatched v2 checksums are rejected; `profile migrate [FILE]` rewrites with `.bak` backup; `profile-info` shows schema/checksum.
+- [x] **Batch offline processing:** `process IN_DIR OUT_DIR` processes all top-level `.wav` files sorted, reports per-file progress and failures, continues past individual errors, and uses non-overwriting names (`stem.processed.wav`, `stem.processed.2.wav`, ...); single-file output into a directory uses the same unique naming.
+- [x] **Autostart self-heal:** `run_processor` repairs a missing/stale hidden VBS wrapper or Run registry pointer for the moved executable when the `autostart` feature is installed and a Run entry already exists; never creates auto-start for users who did not opt in.
+- [x] **Windows setup EXE & release packaging:** self-extracting per-user installer (`mu-setup` stub + embedded payload with CRC32 footer), silent/interactive options, Start Menu/Desktop shortcuts in tray mode, optional auto-start, Apps & Features uninstaller, plus `scripts/package-release.ps1` producing tray/lean zips, setup EXE, and SHA-256 checksums.
+- [x] **Tests:** 46 total (43 main + 3 setup stub): adds adaptive noise strength/reset controls, batch output path non-overwrite, profile v2 checksum/tampering, hidden launcher self-heal detection, and setup payload/flag/uninstall-script tests.
 
 ### Completed (v0.2)
 

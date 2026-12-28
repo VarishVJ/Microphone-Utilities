@@ -26,6 +26,22 @@ pub fn vbs_script(command: &str) -> String {
     )
 }
 
+/// Decide whether an existing hidden launcher script needs to be regenerated.
+/// If it is already the expected script, or still points at the current
+/// executable (with possibly different saved flags), leave it untouched so a
+/// manual foreground run with one-off flags does not rewrite the logon command.
+/// Missing/empty scripts or scripts pointing at an old executable are refreshed.
+fn vbs_script_needs_heal(existing: &str, current_exe: &str, expected: &str) -> bool {
+    if existing == expected {
+        return false;
+    }
+    if existing.trim().is_empty() {
+        return true;
+    }
+    let has_wrapper = existing.contains("WScript.Shell") && existing.contains("shell.Run");
+    !(has_wrapper && !current_exe.is_empty() && existing.contains(current_exe))
+}
+
 /// Executable plus forwarded arguments (excluding launch-control flags) used
 /// for the auto-start entry and display.
 fn launch_parts() -> Result<(PathBuf, String)> {
@@ -328,14 +344,88 @@ mod win_detach {
 /// rights (unlike Task Scheduler in the root folder) and supports long paths.
 /// The Run value launches a generated hidden VBScript wrapper via `wscript.exe`
 /// so no console window flashes at logon.
+fn write_hidden_launcher(direct_cmd: &str) -> Result<PathBuf> {
+    let path = hidden_launcher_path()?;
+    crate::config::write_atomic(&path, &vbs_script(direct_cmd))?;
+    Ok(path)
+}
+
+fn set_run_value(cmd: &str) -> Result<()> {
+    let output = Command::new("reg")
+        .args(["add", RUN_KEY, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", cmd, "/f"])
+        .output()
+        .context("failed to run reg add")?;
+    if !output.status.success() {
+        let msg = format!(
+            "{} {}",
+            String::from_utf8_lossy(&output.stdout).trim(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        return Err(anyhow!("reg add failed: {}", msg.trim()));
+    }
+    Ok(())
+}
+
+fn run_value_exists() -> Result<bool> {
+    let query = Command::new("reg")
+        .args(["query", RUN_KEY, "/v", RUN_VALUE])
+        .output()
+        .context("failed to run reg query")?;
+    Ok(query.status.success())
+}
+
+/// Self-heal the hidden launcher/registry entry when the executable has moved
+/// or the generated VBS was deleted/corrupted. Only acts when an auto-start
+/// entry already exists; never creates one for users who did not opt in.
+/// Returns `true` when anything was repaired.
+pub fn heal_if_installed() -> Result<bool> {
+    #[cfg(windows)]
+    {
+        if !run_value_exists()? {
+            return Ok(false);
+        }
+        let current_exe = std::env::current_exe()
+            .context("failed to locate current executable for auto-start self-heal")?
+            .to_string_lossy()
+            .into_owned();
+        let direct_cmd = launch_command()?;
+        let expected = vbs_script(&direct_cmd);
+        let path = hidden_launcher_path()?;
+        let existing = std::fs::read_to_string(&path).unwrap_or_default();
+        let script_stale = vbs_script_needs_heal(&existing, &current_exe, &expected);
+        let run_wants_script = format!("wscript.exe //B //Nologo {}", quote_arg(&path.to_string_lossy()));
+        let registry_ok = Command::new("reg")
+            .args(["query", RUN_KEY, "/v", RUN_VALUE])
+            .output()
+            .map(|o| {
+                o.status.success()
+                    && String::from_utf8_lossy(&o.stdout)
+                        .to_lowercase()
+                        .contains(&run_wants_script.to_lowercase())
+            })
+            .unwrap_or(false);
+        let mut repaired = false;
+        if script_stale {
+            let _ = write_hidden_launcher(&direct_cmd)?;
+            repaired = true;
+        }
+        if !registry_ok {
+            set_run_value(&run_wants_script)?;
+            repaired = true;
+        }
+        Ok(repaired)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(false)
+    }
+}
+
 pub fn install() -> Result<()> {
     #[cfg(windows)]
     {
         let direct_cmd = launch_command()?;
-        let (cmd, hidden_script) = match hidden_launcher_path().and_then(|path| {
-            crate::config::write_atomic(&path, &vbs_script(&direct_cmd))?;
-            Ok(path)
-        }) {
+        let (cmd, hidden_script) = match write_hidden_launcher(&direct_cmd) {
             Ok(path) => {
                 let run = format!("wscript.exe //B //Nologo {}", quote_arg(&path.to_string_lossy()));
                 (run, Some(path))
@@ -348,18 +438,7 @@ pub fn install() -> Result<()> {
                 (direct_cmd.clone(), None)
             }
         };
-        let output = Command::new("reg")
-            .args(["add", RUN_KEY, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", &cmd, "/f"])
-            .output()
-            .context("failed to run reg add")?;
-        if !output.status.success() {
-            let msg = format!(
-                "{} {}",
-                String::from_utf8_lossy(&output.stdout).trim(),
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-            return Err(anyhow!("reg add failed: {}", msg.trim()));
-        }
+        set_run_value(&cmd)?;
         println!("Installed per-user logon auto-start entry '{}'", RUN_VALUE);
         println!("  {}", cmd);
         if let Some(path) = hidden_script {
@@ -458,5 +537,20 @@ mod tests {
         assert!(script.contains("CreateObject(\"WScript.Shell\")"));
         let p = hidden_launcher_path().unwrap();
         assert!(p.to_string_lossy().ends_with("autostart-hidden.vbs"));
+    }
+
+    #[test]
+    fn hidden_launcher_self_heal_detects_moved_executable_or_missing_script() {
+        let exe = r"C:\New Location\mu.exe";
+        let expected = vbs_script(&format!("\"{}\" --daemon --autostarted", exe));
+        // Exact script or same executable with other flags is left alone.
+        assert!(!vbs_script_needs_heal(&expected, exe, &expected));
+        let other_flags = vbs_script(&format!("\"{}\" --stats --daemon --autostarted", exe));
+        assert!(!vbs_script_needs_heal(&other_flags, exe, &expected));
+        // Missing/empty or moved executable is stale and should be regenerated.
+        assert!(vbs_script_needs_heal("", exe, &expected));
+        let old = vbs_script(r#""C:\Old\mu.exe" --daemon --autostarted"#);
+        assert!(vbs_script_needs_heal(&old, exe, &expected));
+        assert!(vbs_script_needs_heal("garbage", exe, &expected));
     }
 }

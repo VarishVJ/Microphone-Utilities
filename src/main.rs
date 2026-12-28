@@ -119,6 +119,14 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub no_adaptive_noise: bool,
 
+    /// Maximum per-band adaptive noise attenuation multiplier 0..1 (default 0.9).
+    #[arg(long, global = true)]
+    pub noise_gate_strength: Option<f32>,
+
+    /// EMA learning rate for the per-band adaptive noise floor, 0.001..0.25 (default 0.02).
+    #[arg(long, global = true)]
+    pub noise_gate_attack: Option<f32>,
+
     /// Print detailed DSP/CPU telemetry every second instead of every 5 seconds.
     #[arg(long, global = true)]
     pub stats: bool,
@@ -186,7 +194,7 @@ pub enum Command {
     },
     /// Show current profile info.
     ProfileInfo,
-    /// Backup/transfer/reset the voice profile.
+    /// Backup/transfer/migrate/reset the voice profile.
     Profile {
         #[command(subcommand)]
         action: ProfileAction,
@@ -296,6 +304,11 @@ pub enum ProfileAction {
     },
     /// Reset to an untrained profile (the existing profile is backed up first).
     Reset,
+    /// Rewrite a profile (default: the active profile) as the current schema with an embedded checksum.
+    Migrate {
+        /// Optional profile TOML file to migrate in place instead of the active profile.
+        file: Option<PathBuf>,
+    },
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
@@ -314,6 +327,7 @@ pub enum ControlMsg {
     ToggleBypass,
     LabelMe,
     LabelNotMe,
+    ResetNoiseFloor,
     Quit,
 }
 
@@ -490,6 +504,28 @@ fn main() -> Result<()> {
                     println!("Previous profile backed up to {}", b.display());
                 }
             }
+            ProfileAction::Migrate { file } => {
+                features::require_installed(&profile_path, "voice-isolation")?;
+                let _instance = acquire_profile_writer()?;
+                let target = file.unwrap_or_else(|| profile_path.clone());
+                if !target.exists() {
+                    anyhow::bail!("no voice profile found to migrate at {}", target.display());
+                }
+                let profile = VoiceProfile::load(&target)
+                    .with_context(|| format!("failed to read profile to migrate from {}", target.display()))?;
+                let backup = VoiceProfile::backup_existing(&target)?;
+                profile.save(&target)?;
+                features::mark_features_used(&profile_path, &["voice-isolation"], now)?;
+                println!(
+                    "Migrated voice profile to schema v{} ({} bins, embedded checksum) at {}",
+                    profile.version,
+                    profile.feature_bins,
+                    target.display()
+                );
+                if let Some(b) = backup {
+                    println!("Previous profile backed up to {}", b.display());
+                }
+            }
         },
         Command::Settings => {
             let (_, path, cfg) = resolve_config(&cli)?;
@@ -585,8 +621,30 @@ fn main() -> Result<()> {
                 used.push("voice-isolation");
             }
             let profile = VoiceProfile::load_or_default(&profile_path)?;
-            audio::process_wav(&in_file, &out_file, &profile, cfg)?;
-            features::mark_features_used(&profile_path, &used, now)?;
+            if in_file.is_dir() {
+                let summary = audio::process_wav_directory(&in_file, &out_file, &profile, cfg)?;
+                features::mark_features_used(&profile_path, &used, now)?;
+                println!(
+                    "Batch complete: {}/{} files processed into {}",
+                    summary.succeeded,
+                    summary.total,
+                    out_file.display()
+                );
+                if !summary.failed.is_empty() {
+                    for (file, err) in &summary.failed {
+                        eprintln!("  failed: {} ({})", file.display(), err);
+                    }
+                    anyhow::bail!("{} of {} files failed in batch processing", summary.failed.len(), summary.total);
+                }
+            } else {
+                let effective_out = if out_file.is_dir() {
+                    audio::unique_batch_output_path(&out_file, &in_file)
+                } else {
+                    out_file
+                };
+                audio::process_wav(&in_file, &effective_out, &profile, cfg)?;
+                features::mark_features_used(&profile_path, &used, now)?;
+            }
         }
         Command::Calibrate => {
             features::require_installed(&profile_path, "calibration")?;
@@ -701,6 +759,16 @@ fn run_processor(
         eprintln!("[Microphone Utilities] --log-file only applies with --daemon; foreground logs go to stderr.");
     }
 
+    if feature_state.is_installed("autostart") {
+        match autostart::heal_if_installed() {
+            Ok(true) => {
+                eprintln!("[Microphone Utilities] repaired auto-start hidden launcher/registry entry for the current executable.");
+            }
+            Ok(false) => {}
+            Err(e) => eprintln!("[Microphone Utilities] auto-start self-heal skipped: {:#}", e),
+        }
+    }
+
     let changes = features::apply_gates(&mut cfg, &feature_state);
     if changes.any() {
         let mut gated = Vec::new();
@@ -794,8 +862,8 @@ fn run_processor(
         "disabled".to_string()
     };
     eprintln!("[Microphone Utilities] Running. Press Ctrl+C to stop.");
-    eprintln!("  mode={:?} gain_db={} auto_level={} isolation={} presence={} limiter={} dBFS fft={} hop={} adaptive_noise={} stats={} ipc={}",
-        cli.mode, cfg.gain_db, cfg.auto_level, cfg.isolation, cfg.presence, cfg.limiter_dbfs, cfg.fft_len, cfg.hop, cfg.adaptive_noise_floor, cli.stats, ipc_banner);
+    eprintln!("  mode={:?} gain_db={} auto_level={} isolation={} presence={} limiter={} dBFS fft={} hop={} adaptive_noise={} noise_strength={} noise_attack={} stats={} ipc={}",
+        cli.mode, cfg.gain_db, cfg.auto_level, cfg.isolation, cfg.presence, cfg.limiter_dbfs, cfg.fft_len, cfg.hop, cfg.adaptive_noise_floor, cfg.adaptive_noise_strength, cfg.adaptive_noise_attack, cli.stats, ipc_banner);
     if ipc_handle.is_some() {
         eprintln!("  IPC token: {} (read by `send` automatically, or pass --token <TOKEN>)", token_path.display());
     }
@@ -993,6 +1061,10 @@ fn run_control_loop(
                     } else {
                         eprintln!("[Microphone Utilities] live label ignored: 'voice-isolation' feature is not installed.");
                     }
+                }
+                ControlMsg::ResetNoiseFloor => {
+                    processor.lock().reset_noise_floor();
+                    eprintln!("[Microphone Utilities] adaptive noise floor reset (all band gates open).");
                 }
             },
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}

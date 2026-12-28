@@ -34,6 +34,10 @@ pub struct Config {
     pub hop: usize,
     /// Per-band adaptive noise floor attenuation (applied through voice isolation).
     pub adaptive_noise_floor: bool,
+    /// Maximum per-band adaptive noise attenuation multiplier 0..1 (default 0.9).
+    pub adaptive_noise_strength: f32,
+    /// EMA learning rate for the per-band adaptive noise floor (0.001..0.25, default 0.02).
+    pub adaptive_noise_attack: f32,
     /// Optional persistent input device substring.
     pub input: Option<String>,
     /// Optional persistent output device substring.
@@ -56,6 +60,8 @@ impl Default for Config {
             fft_len: 1024,
             hop: 256,
             adaptive_noise_floor: true,
+            adaptive_noise_strength: 0.9,
+            adaptive_noise_attack: 0.02,
             input: None,
             output: None,
         }
@@ -88,6 +94,10 @@ impl Config {
         self.noise_floor_dbfs = finite(self.noise_floor_dbfs, defaults.noise_floor_dbfs).clamp(-100.0, -10.0);
         self.max_agc_gain_db = finite(self.max_agc_gain_db, defaults.max_agc_gain_db).clamp(0.0, 60.0);
         self.limiter_dbfs = finite(self.limiter_dbfs, defaults.limiter_dbfs).clamp(-60.0, -0.1);
+        self.adaptive_noise_strength = finite(self.adaptive_noise_strength, defaults.adaptive_noise_strength)
+            .clamp(0.0, 1.0);
+        self.adaptive_noise_attack = finite(self.adaptive_noise_attack, defaults.adaptive_noise_attack)
+            .clamp(0.001, 0.25);
         const VALID_FFT: [usize; 5] = [256, 512, 1024, 2048, 4096];
         if !VALID_FFT.contains(&self.fft_len) {
             self.fft_len = defaults.fft_len;
@@ -170,6 +180,16 @@ impl Config {
         } else if cli.no_adaptive_noise {
             self.adaptive_noise_floor = false;
         }
+        if let Some(v) = cli.noise_gate_strength {
+            if v.is_finite() {
+                self.adaptive_noise_strength = v.clamp(0.0, 1.0);
+            }
+        }
+        if let Some(v) = cli.noise_gate_attack {
+            if v.is_finite() {
+                self.adaptive_noise_attack = v.clamp(0.001, 0.25);
+            }
+        }
         if let Some(v) = &cli.input {
             // Empty string clears a persisted device choice.
             self.input = if v.is_empty() { None } else { Some(v.clone()) };
@@ -225,6 +245,8 @@ mod tests {
             limiter_dbfs: 3.0,
             fft_len: 300,
             hop: 0,
+            adaptive_noise_strength: 2.0,
+            adaptive_noise_attack: 0.0,
             input: Some("   ".into()),
             output: Some("CABLE Input".into()),
             ..Config::default()
@@ -240,6 +262,8 @@ mod tests {
         assert_eq!(cfg.limiter_dbfs, -0.1);
         assert_eq!(cfg.fft_len, 1024);
         assert_eq!(cfg.hop, 256);
+        assert_eq!(cfg.adaptive_noise_strength, 1.0);
+        assert_eq!(cfg.adaptive_noise_attack, 0.001);
         assert_eq!(cfg.input, None);
         assert_eq!(cfg.output.as_deref(), Some("CABLE Input"));
     }

@@ -1,6 +1,6 @@
 ﻿[package]
 name = "microphone-utilities"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Microphone Utilities: background voice isolation, auto-leveling, and stereo presence."
 license = "GPL-3.0-or-later"
@@ -26,6 +26,7 @@ ctrlc = "3"
 hound = "3.5"
 rand = "0.8"
 crossterm = "0.28"
+crc32fast = "1"
 
 # Optional tray deps
 tray-icon = { version = "0.19", optional = true }

@@ -6,7 +6,7 @@ use anyhow::{anyhow, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -420,6 +420,99 @@ impl SpatialWidener {
         self.buffer.fill(0.0);
         self.write_pos = 0;
     }
+}
+
+/// Summary returned by batch directory processing.
+#[derive(Debug, Default)]
+pub struct BatchSummary {
+    pub total: usize,
+    pub succeeded: usize,
+    pub failed: Vec<(PathBuf, String)>,
+}
+
+/// Pick a non-overwriting output path inside `out_dir` for `input_file`.
+/// If the plain filename already exists (including when input and output are the
+/// same directory), use `<stem>.processed.wav`, `<stem>.processed.2.wav`, ...
+pub fn unique_batch_output_path(out_dir: &Path, input_file: &Path) -> PathBuf {
+    let file_name = input_file
+        .file_name()
+        .map(|s| s.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("output.wav"));
+    let plain = out_dir.join(&file_name);
+    if !plain.exists() {
+        return plain;
+    }
+    let stem = input_file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output");
+    let ext = input_file
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("wav");
+    let first = out_dir.join(format!("{}.processed.{}", stem, ext));
+    if !first.exists() {
+        return first;
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = out_dir.join(format!("{}.processed.{}.{}", stem, n, ext));
+        if !candidate.exists() {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Batch-process every top-level `.wav` file in `in_dir` into `out_dir`.
+/// Individual failures are collected so the rest of the batch still completes.
+pub fn process_wav_directory(
+    in_dir: &Path,
+    out_dir: &Path,
+    profile: &VoiceProfile,
+    config: Config,
+) -> Result<BatchSummary> {
+    if !in_dir.is_dir() {
+        return Err(anyhow!("input is not a directory: {}", in_dir.display()));
+    }
+    if out_dir.exists() && !out_dir.is_dir() {
+        return Err(anyhow!(
+            "batch output must be a directory when input is a directory: {}",
+            out_dir.display()
+        ));
+    }
+    std::fs::create_dir_all(out_dir)?;
+    let mut files: Vec<PathBuf> = std::fs::read_dir(in_dir)?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|p| p.is_file())
+        .filter(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("wav"))
+                .unwrap_or(false)
+        })
+        .collect();
+    files.sort();
+    if files.is_empty() {
+        return Err(anyhow!("no .wav files found in {}", in_dir.display()));
+    }
+    let total = files.len();
+    let mut summary = BatchSummary {
+        total,
+        ..BatchSummary::default()
+    };
+    for (idx, file) in files.iter().enumerate() {
+        let target = unique_batch_output_path(out_dir, file);
+        println!("[{}/{}] {}", idx + 1, total, file.file_name().unwrap_or_default().to_string_lossy());
+        match process_wav(file, &target, profile, config.clone()) {
+            Ok(()) => summary.succeeded += 1,
+            Err(e) => {
+                eprintln!("[Microphone Utilities] batch failed for {}: {:#}", file.display(), e);
+                summary.failed.push((file.clone(), format!("{:#}", e)));
+            }
+        }
+    }
+    Ok(summary)
 }
 
 /// Offline WAV -> WAV processing using the exact same DSP pipeline as live audio.
@@ -1016,6 +1109,27 @@ mod tests {
         let tail: Vec<f32> = output[output.len() - 4800..].to_vec();
         let rms = (tail.iter().map(|x| x * x).sum::<f32>() / tail.len() as f32).sqrt();
         assert!(rms > 0.1, "tail was truncated or silent: tail RMS {rms:.4}");
+    }
+
+    #[test]
+    fn batch_output_paths_never_overwrite_existing_files() {
+        let dir = std::env::temp_dir().join(format!("mu_batch_paths_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("take.wav");
+        std::fs::write(&input, b"x").unwrap();
+        // Same directory as input: plain name exists, so use .processed.
+        let first = unique_batch_output_path(&dir, &input);
+        assert_eq!(first.file_name().unwrap().to_string_lossy(), "take.processed.wav");
+        std::fs::write(&first, b"x").unwrap();
+        let second = unique_batch_output_path(&dir, &input);
+        assert_eq!(second.file_name().unwrap().to_string_lossy(), "take.processed.2.wav");
+        // Separate empty directory: keep the plain name.
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let plain = unique_batch_output_path(&out, &input);
+        assert_eq!(plain, out.join("take.wav"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

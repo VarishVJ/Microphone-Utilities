@@ -13,6 +13,14 @@ const NOISE_BANDS: usize = 24;
 /// Covers frames up to 4096 samples and sample rates up to 192 kHz.
 const PITCH_SCRATCH: usize = 8192;
 
+/// Telemetry snapshot for the learned adaptive noise floor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NoiseSnapshot {
+    pub learned_bands: usize,
+    pub mean_gate: f32,
+    pub noise_ema_dbfs: f32,
+}
+
 /// Per-frame processing state. Owns FFT buffers and smoothing state.
 pub struct Processor {
     pub config: Config,
@@ -157,6 +165,25 @@ impl Processor {
         self.last_frame_voiced = false;
     }
 
+    /// Forget the learned per-band adaptive noise floor and open all band gates,
+    /// without disturbing stream smoothing/OLA state. Exposed as IPC `noise-reset`.
+    pub fn reset_noise_floor(&mut self) {
+        self.noise_bands.fill(0.0);
+        self.band_gate.fill(1.0);
+        self.noise_ema = db_to_linear(-60.0);
+    }
+
+    /// Current adaptive noise floor state for IPC `noise-status` and debugging.
+    pub fn noise_snapshot(&self) -> NoiseSnapshot {
+        let learned_bands = self.noise_bands.iter().filter(|&&v| v > 1e-12).count();
+        let mean_gate = self.band_gate.iter().sum::<f32>() / NOISE_BANDS as f32;
+        NoiseSnapshot {
+            learned_bands,
+            mean_gate,
+            noise_ema_dbfs: linear_to_db(self.noise_ema.sqrt()),
+        }
+    }
+
     /// Process a mono input frame (length fft_len) and write fft_len samples into `out`,
     /// overlap-adding into the internal OLA buffer. Caller should drain `hop` samples per call.
     /// Returns the number of samples produced (always hop).
@@ -235,7 +262,7 @@ impl Processor {
         // tracked even with an untrained profile so hum/fan bands can be identified).
         let noise_floor_lin = db_to_linear(self.config.noise_floor_dbfs);
         if noise_like {
-            let alpha = 0.02;
+            let alpha = self.config.adaptive_noise_attack.clamp(0.001, 0.25);
             self.noise_ema = self.noise_ema * (1.0 - alpha) + rms.max(1e-7) * alpha;
             if rms > 1e-5 {
                 for (learned, &power) in self.noise_bands.iter_mut().zip(self.band_energy.iter()) {
@@ -250,15 +277,16 @@ impl Processor {
         let effective_noise = self.noise_ema.max(noise_floor_lin * 0.1);
 
         let isolation = self.config.isolation.clamp(0.0, 1.0);
-        let denoise_strength = if self.config.adaptive_noise_floor { isolation } else { 0.0 };
+        let gate_strength = self.config.adaptive_noise_strength.clamp(0.0, 1.0);
+        let denoise_strength = if self.config.adaptive_noise_floor { isolation * gate_strength } else { 0.0 };
         for b in 0..NOISE_BANDS {
             let target = if denoise_strength <= 0.0 || self.noise_bands[b] <= 1e-12 {
                 1.0
             } else {
                 let band_snr = self.band_energy[b] / self.noise_bands[b];
                 let pass = ((band_snr - 1.25) / 2.25).clamp(0.0, 1.0);
-                // At most ~20 dB of attenuation per noise-only band, scaled by isolation.
-                1.0 - 0.9 * denoise_strength * (1.0 - pass)
+                // At most ~20 dB of attenuation per noise-only band (strength 0.9 -> ~19 dB).
+                1.0 - denoise_strength * (1.0 - pass)
             };
             // Smooth band gates to avoid musical noise / zipper artifacts.
             self.band_gate[b] += 0.35 * (target - self.band_gate[b]);
@@ -636,6 +664,52 @@ mod tests {
             energy_on < energy_off * 0.6,
             "adaptive per-band floor should attenuate steady noise: on={energy_on:e} off={energy_off:e}"
         );
+    }
+
+    #[test]
+    fn adaptive_noise_strength_and_reset_controls_work() {
+        let mut cfg = Config {
+            isolation: 1.0,
+            auto_level: false,
+            presence: false,
+            adaptive_noise_floor: true,
+            adaptive_noise_strength: 0.9,
+            ..Config::default()
+        };
+        let mut proc = Processor::new(cfg.clone(), VoiceProfile::default());
+        let fft_len = proc.fft_len();
+        let hop = proc.hop();
+        let mut state = 0x9e37_79b9u32;
+        let mut input = Vec::with_capacity(60 * hop + fft_len);
+        for _ in 0..input.capacity() {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            input.push(((state >> 8) as f32 / 16_777_216.0 - 0.5) * 0.2);
+        }
+        let mut out = vec![0.0f32; hop];
+        for k in 0..60 {
+            proc.process_frame(&input[k * hop..k * hop + fft_len], 48000, &mut out);
+        }
+        let snap = proc.noise_snapshot();
+        assert!(snap.learned_bands > 0, "expected learned bands: {snap:?}");
+        assert!(snap.mean_gate < 0.9, "expected closed gates: {snap:?}");
+
+        proc.reset_noise_floor();
+        let cleared = proc.noise_snapshot();
+        assert_eq!(cleared.learned_bands, 0);
+        assert!((cleared.mean_gate - 1.0).abs() < 1e-6);
+
+        // Strength 0 disables adaptive attenuation even while bands are learned.
+        cfg.adaptive_noise_strength = 0.0;
+        let mut proc_off = Processor::new(cfg, VoiceProfile::default());
+        let mut energy = 0.0f64;
+        for k in 0..60 {
+            proc_off.process_frame(&input[k * hop..k * hop + fft_len], 48000, &mut out);
+            if k >= 40 {
+                energy += out.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>();
+            }
+        }
+        assert!(energy > 0.0, "zero strength should pass audio through");
+        assert!(proc_off.noise_snapshot().mean_gate > 0.999, "zero strength must keep gates open");
     }
 
     #[test]

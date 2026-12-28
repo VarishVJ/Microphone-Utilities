@@ -7,7 +7,7 @@ Tracking board for **Microphone Utilities**. See [README.md](README.md) for usag
 ### Core audio quality
 - [ ] **Neural speaker isolation (optional `--ml` feature):** quantized ONNX speaker embedding (ECAPA/Silero-style) + small mask estimator via `ort`, with automatic fallback to the DSP path and a `--ml-model <path>` flag.
 - [ ] **Acoustic echo cancellation (AEC):** subtract speaker/loopback leakage when the user monitors themselves through speakers.
-- [ ] **Adaptive noise-floor tuning & learning controls:** expose per-band noise-gate strength/attack, add a reset/snapshot command and optional per-input-device noise profiles, and build speech-preservation regression fixtures.
+- [ ] **Per-input-device noise profiles & speech-preservation fixtures:** optionally persist learned noise profiles per input device and add speech-preservation regression fixtures (per-band strength/attack plus reset/snapshot IPC controls now ship in v0.3).
 - [ ] **Transient suppression:** detect keyboard clicks, door slams, and desk taps via spectral flux and attenuate them without clipping speech.
 - [ ] **Dedicated VAD model:** optional Silero VAD for cleaner speech/noise decisions in reverberant rooms.
 - [ ] **WASAPI loopback negative reference:** capture TV/PC speaker output as an automatic `not-me` reference for the profile.
@@ -18,10 +18,7 @@ Tracking board for **Microphone Utilities**. See [README.md](README.md) for usag
 - [ ] **GUI calibration wizard:** `egui` window showing live voice probability, pitch vs enrolled range, and one-click `me` / `not-me` labeling (the terminal HUD is already available).
 - [ ] **Multi-profile support:** switch between saved profiles (`--profile` / tray / IPC `profile <name>`) for different rooms or microphones.
 - [ ] **Diagnostics recorder:** `--record-debug <dir>` writes raw + processed WAV snippets when voice probability is low for post-mortem tuning.
-- [ ] **Autostart launcher self-heal:** detect a moved executable or changed profile path and regenerate/validate `autostart-hidden.vbs` automatically (plus an optional shortcut wrapper).
-- [ ] **Profile schema v2 migration & checksum:** versioned feature-bin layout migration, embedded checksum for export/import integrity, and explicit `profile migrate` tooling.
-- [ ] **Batch offline processing:** folder/batch mode for `process` with progress reporting and non-overwriting output naming.
-- [ ] **Packaging:** MSI installer / winget / Scoop manifest and a Windows Service option.
+- [ ] **Packaging:** MSI installer / winget / Scoop manifest and a Windows Service option (the self-extracting per-user setup EXE ships in v0.3).
 - [ ] **Cross-platform verification:** macOS (CoreAudio) and Linux (PulseAudio/PipeWire) builds and CI matrix.
 - [ ] **Localization & accessibility:** localized tray/status messages, clear tooltips, and documented keyboard shortcuts.
 
@@ -31,6 +28,14 @@ Tracking board for **Microphone Utilities**. See [README.md](README.md) for usag
 - [ ] **Live FFT/hop and device switching:** restart/reconfigure the audio stream and processor automatically when `fft_len`/`hop` or device names change in `settings.toml` instead of waiting for the next process restart.
 
 ## Completed (implemented on top of the v0.1 baseline)
+
+### v0.3 features & packaging
+- [x] **Adaptive noise-floor tuning & reset/snapshot controls:** `adaptive_noise_strength` (0..1, default 0.9) and `adaptive_noise_attack` (0.001..0.25, default 0.02) in `settings.toml`, `--noise-gate-strength` / `--noise-gate-attack` CLI overrides, IPC `noise-status`/`noise-snapshot` telemetry (learned bands, mean gate, noise EMA), and `noise-reset` to clear learned bands and reopen band gates without resetting stream/OLA state.
+- [x] **Profile schema v2 migration & checksum:** `PROFILE_VERSION = 2`, `feature_bins = 64` layout marker, embedded CRC32 `checksum` over the numeric payload; legacy v0/v1 profiles migrate on load, v2 files require a valid layout and matching checksum (tampering/missing checksum rejected), `profile migrate [FILE]` backs up to `.bak` and rewrites, and `profile-info` reports schema/checksum status.
+- [x] **Batch offline processing:** `process IN_DIR OUT_DIR` processes all top-level `.wav` files in sorted order with per-file progress, continues after individual failures and exits non-zero if any failed, and uses non-overwriting output names (`stem.processed.wav`, `stem.processed.2.wav`, ...); single-file processing into a directory uses the same unique naming.
+- [x] **Autostart self-heal:** when the `autostart` feature is installed and a Run entry already exists, the next live run detects a missing/empty/garbage wrapper or a wrapper not targeting the current exe and regenerates `autostart-hidden.vbs` plus the `wscript.exe` Run pointer; never creates auto-start for users who did not opt in.
+- [x] **Windows setup EXE + release packaging:** `mu-setup` stub binary with embedded payload (CRC32 footer), per-user install to `%LOCALAPPDATA%\Programs\Microphone Utilities`, interactive/silent options, Start Menu/Desktop tray shortcuts, optional auto-start, Apps & Features uninstaller (`uninstall.cmd`) that preserves profile/settings, and `scripts/package-release.ps1` producing setup EXE + tray/lean zips + SHA-256 checksums.
+- [x] **Tests:** 46 total (43 main + 3 setup stub): adds adaptive noise strength/reset controls, batch output path non-overwrite, profile v2 checksum/tampering, hidden launcher self-heal detection, and setup payload/flag/uninstall-script tests.
 
 ### v0.2 features & bug fixes
 - [x] **Configurable DSP frame/hop sizes + latency presets:** `fft_len`/`hop` in `settings.toml` validated as power-of-two 256..4096 with exact divisor and 2x..8x overlap, `--latency-ms low|normal|ultra` (512/128, 1024/256, 256/64), exact COLA recomputed for every geometry, shared by live/enroll/label/offline processing; hot-reload defers geometry/device changes to restart with a log instead of mismatching the live stream.
@@ -74,7 +79,7 @@ Tracking board for **Microphone Utilities**. See [README.md](README.md) for usag
 - [x] `ControlMsg` channel drained on a dedicated thread in both background and tray modes.
 - [x] Unified feature extraction (`Processor::learn_frame`) for live, enrollment, offline labeling, and offline processing.
 - [x] Tray migrated to `ApplicationHandler` / `run_app`.
-- [x] Unit test suite (now **39 tests** across pitch, scratch parity, feature extraction, profile scoring/corruption/schema handling, unity gain across frame geometries, limiter, raw RMS, AGC disable reset, isolation gate, per-band adaptive floor, resamplers, monotonic spatial widening/zero-ITD delay/live ITD, drift servo, offline WAV length/tail, 8-bit/16-bit/float WAV, config sanitize/FFT-hop validation, IPC parsing/token, argument/VBS quoting, single-instance mutex, feature catalog/install/uninstall/gates/recommendations, usage-tracker merge under concurrent CLI writes, and Feature Manager HTTP actions).
+- [x] Unit test suite (now **46 tests**: 43 main + 3 `mu-setup` stub across pitch, scratch parity, feature extraction, profile scoring/corruption/schema handling and v2 checksums, unity gain across frame geometries, limiter, raw RMS, AGC disable reset, isolation gate, per-band adaptive floor strength/attack/reset, batch output path non-overwrite, resamplers, monotonic spatial widening/zero-ITD delay/live ITD, drift servo, offline WAV length/tail, 8-bit/16-bit/float WAV, config sanitize/FFT-hop validation, IPC parsing/token, argument/VBS quoting and autostart self-heal detection, single-instance mutex, feature catalog/install/uninstall/gates/recommendations, usage-tracker merge under concurrent CLI writes, Feature Manager HTTP actions, and setup payload parsing/CRC/flags/uninstaller generation).
 
 ---
 

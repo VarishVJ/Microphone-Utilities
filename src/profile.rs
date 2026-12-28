@@ -4,10 +4,15 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub const FEATURE_BINS: usize = 64; // mel-like log-spaced bins over voice range
-pub const PROFILE_VERSION: u32 = 1;
+pub const PROFILE_VERSION: u32 = 2;
 
 fn default_profile_version() -> u32 {
-    PROFILE_VERSION
+    // Missing marker means a legacy (pre-version / v1) profile that is migrated on load.
+    0
+}
+
+fn default_feature_bins() -> u32 {
+    0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -27,9 +32,15 @@ pub struct VoiceProfile {
     pub me_pitch_mean: f32,
     pub me_pitch_m2: f32,
     pub me_pitch_n: u64,
-    /// Schema/version marker. Missing/legacy version 0 is migrated to 1.
+    /// Schema/version marker. Missing/legacy version 0 or 1 is migrated to 2.
     #[serde(default = "default_profile_version")]
     pub version: u32,
+    /// Feature-bin layout marker (v2; 64 log-spaced bins).
+    #[serde(default = "default_feature_bins")]
+    pub feature_bins: u32,
+    /// Embedded CRC32 integrity checksum (`crc32:xxxxxxxx`) over the profile data.
+    #[serde(default)]
+    pub checksum: String,
 }
 
 impl Default for VoiceProfile {
@@ -45,6 +56,8 @@ impl Default for VoiceProfile {
             me_pitch_m2: 0.0,
             me_pitch_n: 0,
             version: PROFILE_VERSION,
+            feature_bins: FEATURE_BINS as u32,
+            checksum: String::new(),
         }
     }
 }
@@ -78,10 +91,7 @@ impl VoiceProfile {
                 PROFILE_VERSION
             ));
         }
-        if p.version == 0 {
-            // Legacy profiles written before the version marker default to v1.
-            p.version = PROFILE_VERSION;
-        }
+        let legacy = p.version < 2;
         if p.me_mean.len() != FEATURE_BINS || p.not_me_mean.len() != FEATURE_BINS {
             return Err(anyhow!(
                 "profile {} has invalid feature vector size (me={}, not_me={}, expected {})",
@@ -114,17 +124,91 @@ impl VoiceProfile {
             p.me_pitch_min = 85.0;
             p.me_pitch_max = 320.0;
         }
-        Ok(p)
+        if legacy {
+            // Version 0/1 profiles predate the embedded checksum and bin-layout
+            // marker; accept them only with the v1 64-bin layout and migrate in memory.
+            if p.feature_bins != 0 && p.feature_bins != FEATURE_BINS as u32 {
+                return Err(anyhow!(
+                    "profile {} has unsupported feature bin layout {} (expected {})",
+                    path.display(),
+                    p.feature_bins,
+                    FEATURE_BINS
+                ));
+            }
+            p.version = PROFILE_VERSION;
+            p.feature_bins = FEATURE_BINS as u32;
+            p.checksum = p.compute_checksum();
+            Ok(p)
+        } else {
+            if p.feature_bins != FEATURE_BINS as u32 {
+                return Err(anyhow!(
+                    "profile {} uses feature bin layout {}, but this build expects {} bins; re-enroll or migrate the profile",
+                    path.display(),
+                    p.feature_bins,
+                    FEATURE_BINS
+                ));
+            }
+            if p.checksum.trim().is_empty() {
+                return Err(anyhow!(
+                    "profile {} is missing its embedded v{} checksum; re-export or migrate the profile",
+                    path.display(),
+                    PROFILE_VERSION
+                ));
+            }
+            let expected = p.compute_checksum();
+            if !p.checksum.eq_ignore_ascii_case(&expected) {
+                return Err(anyhow!(
+                    "profile {} failed checksum verification (stored {}, computed {}); the file is corrupt or was edited",
+                    path.display(),
+                    p.checksum,
+                    expected
+                ));
+            }
+            Ok(p)
+        }
+    }
+
+    /// Deterministic CRC32 over the numeric profile payload (all fields except
+    /// the checksum string itself), independent of TOML whitespace/key ordering.
+    fn compute_checksum(&self) -> String {
+        let mut h = crc32fast::Hasher::new();
+        h.update(&self.version.to_le_bytes());
+        h.update(&self.feature_bins.to_le_bytes());
+        h.update(&self.me_count.to_le_bytes());
+        h.update(&self.not_me_count.to_le_bytes());
+        for v in self
+            .me_mean
+            .iter()
+            .chain(self.not_me_mean.iter())
+            .chain(std::iter::once(&self.me_pitch_min))
+            .chain(std::iter::once(&self.me_pitch_max))
+            .chain(std::iter::once(&self.me_pitch_mean))
+            .chain(std::iter::once(&self.me_pitch_m2))
+        {
+            h.update(&v.to_bits().to_le_bytes());
+        }
+        h.update(&self.me_pitch_n.to_le_bytes());
+        format!("crc32:{:08x}", h.finalize())
+    }
+
+    fn prepared_for_save(&self) -> Result<Self> {
+        let mut prepared = self.clone();
+        prepared.version = PROFILE_VERSION;
+        prepared.feature_bins = FEATURE_BINS as u32;
+        prepared.checksum = prepared.compute_checksum();
+        Ok(prepared)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        let text = toml::to_string_pretty(self).context("failed to serialize profile")?;
+        let prepared = self.prepared_for_save()?;
+        let text = toml::to_string_pretty(&prepared).context("failed to serialize profile")?;
         crate::config::write_atomic(path, &text)
     }
 
     /// Write a validated copy of this profile for backup/transfer.
     pub fn export_to(&self, path: &Path) -> Result<()> {
-        let text = toml::to_string_pretty(self).context("failed to serialize profile")?;
+        let prepared = self.prepared_for_save()?;
+        let text = toml::to_string_pretty(&prepared).context("failed to serialize profile")?;
         crate::config::write_atomic(path, &text)
     }
 
@@ -157,8 +241,11 @@ impl VoiceProfile {
     pub fn summary(&self, path: &Path) -> String {
         let (pmin, pmax) = self.pitch_range();
         format!(
-            "Voice profile: {}\n  trained: {}\n  me frames: {}\n  not-me frames: {}\n  pitch mean: {:.1} Hz\n  pitch range: {:.1} - {:.1} Hz\n  bins: {}",
+            "Voice profile: {}\n  schema: v{} (feature bins: {}, checksum: {})\n  trained: {}\n  me frames: {}\n  not-me frames: {}\n  pitch mean: {:.1} Hz\n  pitch range: {:.1} - {:.1} Hz\n  bins: {}",
             path.display(),
+            self.version,
+            self.feature_bins,
+            if self.checksum.is_empty() { "pending" } else { "ok" },
             self.is_trained(),
             self.me_count,
             self.not_me_count,
@@ -612,17 +699,64 @@ mod tests {
         let err = VoiceProfile::load(&future).unwrap_err().to_string();
         assert!(err.contains("schema version"), "unexpected error: {err}");
 
-        // A legacy profile without the version marker is migrated to v1.
+        // A legacy v1 profile (no checksum/feature_bins fields) is migrated to v2.
         let legacy = dir.join("legacy.toml");
         let text = toml::to_string(&VoiceProfile::default())
             .unwrap()
             .lines()
-            .filter(|l| !l.trim_start().starts_with("version ="))
+            .filter(|l| {
+                let t = l.trim_start();
+                !t.starts_with("version =")
+                    && !t.starts_with("feature_bins =")
+                    && !t.starts_with("checksum =")
+            })
             .collect::<Vec<_>>()
             .join("\n");
         std::fs::write(&legacy, text).unwrap();
         let loaded = VoiceProfile::load(&legacy).unwrap();
         assert_eq!(loaded.version, PROFILE_VERSION);
+        assert_eq!(loaded.feature_bins, FEATURE_BINS as u32);
+        assert!(loaded.checksum.starts_with("crc32:"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_checksum_round_trips_and_rejects_tampering() {
+        let dir = std::env::temp_dir().join(format!("mu_profile_checksum_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut profile = VoiceProfile::default();
+        profile.me_count = 120;
+        profile.not_me_count = 35;
+        profile.me_mean[3] = 0.125;
+        let path = dir.join("profile.toml");
+        profile.save(&path).unwrap();
+        let loaded = VoiceProfile::load(&path).unwrap();
+        assert_eq!(loaded.version, PROFILE_VERSION);
+        assert_eq!(loaded.feature_bins, FEATURE_BINS as u32);
+        assert_eq!(loaded.me_count, 120);
+        assert!(loaded.checksum.starts_with("crc32:"));
+
+        // Tampering with any numeric field without updating the checksum is rejected.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let tampered = text.replace("me_count = 120", "me_count = 121");
+        assert_ne!(text, tampered);
+        let bad_path = dir.join("tampered.toml");
+        std::fs::write(&bad_path, tampered).unwrap();
+        let err = VoiceProfile::load(&bad_path).unwrap_err().to_string();
+        assert!(err.contains("checksum verification"), "unexpected error: {err}");
+
+        // Missing checksum in a v2 file is rejected instead of silently accepted.
+        let no_checksum = text
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("checksum ="))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let missing_path = dir.join("missing_checksum.toml");
+        std::fs::write(&missing_path, no_checksum).unwrap();
+        let err = VoiceProfile::load(&missing_path).unwrap_err().to_string();
+        assert!(err.contains("missing its embedded"), "unexpected error: {err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
