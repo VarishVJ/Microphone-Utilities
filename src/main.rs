@@ -18,6 +18,7 @@ mod feature_ui;
 mod features;
 mod instance;
 mod ipc;
+mod noise_profile;
 mod profile;
 #[cfg(feature = "tray")]
 mod tray;
@@ -126,6 +127,22 @@ pub struct Cli {
     /// EMA learning rate for the per-band adaptive noise floor, 0.001..0.25 (default 0.02).
     #[arg(long, global = true)]
     pub noise_gate_attack: Option<f32>,
+
+    /// Force transient suppression on (attenuate clicks, taps, and door slams).
+    #[arg(long, global = true, conflicts_with = "no_transient_suppression")]
+    pub transient_suppression: bool,
+
+    /// Disable transient suppression.
+    #[arg(long, global = true)]
+    pub no_transient_suppression: bool,
+
+    /// Force the 4x oversampled true-peak limiter on.
+    #[arg(long, global = true, conflicts_with = "no_true_peak_limiter")]
+    pub true_peak_limiter: bool,
+
+    /// Disable the true-peak limiter (use simple sample-peak soft limiter).
+    #[arg(long, global = true)]
+    pub no_true_peak_limiter: bool,
 
     /// Print detailed DSP/CPU telemetry every second instead of every 5 seconds.
     #[arg(long, global = true)]
@@ -349,6 +366,12 @@ pub struct AudioTelemetry {
 pub struct SharedState {
     pub bypass: AtomicBool,
     pub running: AtomicBool,
+    /// Set by the stream error callback or the control loop to ask the audio
+    /// supervisor to tear down and reopen capture/output streams.
+    pub audio_restart: AtomicBool,
+    /// Latest settings snapshot waiting to be applied by the audio supervisor
+    /// (used for live FFT/hop and input/output device changes).
+    pub pending_config: parking_lot::Mutex<Option<Config>>,
     /// True while the `ipc-control` feature is installed and the IPC server is live.
     pub ipc_enabled: AtomicBool,
     /// Set by the IPC server after an authenticated command so the control loop
@@ -362,6 +385,8 @@ impl SharedState {
         Arc::new(Self {
             bypass: AtomicBool::new(false),
             running: AtomicBool::new(true),
+            audio_restart: AtomicBool::new(false),
+            pending_config: parking_lot::Mutex::new(None),
             ipc_enabled: AtomicBool::new(false),
             ipc_used: AtomicBool::new(false),
             telemetry: Arc::new(AudioTelemetry::default()),
@@ -623,7 +648,6 @@ fn main() -> Result<()> {
             let profile = VoiceProfile::load_or_default(&profile_path)?;
             if in_file.is_dir() {
                 let summary = audio::process_wav_directory(&in_file, &out_file, &profile, cfg)?;
-                features::mark_features_used(&profile_path, &used, now)?;
                 println!(
                     "Batch complete: {}/{} files processed into {}",
                     summary.succeeded,
@@ -636,6 +660,9 @@ fn main() -> Result<()> {
                     }
                     anyhow::bail!("{} of {} files failed in batch processing", summary.failed.len(), summary.total);
                 }
+                // Only mark offline processing/features as used when the whole
+                // batch succeeded.
+                features::mark_features_used(&profile_path, &used, now)?;
             } else {
                 let effective_out = if out_file.is_dir() {
                     audio::unique_batch_output_path(&out_file, &in_file)
@@ -834,11 +861,11 @@ fn run_processor(
     let audio_state = state.clone();
     let audio_processor = processor.clone();
     let audio_cli = cli.clone();
-    let audio_cfg = cfg.clone();
+    let audio_profile = profile_path.clone();
     let audio_handle = thread::Builder::new()
         .name("mic-audio".into())
         .spawn(move || {
-            if let Err(e) = audio::run_live(audio_cli, audio_cfg, audio_processor, audio_state.clone()) {
+            if let Err(e) = audio::run_live(audio_cli, audio_profile, audio_processor, audio_state.clone()) {
                 eprintln!("[Microphone Utilities] audio error: {:#}", e);
                 audio_state.running.store(false, Ordering::SeqCst);
             }
@@ -862,8 +889,8 @@ fn run_processor(
         "disabled".to_string()
     };
     eprintln!("[Microphone Utilities] Running. Press Ctrl+C to stop.");
-    eprintln!("  mode={:?} gain_db={} auto_level={} isolation={} presence={} limiter={} dBFS fft={} hop={} adaptive_noise={} noise_strength={} noise_attack={} stats={} ipc={}",
-        cli.mode, cfg.gain_db, cfg.auto_level, cfg.isolation, cfg.presence, cfg.limiter_dbfs, cfg.fft_len, cfg.hop, cfg.adaptive_noise_floor, cfg.adaptive_noise_strength, cfg.adaptive_noise_attack, cli.stats, ipc_banner);
+    eprintln!("  mode={:?} gain_db={} auto_level={} isolation={} presence={} limiter={} dBFS true_peak_limiter={} transient_suppression={} fft={} hop={} adaptive_noise={} noise_strength={} noise_attack={} stats={} ipc={}",
+        cli.mode, cfg.gain_db, cfg.auto_level, cfg.isolation, cfg.presence, cfg.limiter_dbfs, cfg.true_peak_limiter, cfg.transient_suppression, cfg.fft_len, cfg.hop, cfg.adaptive_noise_floor, cfg.adaptive_noise_strength, cfg.adaptive_noise_attack, cli.stats, ipc_banner);
     if ipc_handle.is_some() {
         eprintln!("  IPC token: {} (read by `send` automatically, or pass --token <TOKEN>)", token_path.display());
     }
@@ -954,11 +981,34 @@ fn run_processor(
     }
     let _ = audio_handle.join();
     // Live control changes were already persisted to settings.toml as they
-    // happened; only the (possibly refined) profile needs saving on exit.
-    {
+    // happened; only the (possibly refined) profile and learned noise profile
+    // need saving on exit.
+    let noise_snapshot = {
         let p = processor.lock();
         if let Err(e) = p.profile.save(&profile_path) {
             eprintln!("[Microphone Utilities] failed to save profile on exit: {:#}", e);
+        }
+        let (bands, ema) = p.export_noise_state();
+        let learned = p.noise_snapshot().learned_bands;
+        (
+            noise_profile::device_key(p.config.input.as_deref()),
+            learned,
+            bands,
+            ema,
+        )
+    };
+    if noise_snapshot.1 > 0 {
+        if let Err(e) = noise_profile::save_device_entry(
+            &profile_path,
+            &noise_snapshot.0,
+            &noise_snapshot.2,
+            noise_snapshot.3,
+            features::now_unix(),
+        ) {
+            eprintln!(
+                "[Microphone Utilities] failed to save adaptive noise profile on exit: {:#}",
+                e
+            );
         }
     }
 
@@ -988,6 +1038,7 @@ fn run_control_loop(
     }
     let mut last_settings = std::fs::read_to_string(&settings_path).unwrap_or_default();
     let mut last_usage_probe: Option<Instant> = None;
+    let mut last_noise_save = Instant::now();
 
     while state.running.load(Ordering::SeqCst) {
         match rx.recv_timeout(Duration::from_millis(250)) {
@@ -1063,7 +1114,26 @@ fn run_control_loop(
                     }
                 }
                 ControlMsg::ResetNoiseFloor => {
-                    processor.lock().reset_noise_floor();
+                    let (key, bands, ema) = {
+                        let mut p = processor.lock();
+                        p.reset_noise_floor();
+                        let (bands, ema) = p.export_noise_state();
+                        (noise_profile::device_key(p.config.input.as_deref()), bands, ema)
+                    };
+                    // Drop the persisted snapshot for this device too (all-zero
+                    // bands remove the entry) so a restart doesn't revive it.
+                    if let Err(e) = noise_profile::save_device_entry(
+                        &profile_path,
+                        &key,
+                        &bands,
+                        ema,
+                        features::now_unix(),
+                    ) {
+                        eprintln!(
+                            "[Microphone Utilities] failed to clear saved adaptive noise profile: {:#}",
+                            e
+                        );
+                    }
                     eprintln!("[Microphone Utilities] adaptive noise floor reset (all band gates open).");
                 }
             },
@@ -1103,31 +1173,78 @@ fn run_control_loop(
                                 "[Microphone Utilities] settings reload kept uninstalled segments off."
                             );
                         }
-                        let mut p = processor.lock();
-                        // Frame/hop geometry is baked into the FFT plan and
-                        // callback scratch buffers, so it needs a restart. Keep
-                        // the live values here while settings.toml already has
-                        // the new ones for the next start.
-                        if new_cfg.fft_len != p.config.fft_len || new_cfg.hop != p.config.hop {
+                        // Geometry (FFT plan + callback scratch) and audio
+                        // device selectors require reopening the audio streams;
+                        // queue the config for the audio supervisor and wake it.
+                        let mut pending = state.pending_config.lock();
+                        if let Some(queued) = pending.as_mut() {
+                            *queued = new_cfg;
+                            state.audio_restart.store(true, Ordering::SeqCst);
                             eprintln!(
-                                "[Microphone Utilities] FFT frame/hop change ({}/{} -> {}/{}) will apply on next restart.",
-                                p.config.fft_len, p.config.hop, new_cfg.fft_len, new_cfg.hop
+                                "[Microphone Utilities] reloaded settings from {} (queued stream restart updated)",
+                                settings_path.display()
                             );
-                            new_cfg.fft_len = p.config.fft_len;
-                            new_cfg.hop = p.config.hop;
+                        } else {
+                            let current = processor.lock().config.clone();
+                            let needs_restart = new_cfg.fft_len != current.fft_len
+                                || new_cfg.hop != current.hop
+                                || new_cfg.input != current.input
+                                || new_cfg.output != current.output;
+                            if needs_restart {
+                                if new_cfg.fft_len != current.fft_len
+                                    || new_cfg.hop != current.hop
+                                {
+                                    eprintln!(
+                                        "[Microphone Utilities] live FFT frame/hop change ({}/{} -> {}/{}); reopening audio stream.",
+                                        current.fft_len,
+                                        current.hop,
+                                        new_cfg.fft_len,
+                                        new_cfg.hop
+                                    );
+                                } else {
+                                    eprintln!(
+                                        "[Microphone Utilities] live audio device change (input={:?}, output={:?}); reopening audio stream.",
+                                        new_cfg.input, new_cfg.output
+                                    );
+                                }
+                                *pending = Some(new_cfg);
+                                state.audio_restart.store(true, Ordering::SeqCst);
+                            } else {
+                                processor.lock().config = new_cfg;
+                                eprintln!(
+                                    "[Microphone Utilities] reloaded settings from {}",
+                                    settings_path.display()
+                                );
+                            }
                         }
-                        if new_cfg.input != p.config.input || new_cfg.output != p.config.output {
-                            eprintln!(
-                                "[Microphone Utilities] audio device changes take effect on next restart."
-                            );
-                            // Keep runtime device fields aligned so repeated reloads don't spam.
-                            new_cfg.input = p.config.input.clone();
-                            new_cfg.output = p.config.output.clone();
-                        }
-                        p.config = new_cfg;
-                        eprintln!("[Microphone Utilities] reloaded settings from {}", settings_path.display());
                     }
                     Err(e) => eprintln!("[Microphone Utilities] ignoring invalid settings.toml: {}", e),
+                }
+            }
+        }
+
+        // Persist the learned adaptive noise floor for the active input device
+        // periodically so a room/microphone profile survives a crash/restart.
+        if last_noise_save.elapsed() >= Duration::from_secs(60) {
+            last_noise_save = Instant::now();
+            let (key, learned, bands, ema) = {
+                let p = processor.lock();
+                let (bands, ema) = p.export_noise_state();
+                (
+                    noise_profile::device_key(p.config.input.as_deref()),
+                    p.noise_snapshot().learned_bands,
+                    bands,
+                    ema,
+                )
+            };
+            if learned > 0 {
+                if let Err(e) =
+                    noise_profile::save_device_entry(&profile_path, &key, &bands, ema, now)
+                {
+                    eprintln!(
+                        "[Microphone Utilities] failed to save adaptive noise profile: {:#}",
+                        e
+                    );
                 }
             }
         }

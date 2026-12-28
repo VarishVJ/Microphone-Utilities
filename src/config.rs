@@ -38,6 +38,10 @@ pub struct Config {
     pub adaptive_noise_strength: f32,
     /// EMA learning rate for the per-band adaptive noise floor (0.001..0.25, default 0.02).
     pub adaptive_noise_attack: f32,
+    /// Suppress short broadband transients (clicks, taps, keyboard/door slams) via spectral flux.
+    pub transient_suppression: bool,
+    /// Use 4x oversampled inter-sample peak detection and smoothed gain limiting.
+    pub true_peak_limiter: bool,
     /// Optional persistent input device substring.
     pub input: Option<String>,
     /// Optional persistent output device substring.
@@ -62,6 +66,8 @@ impl Default for Config {
             adaptive_noise_floor: true,
             adaptive_noise_strength: 0.9,
             adaptive_noise_attack: 0.02,
+            transient_suppression: true,
+            true_peak_limiter: true,
             input: None,
             output: None,
         }
@@ -114,12 +120,18 @@ impl Config {
         if !(2..=8).contains(&overlaps) {
             self.hop = self.fft_len / 4;
         }
-        if self.input.as_deref().map(str::trim).unwrap_or("").is_empty() {
-            self.input = None;
-        }
-        if self.output.as_deref().map(str::trim).unwrap_or("").is_empty() {
-            self.output = None;
-        }
+        self.input = self
+            .input
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        self.output = self
+            .output
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -190,32 +202,97 @@ impl Config {
                 self.adaptive_noise_attack = v.clamp(0.001, 0.25);
             }
         }
+        if cli.transient_suppression {
+            self.transient_suppression = true;
+        } else if cli.no_transient_suppression {
+            self.transient_suppression = false;
+        }
+        if cli.true_peak_limiter {
+            self.true_peak_limiter = true;
+        } else if cli.no_true_peak_limiter {
+            self.true_peak_limiter = false;
+        }
         if let Some(v) = &cli.input {
-            // Empty string clears a persisted device choice.
-            self.input = if v.is_empty() { None } else { Some(v.clone()) };
+            // Empty/whitespace string clears a persisted device choice.
+            let t = v.trim();
+            self.input = if t.is_empty() { None } else { Some(t.to_string()) };
         }
         if let Some(v) = &cli.output {
-            self.output = if v.is_empty() { None } else { Some(v.clone()) };
+            let t = v.trim();
+            self.output = if t.is_empty() { None } else { Some(t.to_string()) };
         }
     }
 }
 
-/// Write via a temp file + rename so a crash or concurrent reader never sees a
-/// half-written file (falls back to a direct write if rename is blocked).
+/// Write via a unique sibling temp file + rename so a crash or concurrent
+/// reader never sees a half-written file. If rename is transiently blocked
+/// (e.g. a scanner/other writer), retry briefly before failing atomically
+/// instead of falling back to a non-atomic direct write.
 pub(crate) fn write_atomic(path: &Path, text: &str) -> Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text).with_context(|| format!("failed to write {}", tmp.display()))?;
-    match std::fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            let _ = std::fs::remove_file(&tmp);
-            std::fs::write(path, text).with_context(|| format!("failed to write {}", path.display()))?;
-            Ok(())
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
         }
     }
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let pid = std::process::id();
+    let mut tmp_path = None;
+    let mut last_err = None;
+    for _ in 0..16 {
+        let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = path.with_file_name(format!(".{}.{}.{}.tmp", file_name, pid, n));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(text.as_bytes()).and_then(|_| f.sync_all()) {
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(e).with_context(|| format!("failed to write {}", candidate.display()));
+                }
+                tmp_path = Some(candidate);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed to create temp file beside {}", path.display()));
+            }
+        }
+    }
+    let tmp = tmp_path.ok_or_else(|| {
+        anyhow!(
+            "failed to create a unique temp file beside {}: {}",
+            path.display(),
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "name collision".to_string())
+        )
+    })?;
+    let mut rename_err = None;
+    for _ in 0..10 {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                rename_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    Err(rename_err
+        .map(anyhow::Error::from)
+        .unwrap_or_else(|| anyhow!("failed to replace {}", path.display())))
+    .with_context(|| format!("failed to atomically replace {}", path.display()))
 }
 
 /// Settings live next to the voice profile (`settings.toml`).
@@ -226,6 +303,11 @@ pub fn settings_path(profile_path: &Path) -> PathBuf {
 /// Per-run IPC auth token lives beside the settings/profile (`ipc.token`).
 pub fn ipc_token_path(profile_path: &Path) -> PathBuf {
     profile_path.with_file_name("ipc.token")
+}
+
+/// Per-device adaptive noise-floor snapshots live beside profile/settings.
+pub fn noise_profiles_path(profile_path: &Path) -> PathBuf {
+    profile_path.with_file_name("noise_profiles.toml")
 }
 
 #[cfg(test)]

@@ -332,7 +332,9 @@ fn batch_escape_path(path: &Path) -> String {
 
 fn uninstall_script(install_dir: &Path) -> String {
     let dir = batch_escape_path(install_dir);
-    let ps_dir = ps_escape(&install_dir.to_string_lossy());
+    // The PowerShell snippet runs inside a .cmd line, so `%` must also be
+    // doubled for cmd's environment expansion before PowerShell sees it.
+    let ps_dir = ps_escape(&batch_escape_path(install_dir));
     format!(
         "@echo off\r\n\
          setlocal\r\n\
@@ -341,7 +343,7 @@ fn uninstall_script(install_dir: &Path) -> String {
          reg delete \"{UNINSTALL_KEY}\" /f >nul 2>&1\r\n\
          powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"Remove-Item -LiteralPath (Join-Path ([Environment]::GetFolderPath('Programs')) 'Microphone Utilities.lnk') -Force -ErrorAction SilentlyContinue; Remove-Item -LiteralPath (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Microphone Utilities.lnk') -Force -ErrorAction SilentlyContinue; Remove-Item -LiteralPath (Join-Path $env:APPDATA 'Microphone Utilities\\Microphone Utilities\\config\\autostart-hidden.vbs') -Force -ErrorAction SilentlyContinue\"\r\n\
          echo Removed Microphone Utilities. Your voice profile and settings were kept.\r\n\
-         start \"\" /b powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Command \"Start-Sleep -Milliseconds 800; Remove-Item -LiteralPath '{ps_dir}' -Recurse -Force -ErrorAction SilentlyContinue\"\r\n\
+         start \"\" /b powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Command \"for ($i = 0; $i -lt 60; $i++) {{ if (-not (Test-Path -LiteralPath '{ps_dir}')) {{ break }}; Remove-Item -LiteralPath '{ps_dir}' -Recurse -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500 }}\"\r\n\
          exit /b 0\r\n"
     )
 }
@@ -580,5 +582,10 @@ mod tests {
         assert!(script.contains("reg delete \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\""));
         assert!(script.contains("Remove-Item -LiteralPath 'C:\\Users\\Test User\\AppData\\Local\\Programs\\Microphone Utilities' -Recurse"));
         assert!(script.contains("autostart-hidden.vbs"));
+        assert!(script.contains("for ($i = 0; $i -lt 60; $i++)"));
+        // Paths containing `%` are doubled for both cmd and PowerShell quoting.
+        let percent_script = uninstall_script(Path::new(r"C:\Users\A%T\App Data\Micro'phone Utilities"));
+        assert!(percent_script.contains(r"C:\Users\A%%T\App Data\Micro''phone Utilities"));
+        assert!(!percent_script.contains(r"A%T"));
     }
 }

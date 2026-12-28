@@ -205,6 +205,10 @@ impl FeatureState {
     /// Like `load_or_default`, but writes the default full state to disk when
     /// missing so usage/recommendation timestamps persist from first launch.
     pub fn load_or_init(profile_path: &Path, now: u64) -> Result<Self> {
+        // Serialize with concurrent CLI/UI/daemon feature-state writers. The
+        // Windows named mutex is recursive, so callers already holding
+        // `lock_state()` are safe.
+        let _lock = lock_state();
         match Self::read_file(profile_path)? {
             Some(mut s) => {
                 s.normalize(now);
@@ -352,7 +356,9 @@ impl FeatureState {
         if !self.recommendations.enabled {
             return Vec::new();
         }
-        let days = days_override.unwrap_or(self.recommendations.inactive_days) as u64;
+        let days = days_override
+            .unwrap_or(self.recommendations.inactive_days)
+            .clamp(1, 3650) as u64;
         let threshold = days.saturating_mul(DAY_SECS);
         let mut out = Vec::new();
         for f in catalog() {
@@ -537,6 +543,11 @@ pub fn uninstall_features(profile_path: &Path, ids: &[String], now: u64) -> Resu
 /// installer UI.
 pub fn set_installed_features(profile_path: &Path, ids: &[String], now: u64) -> Result<String> {
     let _lock = lock_state();
+    if ids.iter().all(|id| id.trim().is_empty()) {
+        return Err(anyhow!(
+            "no features selected; refusing to uninstall every feature"
+        ));
+    }
     let defs = FeatureState::validate_ids(ids)?;
     let wanted: Vec<String> = defs.iter().map(|d| d.id.to_string()).collect();
     // A missing file means the backwards-compatible default full install, so

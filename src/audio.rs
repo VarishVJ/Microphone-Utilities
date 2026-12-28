@@ -1,5 +1,6 @@
 ﻿use crate::config::Config;
-use crate::dsp::Processor;
+use crate::dsp::{soft_limit, Processor};
+use crate::noise_profile;
 use crate::profile::{read_wav_mono, write_wav_mono, VoiceProfile};
 use crate::{AudioTelemetry, Cli, SharedState};
 use anyhow::{anyhow, Result};
@@ -132,9 +133,31 @@ fn config_score(rate: u32, fmt: cpal::SampleFormat) -> i32 {
     rate_score + fmt_score
 }
 
-/// Open a mono-capturing input stream whose samples accumulate in `samples`.
+/// Mono capture accumulator. Keeps partial multi-channel frame state across
+/// callbacks so a buffer that is not a multiple of `channels` never loses or
+/// desynchronizes samples.
+pub struct CaptureBuffer {
+    pub samples: Vec<f32>,
+    partial_sum: f32,
+    partial_ch: usize,
+}
+
+impl std::ops::Deref for CaptureBuffer {
+    type Target = Vec<f32>;
+    fn deref(&self) -> &Vec<f32> {
+        &self.samples
+    }
+}
+
+impl std::ops::DerefMut for CaptureBuffer {
+    fn deref_mut(&mut self) -> &mut Vec<f32> {
+        &mut self.samples
+    }
+}
+
+/// Open a mono-capturing input stream whose samples accumulate in `captured`.
 /// The caller owns the returned `Stream` and must keep it alive while reading.
-pub fn open_capture(input: Option<&str>, capacity_frames: usize) -> Result<(cpal::Stream, Arc<Mutex<Vec<f32>>>, u32, String)> {
+pub fn open_capture(input: Option<&str>, capacity_frames: usize) -> Result<(cpal::Stream, Arc<Mutex<CaptureBuffer>>, u32, String)> {
     let host = cpal::default_host();
     let device = pick_input(&host, input)?;
     let name = device.name().unwrap_or_else(|_| "<unknown>".into());
@@ -143,7 +166,11 @@ pub fn open_capture(input: Option<&str>, capacity_frames: usize) -> Result<(cpal
     let sample_rate = cfg.sample_rate.0;
     let channels = cfg.channels as usize;
 
-    let captured: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::with_capacity(capacity_frames)));
+    let captured = Arc::new(Mutex::new(CaptureBuffer {
+        samples: Vec::with_capacity(capacity_frames),
+        partial_sum: 0.0,
+        partial_ch: 0,
+    }));
     let captured_cb = captured.clone();
     let err_fn = |e| eprintln!("[Microphone Utilities] input stream error: {}", e);
 
@@ -214,7 +241,7 @@ pub fn enroll(input: Option<&str>, profile: &mut VoiceProfile, seconds: u32, sam
     std::thread::sleep(Duration::from_secs(seconds as u64));
     drop(stream);
 
-    let mono = captured.lock().clone();
+    let mono = captured.lock().samples.clone();
     if mono.is_empty() {
         return Err(anyhow!("no audio captured"));
     }
@@ -245,23 +272,23 @@ pub fn enroll(input: Option<&str>, profile: &mut VoiceProfile, seconds: u32, sam
 }
 
 /// Mix interleaved input samples down to mono, locking the capture buffer once
-/// per callback rather than once per frame.
-fn push_capture<I: Iterator<Item = f32>>(samples: I, channels: usize, out: &Arc<Mutex<Vec<f32>>>) {
+/// per callback rather than once per frame. Partial channel groups carry over
+/// to the next callback.
+fn push_capture<I: Iterator<Item = f32>>(samples: I, channels: usize, out: &Arc<Mutex<CaptureBuffer>>) {
     let ch = channels.max(1);
     let mut g = out.lock();
     if ch == 1 {
-        g.extend(samples);
+        g.samples.extend(samples);
         return;
     }
-    let mut sum = 0.0f32;
-    let mut n = 0usize;
     for s in samples {
-        sum += s;
-        n += 1;
-        if n == ch {
-            g.push(sum / ch as f32);
-            sum = 0.0;
-            n = 0;
+        g.partial_sum += s;
+        g.partial_ch += 1;
+        if g.partial_ch == ch {
+            let avg = g.partial_sum / ch as f32;
+            g.samples.push(avg);
+            g.partial_sum = 0.0;
+            g.partial_ch = 0;
         }
     }
 }
@@ -284,7 +311,9 @@ pub struct Resampler {
 
 impl Resampler {
     pub fn new(input_rate: u32, output_rate: u32) -> Self {
-        let step = input_rate as f64 / output_rate as f64;
+        // Defensive: a zero rate would produce a zero/infinite step and an
+        // infinite output loop.
+        let step = input_rate.max(1) as f64 / output_rate.max(1) as f64;
         Self {
             base_step: step,
             step,
@@ -401,7 +430,7 @@ impl SpatialWidener {
         self.delay_samples = samples.clamp(0.0, max_delay);
     }
 
-    pub fn process(&mut self, s: f32, width: f32, out_l: &mut f32, out_r: &mut f32) {
+    pub fn process(&mut self, s: f32, width: f32, ceiling: f32, out_l: &mut f32, out_r: &mut f32) {
         let len = self.buffer.len();
         self.buffer[self.write_pos] = s;
         let d = self.delay_samples;
@@ -411,9 +440,18 @@ impl SpatialWidener {
         let older = self.buffer[(self.write_pos + len - ((i0 + 1) % len)) % len];
         let delayed = newer + (older - newer) * frac;
         self.write_pos = (self.write_pos + 1) % len;
+        // With zero width (bypass, presence off, or unvoiced) emit raw
+        // dual-mono with no ITD delay so bypass is truly transparent.
+        if !(width > 0.0) {
+            *out_l = s;
+            *out_r = s;
+            return;
+        }
         let w = (width * 0.18).clamp(0.0, 0.25);
-        *out_l = (s * (1.0 + w)).clamp(-1.0, 1.0);
-        *out_r = (delayed * (1.0 - w)).clamp(-1.0, 1.0);
+        // Presence gain runs after the DSP limiter, so soft-limit each channel
+        // to the configured ceiling instead of hard-clipping at digital full scale.
+        *out_l = soft_limit(s * (1.0 + w), ceiling);
+        *out_r = soft_limit(delayed * (1.0 - w), ceiling);
     }
 
     pub fn reset(&mut self) {
@@ -527,14 +565,6 @@ pub fn process_wav(
     let mut proc = Processor::new(config, profile.clone());
     let fft_len = proc.fft_len();
     let hop = proc.hop();
-    if mono.len() < fft_len {
-        return Err(anyhow!(
-            "input WAV is too short ({} samples; need at least {} at {} Hz)",
-            mono.len(),
-            fft_len,
-            in_rate
-        ));
-    }
 
     // Resample to the 48 kHz working rate, padding with silence so the resampler's
     // lookahead flushes the final samples instead of truncating the tail.
@@ -546,6 +576,17 @@ pub fn process_wav(
     to_work.push(&mono, &mut work);
     to_work.push(&pad, &mut work);
     work.truncate(expected_work);
+    // Check length at the 48 kHz working rate (what the FFT frames use).
+    if work.len() < fft_len {
+        return Err(anyhow!(
+            "input WAV is too short ({} samples at {} Hz -> {} samples at {} Hz; need at least {})",
+            mono.len(),
+            in_rate,
+            work.len(),
+            WORK_RATE,
+            fft_len
+        ));
+    }
 
     let mut input = vec![0.0f32; fft_len];
     let mut out_hop = vec![0.0f32; hop];
@@ -588,23 +629,23 @@ struct AudioRing {
     frames_read: u64,
     frames_dropped: u64,
     underruns: u64,
+    underrun_run: usize,
 }
 
 impl AudioRing {
     fn new(channels: usize, sample_rate: u32) -> Self {
         // 2 s ceiling at the output device's actual sample rate.
         let max_frames = (sample_rate as usize).saturating_mul(2).max(4800);
-        let mut stamps = VecDeque::with_capacity(256);
-        stamps.push_back((0, Instant::now()));
         Self {
             samples: VecDeque::with_capacity(max_frames * channels),
-            stamps,
+            stamps: VecDeque::with_capacity(256),
             channels: channels.max(1),
             max_frames,
             frames_written: 0,
             frames_read: 0,
             frames_dropped: 0,
             underruns: 0,
+            underrun_run: 0,
         }
     }
 
@@ -612,12 +653,14 @@ impl AudioRing {
     /// accounting, enforce the ring ceiling, and publish telemetry.
     fn finish_write(&mut self, frames: usize, telemetry: &AudioTelemetry) {
         // Pop before pushing so the preallocated timestamp deque never reallocates
-        // on the real-time input thread.
+        // on the real-time input thread. The stamp marks the batch *end* so it
+        // stays until all frames from the batch are consumed or dropped.
         if self.stamps.len() >= 256 {
             self.stamps.pop_front();
         }
-        self.stamps.push_back((self.frames_written, Instant::now()));
-        self.frames_written += frames as u64;
+        let end = self.frames_written + frames as u64;
+        self.stamps.push_back((end, Instant::now()));
+        self.frames_written = end;
         telemetry.produced_frames.fetch_add(frames as u64, Ordering::Relaxed);
         let max_samples = self.max_frames * self.channels;
         while self.samples.len() > max_samples {
@@ -632,23 +675,31 @@ impl AudioRing {
 
     fn take(&mut self) -> f32 {
         match self.samples.pop_front() {
-            Some(v) => v,
+            Some(v) => {
+                self.underrun_run = 0;
+                v
+            }
             None => {
-                self.underruns += 1;
+                // Count missing output frames (not per-channel samples): a
+                // stereo underrun of N frames is N underruns, not 2N.
+                if self.underrun_run % self.channels == 0 {
+                    self.underruns += 1;
+                }
+                self.underrun_run += 1;
                 0.0
             }
         }
     }
 
     fn after_read(&mut self, frames: usize, telemetry: &AudioTelemetry) {
-        let read_index = self.frames_read + self.frames_dropped;
-        while let Some(&(idx, _)) = self.stamps.front() {
-            if idx < read_index { self.stamps.pop_front(); } else { break; }
+        self.frames_read += frames as u64;
+        let oldest_unread = self.frames_read + self.frames_dropped;
+        while let Some(&(end_idx, _)) = self.stamps.front() {
+            if end_idx <= oldest_unread { self.stamps.pop_front(); } else { break; }
         }
         let latency_us = self.stamps.front()
             .map(|&(_, ts)| ts.elapsed().as_micros().min(u32::MAX as u128) as u32)
             .unwrap_or(0);
-        self.frames_read += frames as u64;
         telemetry.underruns.store(self.underruns, Ordering::Relaxed);
         telemetry.latency_us.store(latency_us, Ordering::Relaxed);
         telemetry.buffered_frames.store(self.samples.len() / self.channels, Ordering::Relaxed);
@@ -669,8 +720,156 @@ struct InputChain {
     was_bypass: bool,
 }
 
-/// Run the live input->process->output loop.
-pub fn run_live(cli: Cli, cfg: Config, processor: Arc<Mutex<Processor>>, state: Arc<SharedState>) -> Result<()> {
+/// Run the live input->process->output loop. Supervises the stream lifecycle so
+/// stream errors / unplugged devices trigger a reopen with backoff, and queued
+/// live config changes (FFT/hop geometry or input/output device switch) are
+/// applied by reopening the streams without restarting the whole process.
+/// Per-input-device adaptive noise-floor snapshots are loaded on start/switch
+/// and saved when leaving a device.
+pub fn run_live(
+    cli: Cli,
+    profile_path: PathBuf,
+    processor: Arc<Mutex<Processor>>,
+    state: Arc<SharedState>,
+) -> Result<()> {
+    let mut active_key: Option<String> = None;
+    let mut backoff = Duration::from_millis(250);
+    while state.running.load(Ordering::SeqCst) {
+        // Clear any stale restart request before (re)opening streams.
+        state.audio_restart.store(false, Ordering::SeqCst);
+        let pending = state.pending_config.lock().take();
+        let cfg = match pending {
+            Some(new_cfg) => {
+                let new_key = noise_profile::device_key(new_cfg.input.as_deref());
+                let switching = active_key.as_deref() != Some(new_key.as_str());
+                // Load the destination device snapshot before locking the DSP
+                // processor (never hold the DSP lock across disk I/O).
+                let new_entry = if switching {
+                    noise_profile::load_device_entry(&profile_path, &new_key)
+                } else {
+                    None
+                };
+                let old_saved = {
+                    let mut p = processor.lock();
+                    let old_key = active_key.clone();
+                    let export = if switching {
+                        Some(p.export_noise_state())
+                    } else {
+                        None
+                    };
+                    p.reconfigure(new_cfg.clone());
+                    if switching {
+                        // Swap the noise floor in the same critical section so
+                        // the control loop's periodic save never pairs the old
+                        // device's bands with the new device's config key.
+                        match &new_entry {
+                            Some(entry) => {
+                                p.import_noise_state(&entry.bands, entry.noise_ema_dbfs)
+                            }
+                            None => p.reset_noise_floor(),
+                        }
+                    }
+                    old_key.zip(export)
+                };
+                if let Some((old_key, (bands, ema))) = old_saved {
+                    if let Err(e) = noise_profile::save_device_entry(
+                        &profile_path,
+                        &old_key,
+                        &bands,
+                        ema,
+                        crate::features::now_unix(),
+                    ) {
+                        eprintln!(
+                            "[Microphone Utilities] failed to save adaptive noise profile for '{}': {:#}",
+                            old_key, e
+                        );
+                    }
+                }
+                if switching {
+                    eprintln!(
+                        "[Microphone Utilities] adaptive noise profile for input '{}' ({})",
+                        new_key,
+                        if new_entry.is_some() { "restored" } else { "fresh" }
+                    );
+                }
+                active_key = Some(new_key);
+                new_cfg
+            }
+            None => processor.lock().config.clone(),
+        };
+        // Initial start: restore a persisted snapshot for the configured input
+        // selector if one exists.
+        if active_key.is_none() {
+            let key = noise_profile::device_key(cfg.input.as_deref());
+            let entry = noise_profile::load_device_entry(&profile_path, &key);
+            {
+                let mut p = processor.lock();
+                match &entry {
+                    Some(entry) => p.import_noise_state(&entry.bands, entry.noise_ema_dbfs),
+                    None => p.reset_noise_floor(),
+                }
+            }
+            if entry.is_some() {
+                eprintln!(
+                    "[Microphone Utilities] restored adaptive noise profile for input '{}'",
+                    key
+                );
+            }
+            active_key = Some(key);
+        }
+
+        // Start from clean stream/OLA/smoothing/limiter state for the new
+        // stream while preserving the (possibly just imported) noise floor.
+        processor.lock().reset_stream_state();
+        let started = Instant::now();
+        match run_live_once(&cli, &cfg, &processor, &state) {
+            Ok(()) => {
+                backoff = Duration::from_millis(250);
+                // If a stream failed immediately, avoid a tight reopen loop.
+                if state.running.load(Ordering::SeqCst)
+                    && started.elapsed() < Duration::from_millis(100)
+                {
+                    sleep_interruptible(&state, Duration::from_millis(100));
+                }
+            }
+            Err(e) => {
+                if !state.running.load(Ordering::SeqCst) {
+                    break;
+                }
+                eprintln!(
+                    "[Microphone Utilities] audio stream unavailable: {:#}; retrying in {} ms",
+                    e,
+                    backoff.as_millis()
+                );
+                sleep_interruptible(&state, backoff);
+                backoff = (backoff * 2).min(Duration::from_secs(5));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Sleep up to `dur`, waking early on shutdown or a pending audio restart.
+fn sleep_interruptible(state: &SharedState, dur: Duration) {
+    let deadline = Instant::now() + dur;
+    while Instant::now() < deadline {
+        if !state.running.load(Ordering::SeqCst) || state.audio_restart.load(Ordering::SeqCst) {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(remaining.min(Duration::from_millis(25)));
+    }
+}
+
+/// Open one capture/output stream pair and run until shutdown or a restart is
+/// requested (`state.audio_restart`). Streams are dropped before returning so
+/// the caller can safely reconfigure the processor geometry.
+fn run_live_once(
+    cli: &Cli,
+    cfg: &Config,
+    processor: &Arc<Mutex<Processor>>,
+    state: &Arc<SharedState>,
+) -> Result<()> {
     let host = cpal::default_host();
     let in_dev = pick_input(&host, cfg.input.as_deref())?;
     let in_name = in_dev.name().unwrap_or_else(|_| "<unknown>".into());
@@ -701,6 +900,15 @@ pub fn run_live(cli: Cli, cfg: Config, processor: Arc<Mutex<Processor>>, state: 
     }
     eprintln!("[Microphone Utilities] Tip: set --output to a virtual cable (e.g. 'CABLE Input' / VB-CABLE) and select that cable as your mic in apps.");
 
+    // Reset per-stream telemetry counters (counters for this stream pair).
+    {
+        let t = &state.telemetry;
+        t.underruns.store(0, Ordering::Relaxed);
+        t.latency_us.store(0, Ordering::Relaxed);
+        t.buffered_frames.store(0, Ordering::Relaxed);
+        t.max_buffered_frames.store(0, Ordering::Relaxed);
+        t.peak_buffered_frames.store(0, Ordering::Relaxed);
+    }
     let ring = Arc::new(Mutex::new(AudioRing::new(out_channels, out_rate)));
     let ring_in = ring.clone();
     let ring_out = ring.clone();
@@ -733,10 +941,13 @@ pub fn run_live(cli: Cli, cfg: Config, processor: Arc<Mutex<Processor>>, state: 
     let make_err_fn = || {
         let st = state.clone();
         move |e: cpal::StreamError| {
-            eprintln!("[Microphone Utilities] stream error: {}", e);
-            // A dead/unplugged stream would otherwise leave the UI running with
-            // silent audio; treat it as a fatal error and shut down cleanly.
-            st.running.store(false, Ordering::SeqCst);
+            eprintln!(
+                "[Microphone Utilities] stream error: {}; restarting audio stream",
+                e
+            );
+            // Ask the audio supervisor to tear down and reopen the streams
+            // (e.g. after a device unplug/replug or endpoint format change).
+            st.audio_restart.store(true, Ordering::SeqCst);
         }
     };
 
@@ -825,11 +1036,17 @@ pub fn run_live(cli: Cli, cfg: Config, processor: Arc<Mutex<Processor>>, state: 
         fmt => return Err(anyhow!("unsupported output sample format: {:?}", fmt)),
     };
 
+    if state.audio_restart.load(Ordering::SeqCst) {
+        return Ok(());
+    }
     in_stream.play()?;
     // Pre-fill the ring so the first output callbacks don't underrun while the
     // input stream is still spinning up.
     let prefill_deadline = Instant::now() + Duration::from_millis(600);
-    while Instant::now() < prefill_deadline && state.running.load(Ordering::SeqCst) {
+    while Instant::now() < prefill_deadline
+        && state.running.load(Ordering::SeqCst)
+        && !state.audio_restart.load(Ordering::SeqCst)
+    {
         if ring.lock().samples.len() / out_channels >= target_frames {
             break;
         }
@@ -841,7 +1058,7 @@ pub fn run_live(cli: Cli, cfg: Config, processor: Arc<Mutex<Processor>>, state: 
     let mut prev_in = state.telemetry.in_frames.load(Ordering::Relaxed);
     let mut prev_out = state.telemetry.out_frames.load(Ordering::Relaxed);
     let mut prev_status = last_status;
-    while state.running.load(Ordering::SeqCst) {
+    while state.running.load(Ordering::SeqCst) && !state.audio_restart.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(100));
         let interval = if cli.stats { Duration::from_secs(1) } else { Duration::from_secs(5) };
         if last_status.elapsed() >= interval {
@@ -954,13 +1171,14 @@ fn push_processed_to_rb(
     bypass: bool,
     telemetry: &AudioTelemetry,
 ) {
-    let (presence, presence_strength, voice_prob) = if bypass {
-        (false, 0.0, 0.0)
+    let (presence, presence_strength, voice_prob, ceiling) = if bypass {
+        (false, 0.0, 0.0, 1.0)
     } else {
         let p = proc.lock();
         // Reflect settings hot-reloads of the spatial ITD without reallocating.
         spatial.set_itd_us(p.config.spatial_itd_us);
-        (p.config.presence, p.config.presence_strength, p.last_voice_prob)
+        let ceiling = crate::profile::db_to_linear(p.config.limiter_dbfs).clamp(0.1, 0.999);
+        (p.config.presence, p.config.presence_strength, p.last_voice_prob, ceiling)
     };
 
     let mut g = ring.lock();
@@ -978,7 +1196,7 @@ fn push_processed_to_rb(
             let width = if presence { presence_strength * voice_prob } else { 0.0 };
             let mut l = 0.0;
             let mut r = 0.0;
-            spatial.process(s, width, &mut l, &mut r);
+            spatial.process(s, width, ceiling, &mut l, &mut r);
             g.samples.push_back(l);
             g.samples.push_back(r);
             for _ in 2..out_channels { g.samples.push_back(s); }
@@ -1060,22 +1278,40 @@ mod tests {
     #[test]
     fn spatial_widener_zero_itd_has_no_sample_delay() {
         let mut sp = SpatialWidener::new(48000, 0.0);
+        // Width 0 emits raw dual-mono.
         for i in 0..64 {
             let s = (i as f32 / 64.0) - 0.5;
             let (mut l, mut r) = (0.0, 0.0);
-            sp.process(s, 0.0, &mut l, &mut r);
+            sp.process(s, 0.0, 1.0, &mut l, &mut r);
             assert!((l - s).abs() < 1e-6, "L sample {i}: {l} vs {s}");
             assert!((r - s).abs() < 1e-6, "R sample {i}: {r} vs {s}");
         }
-        // Live ITD updates take effect without rebuilding the widener.
-        sp.set_itd_us(60.0);
-        let mut r_last = 0.0;
-        for _ in 0..16 {
+        // With width > 0 and ITD = 0, R has no sample delay (only level gain).
+        let w = (1.0f32 * 0.18).clamp(0.0, 0.25);
+        for i in 0..16 {
+            let s = (i as f32 / 16.0) - 0.5;
             let (mut l, mut r) = (0.0, 0.0);
-            sp.process(1.0, 0.0, &mut l, &mut r);
+            sp.process(s, 1.0, 1.0, &mut l, &mut r);
+            assert!((l - s * (1.0 + w)).abs() < 1e-6, "L sample {i}: {l}");
+            assert!((r - s * (1.0 - w)).abs() < 1e-6, "R sample {i}: {r} vs {}", s * (1.0 - w));
+        }
+        // Width 0 (bypass / presence off) emits raw dual-mono with no delay
+        // even when ITD is configured.
+        sp.set_itd_us(60.0);
+        for i in 0..16 {
+            let s = (i as f32 / 16.0) - 0.5;
+            let (mut l, mut r) = (0.0, 0.0);
+            sp.process(s, 0.0, 1.0, &mut l, &mut r);
+            assert!((l - s).abs() < 1e-6 && (r - s).abs() < 1e-6, "width 0 should bypass ITD");
+        }
+        // Live ITD updates take effect without rebuilding the widener when width > 0.
+        let mut r_last = 0.0;
+        for _ in 0..64 {
+            let (mut l, mut r) = (0.0, 0.0);
+            sp.process(1.0, 1.0, 1.0, &mut l, &mut r);
             r_last = r;
         }
-        assert!(r_last > 0.999, "expected full sample delay to pass unity signal, got {r_last}");
+        assert!(r_last > 0.8, "expected full sample delay to pass signal, got {r_last}");
     }
 
     #[test]
@@ -1140,11 +1376,45 @@ mod tests {
         for i in 0..1000 {
             let s = 0.5 * (2.0 * std::f32::consts::PI * 300.0 * i as f32 / 48000.0).sin();
             let (mut l, mut r) = (0.0, 0.0);
-            sp.process(s, 1.0, &mut l, &mut r);
+            sp.process(s, 1.0, 1.0, &mut l, &mut r);
             sum_diff = sum_diff.max((l + r - 2.0 * s).abs());
             max_ild = max_ild.max((l - r).abs());
         }
         assert!(sum_diff < 0.06, "mono sum drift {:.4}", sum_diff);
         assert!(max_ild > 0.01, "expected stereo widening, got {:.4}", max_ild);
+    }
+
+    #[test]
+    fn spatial_widener_respects_configured_ceiling() {
+        let ceiling = 0.94f32;
+        let mut sp = SpatialWidener::new(48000, 20.0);
+        for _ in 0..64 {
+            let (mut l, mut r) = (0.0, 0.0);
+            sp.process(0.9, 1.0, ceiling, &mut l, &mut r);
+            assert!(l <= ceiling + 1e-6 && r <= ceiling + 1e-6, "L={l} R={r} ceiling={ceiling}");
+        }
+    }
+
+    #[test]
+    fn resampler_rejects_zero_rates_without_hanging() {
+        let mut r = Resampler::new(0, 48000);
+        let mut out = Vec::new();
+        r.push(&[0.0f32; 16], &mut out);
+        assert!(out.len() <= 16);
+    }
+
+    #[test]
+    fn capture_buffer_carries_partial_channels_across_callbacks() {
+        let cap = Arc::new(Mutex::new(CaptureBuffer {
+            samples: Vec::new(),
+            partial_sum: 0.0,
+            partial_ch: 0,
+        }));
+        push_capture([1.0f32, 3.0].into_iter(), 2, &cap);
+        assert_eq!(cap.lock().samples, vec![2.0]);
+        // Split stereo frame across two callbacks.
+        push_capture([2.0f32].into_iter(), 2, &cap);
+        push_capture([4.0f32].into_iter(), 2, &cap);
+        assert_eq!(cap.lock().samples, vec![2.0, 3.0]);
     }
 }

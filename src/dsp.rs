@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 /// Log-spaced bands used by the per-band adaptive noise floor.
-const NOISE_BANDS: usize = 24;
+pub const NOISE_BANDS: usize = 24;
 /// Preallocated scratch for the allocation-free autocorrelation pitch detector.
 /// Covers frames up to 4096 samples and sample rates up to 192 kHz.
 const PITCH_SCRATCH: usize = 8192;
@@ -47,6 +47,19 @@ pub struct Processor {
     agc_gain: f32,      // linear auto-level gain
     noise_ema: f32,
     voice_prob_smooth: f32,
+
+    // Transient suppression (spectral flux)
+    prev_mags: Vec<f32>,
+    transient_gain: f32,
+    pub last_spectral_flux: f32,
+    pub last_transient_gain: f32,
+
+    // True-peak limiter state
+    limiter_req: Vec<f32>,
+    true_peak_gain: f32,
+    limiter_prev1: f32,
+    limiter_prev2: f32,
+    pub last_true_peak_gain: f32,
 
     // Per-band adaptive noise floor
     bin_band: Vec<u8>,
@@ -100,6 +113,7 @@ impl Processor {
         let cola_norm = cola_sum / fft_len as f32;
         let mags = vec![0.0f32; spectrum.len()];
         let bin_band = vec![0u8; spectrum.len()];
+        let spectrum_len = spectrum.len();
         Self {
             config,
             profile,
@@ -118,6 +132,15 @@ impl Processor {
             agc_gain: 1.0,
             noise_ema: db_to_linear(-60.0),
             voice_prob_smooth: 0.0,
+            prev_mags: vec![0.0f32; spectrum_len],
+            transient_gain: 1.0,
+            last_spectral_flux: 0.0,
+            last_transient_gain: 1.0,
+            limiter_req: vec![1.0f32; hop.max(1)],
+            true_peak_gain: 1.0,
+            limiter_prev1: 0.0,
+            limiter_prev2: 0.0,
+            last_true_peak_gain: 1.0,
             bin_band,
             band_rate: 0,
             noise_bands: [0.0; NOISE_BANDS],
@@ -147,6 +170,64 @@ impl Processor {
         self.fft_len
     }
 
+    /// Clear stream/OLA/smoothing/limiter state for a freshly (re)opened audio
+    /// stream without discarding the learned adaptive noise floor or profile.
+    pub fn reset_stream_state(&mut self) {
+        let (bands, noise_ema_dbfs) = self.export_noise_state();
+        self.reset();
+        self.import_noise_state(&bands, noise_ema_dbfs);
+    }
+
+    /// Update the live config, rebuilding FFT plans/buffers when the frame
+    /// geometry (`fft_len`/`hop`) changes. Preserves the voice profile, learned
+    /// noise floor and cumulative metrics; resets stream-only DSP state.
+    pub fn reconfigure(&mut self, mut config: Config) {
+        config.sanitize();
+        let geometry_changed = config.fft_len != self.fft_len || config.hop != self.hop;
+        self.config = config;
+        if !geometry_changed {
+            return;
+        }
+        let fft_len = self.config.fft_len;
+        let hop = self.config.hop;
+        let mut planner = RealFftPlanner::<f32>::new();
+        let fft = planner.plan_fft_forward(fft_len);
+        let ifft = planner.plan_fft_inverse(fft_len);
+        let spectrum = fft.make_output_vec();
+        let inbuf = fft.make_input_vec();
+        let time_out = ifft.make_output_vec();
+        let window = hann_window(fft_len);
+        let overlaps = fft_len / hop;
+        let mut cola_sum = 0.0f32;
+        for i in 0..fft_len {
+            for k in 0..overlaps {
+                let w = window[(i + k * hop) % fft_len];
+                cola_sum += w * w;
+            }
+        }
+        let cola_norm = cola_sum / fft_len as f32;
+        let mags = vec![0.0f32; spectrum.len()];
+        let bin_band = vec![0u8; spectrum.len()];
+        self.fft = fft;
+        self.ifft = ifft;
+        self.fft_len = fft_len;
+        self.hop = hop;
+        self.window = window;
+        self.cola_norm = cola_norm;
+        self.inbuf = inbuf;
+        self.spectrum = spectrum;
+        self.mags = mags;
+        self.time_out = time_out;
+        self.ola = vec![0.0f32; fft_len];
+        self.prev_mags = vec![0.0f32; self.mags.len()];
+        self.limiter_req = vec![1.0f32; hop.max(1)];
+        self.bin_band = bin_band;
+        self.band_rate = 0;
+        let (bands, noise_ema_dbfs) = self.export_noise_state();
+        self.reset();
+        self.import_noise_state(&bands, noise_ema_dbfs);
+    }
+
     /// Clear overlap-add and smoothing state (e.g. after toggling bypass) to avoid
     /// releasing a stale buffered tail when processing resumes.
     pub fn reset(&mut self) {
@@ -157,6 +238,15 @@ impl Processor {
         self.voice_prob_smooth = 0.0;
         self.noise_bands.fill(0.0);
         self.band_gate.fill(1.0);
+        self.prev_mags.fill(0.0);
+        self.transient_gain = 1.0;
+        self.last_spectral_flux = 0.0;
+        self.last_transient_gain = 1.0;
+        self.limiter_req.fill(1.0);
+        self.true_peak_gain = 1.0;
+        self.limiter_prev1 = 0.0;
+        self.limiter_prev2 = 0.0;
+        self.last_true_peak_gain = 1.0;
         self.last_voice_prob = 0.0;
         self.last_rms_dbfs = -90.0;
         self.last_output_gain = 0.0;
@@ -180,8 +270,32 @@ impl Processor {
         NoiseSnapshot {
             learned_bands,
             mean_gate,
-            noise_ema_dbfs: linear_to_db(self.noise_ema.sqrt()),
+            noise_ema_dbfs: linear_to_db(self.noise_ema),
         }
+    }
+
+    /// Export the learned per-band noise state for persistence/restoration.
+    /// Returns `(bands, broadband_noise_ema_dbfs)`.
+    pub fn export_noise_state(&self) -> ([f32; NOISE_BANDS], f32) {
+        (self.noise_bands, linear_to_db(self.noise_ema))
+    }
+
+    /// Restore a previously exported noise-floor snapshot. Band gates start open
+    /// and re-converge on subsequent frames; other stream/OLA state is untouched.
+    pub fn import_noise_state(&mut self, bands: &[f32], noise_ema_dbfs: f32) {
+        self.noise_bands.fill(0.0);
+        for (dst, &src) in self.noise_bands.iter_mut().zip(bands.iter()) {
+            if src.is_finite() && src >= 0.0 {
+                *dst = src;
+            }
+        }
+        let db = if noise_ema_dbfs.is_finite() {
+            noise_ema_dbfs.clamp(-120.0, 0.0)
+        } else {
+            -60.0
+        };
+        self.noise_ema = db_to_linear(db);
+        self.band_gate.fill(1.0);
     }
 
     /// Process a mono input frame (length fft_len) and write fft_len samples into `out`,
@@ -210,6 +324,34 @@ impl Processor {
         for (m, c) in self.mags.iter_mut().zip(self.spectrum.iter()) {
             *m = (c.re * c.re + c.im * c.im).sqrt();
         }
+
+        // Spectral flux for transient suppression: normalized positive magnitude
+        // change versus the previous frame. Sharp broadband clicks/taps produce a
+        // large spike; steady tones and sustained noise stay well below threshold.
+        let mut positive_flux = 0.0f32;
+        let mut mag_sum = 0.0f32;
+        for (m, prev) in self.mags.iter().zip(self.prev_mags.iter_mut()) {
+            let diff = *m - *prev;
+            if diff > 0.0 {
+                positive_flux += diff;
+            }
+            mag_sum += *m;
+            *prev = *m;
+        }
+        let flux = if mag_sum > 1e-7 { positive_flux / mag_sum } else { 0.0 };
+        self.last_spectral_flux = flux;
+        let transient_active = self.config.transient_suppression
+            && self.frames_processed > 0
+            && flux > 0.6;
+        let transient_target = if transient_active { 0.10 } else { 1.0 };
+        if transient_target < self.transient_gain {
+            // Instant attack so a click is attenuated on the same frame.
+            self.transient_gain = transient_target;
+        } else {
+            // Smooth release avoids modulation artifacts at the end of a transient.
+            self.transient_gain += 0.18 * (transient_target - self.transient_gain);
+        }
+        self.last_transient_gain = self.transient_gain;
 
         // Features + pitch (pitch updates at ~47 Hz, which is ample for speech and saves CPU).
         compute_features_from_spectrum(&self.mags, sample_rate, &mut self.features);
@@ -257,7 +399,17 @@ impl Processor {
             let b = self.bin_band[i] as usize;
             self.band_energy[b] += m * m;
         }
-        let noise_like = raw_prob < 0.35 || flatness > 0.55;
+        let untrained = self.profile.me_count <= 20 && self.profile.not_me_count <= 20;
+        let noise_like = (raw_prob < 0.35
+            || flatness > 0.55
+            // Untrained: learn steady, low-flux, non-pitched noise (e.g. hum/fan)
+            // without classifying a steady quiet pitched tone as noise.
+            || (untrained
+                && pitch.is_none()
+                && flux < 0.12
+                && rms > 1e-5
+                && rms < 0.05))
+            && !transient_active;
         // Noise floor tracking (only when not very voice-like; flat steady noise is
         // tracked even with an untrained profile so hum/fan bands can be identified).
         let noise_floor_lin = db_to_linear(self.config.noise_floor_dbfs);
@@ -305,11 +457,15 @@ impl Processor {
         let p = self.voice_prob_smooth;
         self.last_voice_prob = p;
 
-        // Store last voiced frame for live labeling
+        // Store the most recent voiced frame for live labeling. Clear the flag on
+        // unvoiced frames so repeated `me`/`not-me` commands cannot relabel stale audio.
         if vad > 0.3 {
             self.last_frame_features.copy_from_slice(&self.features);
             self.last_frame_pitch = pitch;
             self.last_frame_voiced = true;
+        } else {
+            self.last_frame_voiced = false;
+            self.last_frame_pitch = None;
         }
 
         // Compute attenuation/gain mask.
@@ -364,7 +520,7 @@ impl Processor {
                 1.0
             };
             let denoise = self.band_gate[self.bin_band[i] as usize];
-            let g = final_gain * hp * presence * denoise;
+            let g = final_gain * hp * presence * denoise * self.transient_gain;
             c.re *= g;
             c.im *= g;
         }
@@ -381,13 +537,76 @@ impl Processor {
             self.ola[i] += self.time_out[i] * self.window[i] * norm;
         }
 
-        // Drain hop with brickwall soft-knee limiter to guarantee no clipping at extreme gains.
+        // Drain hop with brickwall limiter to guarantee no clipping at extreme gains.
         let ceiling = db_to_linear(self.config.limiter_dbfs).clamp(0.1, 0.999);
+        let hop = self.hop;
         let mut peak = 0.0f32;
-        for i in 0..self.hop {
-            let x = soft_limit(self.ola[i], ceiling);
-            out_hop[i] = x;
-            peak = peak.max(x.abs());
+        if self.config.true_peak_limiter {
+            // Copy the finalized OLA hop and detect inter-sample peaks with 4x
+            // Catmull-Rom interpolation over adjacent samples. Each sample's gain
+            // requirement considers the intervals on both sides so peaks between
+            // samples are attenuated too.
+            for i in 0..hop {
+                out_hop[i] = self.ola[i];
+                self.limiter_req[i] = 1.0;
+            }
+            let raw_last = out_hop[hop - 1];
+            let raw_second_last = if hop >= 2 { out_hop[hop - 2] } else { self.limiter_prev1 };
+            // Interval spanning the previous hop boundary -> current first sample.
+            if hop >= 2 {
+                let peak_v = inter_sample_peak(
+                    self.limiter_prev2,
+                    self.limiter_prev1,
+                    out_hop[0],
+                    out_hop[1],
+                );
+                if peak_v > ceiling {
+                    self.limiter_req[0] = self.limiter_req[0].min(ceiling / peak_v);
+                }
+            }
+            for j in 0..hop.saturating_sub(1) {
+                let y_m1 = if j == 0 { self.limiter_prev1 } else { out_hop[j - 1] };
+                let y0 = out_hop[j];
+                let y1 = out_hop[j + 1];
+                let y2 = if j + 2 < hop { out_hop[j + 2] } else { y1 };
+                let peak_v = inter_sample_peak(y_m1, y0, y1, y2);
+                if peak_v > ceiling {
+                    let scale = ceiling / peak_v;
+                    self.limiter_req[j] = self.limiter_req[j].min(scale);
+                    self.limiter_req[j + 1] = self.limiter_req[j + 1].min(scale);
+                }
+            }
+            let mut gain = self.true_peak_gain;
+            for i in 0..hop {
+                let req = self.limiter_req[i];
+                if req < gain {
+                    // Instant attack when a true-peak overshoot is detected.
+                    gain = req;
+                } else {
+                    // Smooth release (~1 ms time constant at 48 kHz).
+                    gain += 0.01 * (req - gain);
+                }
+                let x = soft_limit(out_hop[i] * gain, ceiling);
+                out_hop[i] = x;
+                peak = peak.max(x.abs());
+            }
+            self.true_peak_gain = gain;
+            self.last_true_peak_gain = gain;
+            self.limiter_prev2 = raw_second_last;
+            self.limiter_prev1 = raw_last;
+        } else {
+            self.true_peak_gain = 1.0;
+            self.last_true_peak_gain = 1.0;
+            for i in 0..hop {
+                let raw = self.ola[i];
+                out_hop[i] = raw;
+            }
+            self.limiter_prev2 = if hop >= 2 { out_hop[hop - 2] } else { self.limiter_prev1 };
+            self.limiter_prev1 = out_hop[hop - 1];
+            for i in 0..hop {
+                out_hop[i] = soft_limit(out_hop[i], ceiling);
+                peak = peak.max(out_hop[i].abs());
+            }
         }
         self.last_peak = peak;
 
@@ -481,15 +700,38 @@ fn spectral_flatness(mags: &[f32]) -> f32 {
     (geo / arith.max(1e-9)).clamp(0.0, 1.0)
 }
 
-/// Soft-knee limiter that asymptotes to 1.0 without hard digital clipping.
-fn soft_limit(x: f32, ceiling: f32) -> f32 {
+/// Catmull-Rom cubic interpolation between `y0` (t=0) and `y1` (t=1) using
+/// neighbors `y_m1` and `y2`.
+fn cubic_interp(y_m1: f32, y0: f32, y1: f32, y2: f32, t: f32) -> f32 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    0.5 * ((2.0 * y0)
+        + (-y_m1 + y1) * t
+        + (2.0 * y_m1 - 5.0 * y0 + 4.0 * y1 - y2) * t2
+        + (-y_m1 + 3.0 * y0 - 3.0 * y1 + y2) * t3)
+}
+
+/// Maximum absolute value of a bandlimited interval `y0..y1`, sampled at 4x
+/// (endpoints plus three interpolated points) for true-peak detection.
+fn inter_sample_peak(y_m1: f32, y0: f32, y1: f32, y2: f32) -> f32 {
+    let mut peak = y0.abs().max(y1.abs());
+    for t in [0.25f32, 0.5, 0.75] {
+        peak = peak.max(cubic_interp(y_m1, y0, y1, y2, t).abs());
+    }
+    peak
+}
+
+/// Soft-knee limiter whose asymptote is exactly `ceiling` (never digital full scale).
+pub(crate) fn soft_limit(x: f32, ceiling: f32) -> f32 {
     let ax = x.abs();
-    if ax <= ceiling {
+    let knee = ceiling * 0.9;
+    if ax <= knee {
         return x;
     }
-    let over = (ax - ceiling) / (1.0 - ceiling);
-    let limited = ceiling + (1.0 - ceiling) * over.tanh();
-    x.signum() * limited.min(1.0)
+    let span = (ceiling - knee).max(1e-4);
+    let over = (ax - knee) / span;
+    let limited = knee + (ceiling - knee) * over.tanh();
+    x.signum() * limited.min(ceiling)
 }
 
 #[cfg(test)]
@@ -715,9 +957,10 @@ mod tests {
     #[test]
     fn limiter_never_exceeds_ceiling() {
         assert_eq!(soft_limit(0.5, 0.94), 0.5);
-        assert!(soft_limit(10.0, 0.94) <= 1.0);
-        assert!(soft_limit(-10.0, 0.94) >= -1.0);
-        assert!(soft_limit(10.0, 0.94) > 0.94);
+        assert!(soft_limit(10.0, 0.94) <= 0.94);
+        assert!(soft_limit(-10.0, 0.94) >= -0.94);
+        assert!(soft_limit(10.0, 0.94) > 0.9);
+        assert!(soft_limit(1e9, 0.94) <= 0.94);
     }
 
     #[test]
@@ -736,5 +979,374 @@ mod tests {
             proc.process_frame(&probe, 48000, &mut out);
         }
         assert!(proc.last_voice_prob < 0.35, "unexpected voice_prob={:.2}", proc.last_voice_prob);
+    }
+
+    #[test]
+    fn noise_state_round_trips_through_export_and_import() {
+        let mut proc = Processor::new(
+            Config {
+                isolation: 1.0,
+                auto_level: false,
+                presence: false,
+                adaptive_noise_floor: true,
+                transient_suppression: false,
+                true_peak_limiter: false,
+                ..Config::default()
+            },
+            VoiceProfile::default(),
+        );
+        let fft_len = proc.fft_len();
+        let hop = proc.hop();
+        let mut state = 0x1234_abcd_u32;
+        let mut input = Vec::with_capacity(70 * hop + fft_len);
+        for _ in 0..input.capacity() {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            input.push(((state >> 8) as f32 / 16_777_216.0 - 0.5) * 0.2);
+        }
+        let mut out = vec![0.0f32; hop];
+        for k in 0..70 {
+            proc.process_frame(&input[k * hop..k * hop + fft_len], 48000, &mut out);
+        }
+        let snap = proc.noise_snapshot();
+        assert!(snap.learned_bands > 0);
+        let (bands, ema) = proc.export_noise_state();
+
+        let mut restored = Processor::new(
+            Config {
+                isolation: 1.0,
+                auto_level: false,
+                presence: false,
+                adaptive_noise_floor: true,
+                transient_suppression: false,
+                true_peak_limiter: false,
+                ..Config::default()
+            },
+            VoiceProfile::default(),
+        );
+        restored.import_noise_state(&bands, ema);
+        let r = restored.noise_snapshot();
+        assert_eq!(r.learned_bands, snap.learned_bands);
+        assert!((r.noise_ema_dbfs - snap.noise_ema_dbfs).abs() < 0.05);
+        assert!((r.mean_gate - 1.0).abs() < 1e-5, "restored gates should start open");
+    }
+
+    #[test]
+    fn transient_suppression_attenuates_click_but_preserves_tone() {
+        let base = Config {
+            isolation: 0.0,
+            auto_level: false,
+            presence: false,
+            adaptive_noise_floor: false,
+            true_peak_limiter: false,
+            ..Config::default()
+        };
+        let mut on = Processor::new(
+            Config { transient_suppression: true, ..base.clone() },
+            VoiceProfile::default(),
+        );
+        let mut off = Processor::new(
+            Config { transient_suppression: false, ..base.clone() },
+            VoiceProfile::default(),
+        );
+        let fft_len = on.fft_len();
+        let hop = on.hop();
+        let frames = 70usize;
+        let mut click = vec![0.0f32; frames * hop + fft_len];
+        click[20 * hop + hop / 2] = 0.8;
+        let mut out_on = vec![0.0f32; hop];
+        let mut out_off = vec![0.0f32; hop];
+        let mut energy_on = 0.0f64;
+        let mut energy_off = 0.0f64;
+        for k in 0..frames {
+            let frame = &click[k * hop..k * hop + fft_len];
+            on.process_frame(frame, 48000, &mut out_on);
+            off.process_frame(frame, 48000, &mut out_off);
+            energy_on += out_on.iter().map(|&x| (x as f64).powi(2)).sum::<f64>();
+            energy_off += out_off.iter().map(|&x| (x as f64).powi(2)).sum::<f64>();
+        }
+        assert!(energy_on < energy_off * 0.6, "click not attenuated: on={energy_on:e} off={energy_off:e}");
+
+        // A steady voiced tone (no sharp spectral flux) should pass almost untouched.
+        let tone = sine(300.0, 48000, frames * hop + fft_len, 0.2);
+        let mut tone_on = 0.0f64;
+        let mut tone_off = 0.0f64;
+        for k in 0..frames {
+            let frame = &tone[k * hop..k * hop + fft_len];
+            on.process_frame(frame, 48000, &mut out_on);
+            off.process_frame(frame, 48000, &mut out_off);
+            if k >= frames - 20 {
+                tone_on += out_on.iter().map(|&x| (x as f64).powi(2)).sum::<f64>();
+                tone_off += out_off.iter().map(|&x| (x as f64).powi(2)).sum::<f64>();
+            }
+        }
+        assert!(
+            tone_on > tone_off * 0.9,
+            "steady tone attenuated too much: on={tone_on:e} off={tone_off:e}"
+        );
+    }
+
+    #[test]
+    fn true_peak_limiter_controls_inter_sample_peaks() {
+        let base = Config {
+            isolation: 0.0,
+            auto_level: false,
+            presence: false,
+            adaptive_noise_floor: false,
+            transient_suppression: false,
+            limiter_dbfs: -0.5,
+            ..Config::default()
+        };
+        let mut on = Processor::new(
+            Config { true_peak_limiter: true, ..base.clone() },
+            VoiceProfile::default(),
+        );
+        let mut off = Processor::new(
+            Config { true_peak_limiter: false, ..base.clone() },
+            VoiceProfile::default(),
+        );
+        let fft_len = on.fft_len();
+        let hop = on.hop();
+        let frames = 90usize;
+        // 6 kHz at 48 kHz (8 samples/cycle) with a 22.5-degree offset: samples
+        // peak near 0.92 and the soft-limited sample peak sits below the
+        // -0.5 dBFS ceiling, but the inter-sample (true) peak overshoots it.
+        let freq = 6000.0f32;
+        let phase = std::f32::consts::FRAC_PI_8;
+        let input: Vec<f32> = (0..frames * hop + fft_len)
+            .map(|i| {
+                1.2 * (2.0 * std::f32::consts::PI * freq * i as f32 / 48000.0 + phase).sin()
+            })
+            .collect();
+        let mut out_on = vec![0.0f32; hop];
+        let mut out_off = vec![0.0f32; hop];
+        let ceiling = db_to_linear(-0.5);
+        let mut peak_on = 0.0f32;
+        let mut peak_off = 0.0f32;
+        for k in 0..frames {
+            let frame = &input[k * hop..k * hop + fft_len];
+            on.process_frame(frame, 48000, &mut out_on);
+            off.process_frame(frame, 48000, &mut out_off);
+            if k >= frames - 10 {
+                for (i, &x) in out_on.iter().enumerate() {
+                    let m1 = if i == 0 { out_on[hop - 1] } else { out_on[i - 1] };
+                    let x1 = if i + 1 < hop { out_on[i + 1] } else { x };
+                    let x2 = if i + 2 < hop { out_on[i + 2] } else { x1 };
+                    peak_on = peak_on.max(inter_sample_peak(m1, x, x1, x2));
+                }
+                for (i, &x) in out_off.iter().enumerate() {
+                    let m1 = if i == 0 { out_off[hop - 1] } else { out_off[i - 1] };
+                    let x1 = if i + 1 < hop { out_off[i + 1] } else { x };
+                    let x2 = if i + 2 < hop { out_off[i + 2] } else { x1 };
+                    peak_off = peak_off.max(inter_sample_peak(m1, x, x1, x2));
+                }
+            }
+        }
+        assert!(peak_off > ceiling * 1.03, "fixture should overshoot without limiter: {peak_off}");
+        assert!(
+            peak_on <= ceiling * 1.02,
+            "true-peak limiter did not contain overshoot: on={peak_on} ceiling={ceiling}"
+        );
+    }
+
+    #[test]
+    fn reconfigure_and_stream_reset_preserve_noise_and_profile() {
+        let mut proc = Processor::new(
+            Config {
+                isolation: 1.0,
+                auto_level: false,
+                presence: false,
+                adaptive_noise_floor: true,
+                transient_suppression: false,
+                true_peak_limiter: false,
+                ..Config::default()
+            },
+            VoiceProfile::default(),
+        );
+        let fft_len = proc.fft_len();
+        let hop = proc.hop();
+        // Learn steady broadband noise plus one "me" frame.
+        let mut state = 0x1357_9bdf_u32;
+        let noise: Vec<f32> = (0..100 * hop + fft_len)
+            .map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((state >> 8) as f32 / 16_777_216.0 - 0.5) * 0.2
+            })
+            .collect();
+        let mut out = vec![0.0f32; hop];
+        for k in 0..100 {
+            proc.process_frame(&noise[k * hop..k * hop + fft_len], 48000, &mut out);
+        }
+        proc.learn_frame(&sine(180.0, 48000, fft_len, 0.3), 48000, true);
+        let learned_before = proc.noise_snapshot().learned_bands;
+        let me_before = proc.profile.me_count;
+        assert!(learned_before > 0, "expected learned noise bands");
+        assert!(me_before > 0, "expected learned profile frame");
+
+        // Geometry change rebuilds FFT state while keeping noise + profile.
+        proc.reconfigure(Config {
+            fft_len: 512,
+            hop: 128,
+            ..proc.config.clone()
+        });
+        assert_eq!((proc.fft_len(), proc.hop()), (512, 128));
+        assert_eq!(proc.noise_snapshot().learned_bands, learned_before);
+        assert_eq!(proc.profile.me_count, me_before);
+        let mut out_new = vec![0.0f32; 128];
+        proc.process_frame(&sine(300.0, 48000, 512, 0.1), 48000, &mut out_new);
+        assert!(out_new.iter().all(|v| v.is_finite()));
+        assert!(proc.noise_snapshot().learned_bands >= learned_before);
+
+        // Stream reset clears smoothing/OLA/limiter state but keeps noise.
+        proc.reset_stream_state();
+        assert_eq!(proc.noise_snapshot().learned_bands, learned_before);
+    }
+
+    #[test]
+    fn noise_profile_preserves_trained_voice_over_noise() {
+        let mut proc = Processor::new(
+            Config {
+                isolation: 1.0,
+                auto_level: false,
+                presence: false,
+                adaptive_noise_floor: true,
+                transient_suppression: false,
+                true_peak_limiter: false,
+                ..Config::default()
+            },
+            VoiceProfile::default(),
+        );
+        let fft_len = proc.fft_len();
+        let hop = proc.hop();
+        // Enroll a 160 Hz voice.
+        let voice = sine(160.0, 48000, fft_len, 0.25);
+        for _ in 0..50 {
+            proc.learn_frame(&voice, 48000, true);
+        }
+        // Learn steady broadband noise with the adaptive floor.
+        let mut state = 0x51f1_5eed_u32;
+        let noise: Vec<f32> = (0..120 * hop + fft_len)
+            .map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((state >> 8) as f32 / 16_777_216.0 - 0.5) * 0.2
+            })
+            .collect();
+        let mut out = vec![0.0f32; hop];
+        let mut noise_energy = 0.0f64;
+        for k in 0..120 {
+            proc.process_frame(&noise[k * hop..k * hop + fft_len], 48000, &mut out);
+            if k >= 100 {
+                noise_energy += out.iter().map(|&x| (x as f64).powi(2)).sum::<f64>();
+            }
+        }
+        let snap = proc.noise_snapshot();
+        assert!(snap.learned_bands > 0, "expected learned noise bands: {snap:?}");
+
+        // A fresh processor with the saved noise profile should still recognize the voice.
+        let (bands, ema) = proc.export_noise_state();
+        let mut saved = Processor::new(
+            Config {
+                isolation: 1.0,
+                auto_level: false,
+                presence: false,
+                adaptive_noise_floor: true,
+                transient_suppression: false,
+                true_peak_limiter: false,
+                ..Config::default()
+            },
+            proc.profile.clone(),
+        );
+        saved.import_noise_state(&bands, ema);
+        assert!(saved.noise_snapshot().learned_bands > 0);
+        let voice_frames: Vec<f32> = (0..120 * hop + fft_len)
+            .map(|i| 0.2 * (2.0 * std::f32::consts::PI * 160.0 * i as f32 / 48000.0).sin())
+            .collect();
+        let mut voice_energy = 0.0f64;
+        for k in 0..120 {
+            saved.process_frame(
+                &voice_frames[k * hop..k * hop + fft_len],
+                48000,
+                &mut out,
+            );
+            if k >= 100 {
+                voice_energy += out.iter().map(|&x| (x as f64).powi(2)).sum::<f64>();
+            }
+        }
+        assert!(saved.last_voice_prob > 0.45, "voice should be recognized: {}", saved.last_voice_prob);
+        assert!(
+            voice_energy > noise_energy * 2.0,
+            "noise profile should preserve trained voice: voice={voice_energy:e} noise={noise_energy:e}"
+        );
+    }
+
+    #[test]
+    fn speech_preservation_fixture_across_noise_gate_strength_and_attack() {
+        // Deterministic regression fixture: across a sweep of per-band strength and
+        // learning-rate settings, steady broadband noise is attenuated while an
+        // enrolled voice is still recognized and passes at higher energy.
+        let (fft_len, hop) = (1024usize, 256usize);
+        let base_cfg = Config {
+            isolation: 1.0,
+            auto_level: false,
+            presence: false,
+            adaptive_noise_floor: true,
+            fft_len,
+            hop,
+            ..Config::default()
+        };
+        let voice_frames: Vec<f32> = (0..120 * hop + fft_len)
+            .map(|i| 0.2 * (2.0 * std::f32::consts::PI * 160.0 * i as f32 / 48000.0).sin())
+            .collect();
+        let mut out = vec![0.0f32; hop];
+        for &(strength, attack) in &[(0.5f32, 0.01f32), (0.9, 0.02), (0.9, 0.05), (1.0, 0.1)] {
+            let cfg = Config {
+                adaptive_noise_strength: strength,
+                adaptive_noise_attack: attack,
+                ..base_cfg.clone()
+            };
+            let mut proc = Processor::new(cfg, VoiceProfile::default());
+            let voice = sine(160.0, 48000, fft_len, 0.25);
+            for _ in 0..50 {
+                proc.learn_frame(&voice, 48000, true);
+            }
+            let mut noise_state = 0x51f1_5eed_u32;
+            let noise: Vec<f32> = (0..120 * hop + fft_len)
+                .map(|_| {
+                    noise_state = noise_state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    // ~12 dB below the fixture voice: realistic steady room noise.
+                    ((noise_state >> 8) as f32 / 16_777_216.0 - 0.5) * 0.12
+                })
+                .collect();
+            let mut noise_energy = 0.0f64;
+            for k in 0..120 {
+                proc.process_frame(&noise[k * hop..k * hop + fft_len], 48000, &mut out);
+                if k >= 100 {
+                    noise_energy += out.iter().map(|&x| (x as f64).powi(2)).sum::<f64>();
+                }
+            }
+            assert!(
+                proc.noise_snapshot().learned_bands > 0,
+                "strength={strength} attack={attack}: no noise bands learned"
+            );
+            let mut voice_energy = 0.0f64;
+            for k in 0..120 {
+                proc.process_frame(
+                    &voice_frames[k * hop..k * hop + fft_len],
+                    48000,
+                    &mut out,
+                );
+                if k >= 100 {
+                    voice_energy += out.iter().map(|&x| (x as f64).powi(2)).sum::<f64>();
+                }
+            }
+            assert!(
+                proc.last_voice_prob > 0.45,
+                "strength={strength} attack={attack}: voice not recognized (prob={})",
+                proc.last_voice_prob
+            );
+            assert!(
+                voice_energy > noise_energy * 1.5,
+                "strength={strength} attack={attack}: voice should stay clear of noise (voice={voice_energy:e} noise={noise_energy:e})"
+            );
+        }
     }
 }

@@ -26,11 +26,71 @@ pub fn vbs_script(command: &str) -> String {
     )
 }
 
+/// Extract the target executable from the generated launcher script's
+/// `shell.Run` command. Returns `None` if the script does not look like our
+/// wrapper or the command has no parseable executable path.
+fn vbs_script_target(existing: &str) -> Option<String> {
+    if !(existing.contains("WScript.Shell") && existing.contains("shell.Run")) {
+        return None;
+    }
+    let marker = "shell.Run \"";
+    let start = existing.find(marker)? + marker.len();
+    // Decode the VBScript string literal (`""` -> `"`) up to its closing quote.
+    let mut cmd = String::new();
+    let mut chars = existing[start..].chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '"' {
+            if chars.peek() == Some(&'"') {
+                chars.next();
+                cmd.push('"');
+                continue;
+            }
+            break;
+        }
+        cmd.push(c);
+    }
+    let cmd = cmd.trim_start();
+    if cmd.is_empty() {
+        return None;
+    }
+    if let Some(rest) = cmd.strip_prefix('"') {
+        // Unquote the Windows command-line quoted executable path.
+        let mut out = String::new();
+        let mut backslashes = 0usize;
+        for c in rest.chars() {
+            match c {
+                '\\' => backslashes += 1,
+                '"' => {
+                    if backslashes % 2 == 1 {
+                        out.push_str(&"\\".repeat(backslashes / 2));
+                        out.push('"');
+                        backslashes = 0;
+                    } else {
+                        out.push_str(&"\\".repeat(backslashes / 2));
+                        return Some(out);
+                    }
+                }
+                _ => {
+                    out.push_str(&"\\".repeat(backslashes));
+                    out.push(c);
+                    backslashes = 0;
+                }
+            }
+        }
+        None
+    } else {
+        Some(cmd.split_whitespace().next()?.to_string())
+    }
+}
+
 /// Decide whether an existing hidden launcher script needs to be regenerated.
 /// If it is already the expected script, or still points at the current
 /// executable (with possibly different saved flags), leave it untouched so a
 /// manual foreground run with one-off flags does not rewrite the logon command.
-/// Missing/empty scripts or scripts pointing at an old executable are refreshed.
+/// A script pointing at a different executable that still exists is also left
+/// alone so a one-off run of a downloaded/temp copy cannot hijack auto-start.
+/// Missing/empty scripts or scripts whose target executable no longer exists
+/// are refreshed.
 fn vbs_script_needs_heal(existing: &str, current_exe: &str, expected: &str) -> bool {
     if existing == expected {
         return false;
@@ -38,23 +98,96 @@ fn vbs_script_needs_heal(existing: &str, current_exe: &str, expected: &str) -> b
     if existing.trim().is_empty() {
         return true;
     }
-    let has_wrapper = existing.contains("WScript.Shell") && existing.contains("shell.Run");
-    !(has_wrapper && !current_exe.is_empty() && existing.contains(current_exe))
+    let Some(target) = vbs_script_target(existing) else {
+        return true;
+    };
+    if !current_exe.is_empty()
+        && (target.eq_ignore_ascii_case(current_exe)
+            || (!cfg!(windows) && target == current_exe))
+    {
+        return false;
+    }
+    !Path::new(&target).exists()
+}
+
+/// Options that consume the following command-line argument as their value.
+/// Used by launch-flag stripping so an option value that happens to look like
+/// `--daemon` or `--log-file` is preserved instead of dropped.
+const VALUE_OPTIONS: &[&str] = &[
+    "--mode",
+    "--input",
+    "--output",
+    "--gain-db",
+    "--target-dbfs",
+    "--isolation",
+    "--presence-strength",
+    "--spatial-itd-us",
+    "--token",
+    "--log-file",
+    "--limiter-dbfs",
+    "--latency-ms",
+    "--noise-gate-strength",
+    "--noise-gate-attack",
+    "--profile",
+    "--seconds",
+    "--sample-out",
+    "--as",
+    "--dir",
+];
+
+/// Remove launch-control flags from an argument list without touching option
+/// values (e.g. a path literally named `--daemon` passed to `--profile`).
+fn strip_launch_args(args: &[String], strip_autostart_flags: bool, strip_log_file: bool) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0usize;
+    let mut expect_value = false;
+    while i < args.len() {
+        let a = &args[i];
+        if expect_value {
+            out.push(a.clone());
+            expect_value = false;
+            i += 1;
+            continue;
+        }
+        if strip_log_file && a == "--log-file" {
+            // Skip the flag and its value (even if the value starts with `--`).
+            i += 2;
+            continue;
+        }
+        if strip_log_file && a.starts_with("--log-file=") {
+            i += 1;
+            continue;
+        }
+        if a == "--daemon" {
+            i += 1;
+            continue;
+        }
+        if strip_autostart_flags
+            && matches!(
+                a.as_str(),
+                "--install-autostart" | "--uninstall-autostart" | "--autostarted"
+            )
+        {
+            i += 1;
+            continue;
+        }
+        out.push(a.clone());
+        if VALUE_OPTIONS.contains(&a.as_str()) {
+            expect_value = true;
+        }
+        i += 1;
+    }
+    out
 }
 
 /// Executable plus forwarded arguments (excluding launch-control flags) used
 /// for the auto-start entry and display.
 fn launch_parts() -> Result<(PathBuf, String)> {
     let exe = std::env::current_exe().context("failed to locate current executable")?;
-    let mut args: Vec<String> = std::env::args()
-        .skip(1)
-        .filter(|a| {
-            !matches!(
-                a.as_str(),
-                "--daemon" | "--install-autostart" | "--uninstall-autostart" | "--autostarted"
-            )
-        })
-        .map(|a| quote_arg(&a))
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = strip_launch_args(&raw, true, false)
+        .iter()
+        .map(|a| quote_arg(a))
         .collect();
     // Always detach at logon so auto-start never leaves a console window or a
     // foreground process attached to the user's desktop. `--autostarted` lets
@@ -176,27 +309,13 @@ mod win_detach {
     pub fn spawn_detached(log_file: Option<&Path>) -> Result<u32> {
         let exe = std::env::current_exe()?;
         // Strip launch-control flags that are consumed here so the child does
-        // not re-detach or warn about --log-file.
+        // not re-detach or warn about --log-file. Option-aware so values that
+        // happen to look like flags (e.g. `--profile --daemon`) survive.
         let raw: Vec<String> = std::env::args().skip(1).collect();
-        let mut args = Vec::new();
-        let mut i = 0usize;
-        while i < raw.len() {
-            let a = &raw[i];
-            if a == "--daemon" {
-                i += 1;
-                continue;
-            }
-            if a == "--log-file" {
-                i += 2;
-                continue;
-            }
-            if a.starts_with("--log-file=") {
-                i += 1;
-                continue;
-            }
-            args.push(quote_arg(a));
-            i += 1;
-        }
+        let args: Vec<String> = super::strip_launch_args(&raw, false, true)
+            .iter()
+            .map(|a| quote_arg(a))
+            .collect();
         let mut cmdline = quote_arg(&exe.to_string_lossy());
         for a in &args {
             cmdline.push(' ');
@@ -552,5 +671,68 @@ mod tests {
         let old = vbs_script(r#""C:\Old\mu.exe" --daemon --autostarted"#);
         assert!(vbs_script_needs_heal(&old, exe, &expected));
         assert!(vbs_script_needs_heal("garbage", exe, &expected));
+
+        // A script pointing at another executable that still exists is left
+        // alone so a one-off run from a downloaded/temp copy cannot hijack the
+        // installed auto-start entry; once that target disappears it heals.
+        let dir = std::env::temp_dir().join(format!("mu_autostart_heal_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let other_exe = dir.join("other mu.exe");
+        let other = other_exe.to_string_lossy().into_owned();
+        std::fs::write(&other_exe, b"stub").unwrap();
+        let other_script = vbs_script(&format!("\"{}\" --daemon --autostarted", other));
+        assert!(!vbs_script_needs_heal(&other_script, exe, &expected));
+        std::fs::remove_file(&other_exe).unwrap();
+        assert!(vbs_script_needs_heal(&other_script, exe, &expected));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_arg_stripping_is_option_aware() {
+        let args: Vec<String> = [
+            "--profile",
+            "--daemon",
+            "--input",
+            "Steam Streaming Microphone",
+            "--daemon",
+            "--log-file",
+            "C:\\Temp\\mu.log",
+            "--log-file=other.log",
+            "--autostarted",
+            "--stats",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        // Detach strips only --daemon and --log-file forms; `--daemon` consumed
+        // as the value of `--profile` is preserved.
+        let detached = strip_launch_args(&args, false, true);
+        assert_eq!(
+            detached,
+            vec![
+                "--profile",
+                "--daemon",
+                "--input",
+                "Steam Streaming Microphone",
+                "--autostarted",
+                "--stats"
+            ]
+        );
+        // Auto-start also strips the autostart control flags and appends its own.
+        let logon = strip_launch_args(&args, true, false);
+        assert_eq!(
+            logon,
+            vec![
+                "--profile",
+                "--daemon",
+                "--input",
+                "Steam Streaming Microphone",
+                "--log-file",
+                "C:\\Temp\\mu.log",
+                "--log-file=other.log",
+                "--stats"
+            ]
+        );
     }
 }

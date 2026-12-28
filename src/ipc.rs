@@ -25,6 +25,8 @@ pub fn start_server(
     let listener = match TcpListener::bind(("127.0.0.1", IPC_PORT)) {
         Ok(l) => l,
         Err(e) => {
+            // Do not leave a stale token from a crashed/earlier run when IPC is unavailable.
+            let _ = std::fs::remove_file(&token_path);
             eprintln!("[Microphone Utilities] IPC disabled (port {} unavailable: {})", IPC_PORT, e);
             return Ok(None);
         }
@@ -33,16 +35,48 @@ pub fn start_server(
     let mut bytes = [0u8; 24];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
     let token: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
-    write_token_file(&token_path, &token)?;
+    if let Err(e) = write_token_file(&token_path, &token) {
+        let _ = std::fs::remove_file(&token_path);
+        return Err(e);
+    }
 
     listener.set_nonblocking(true).context("failed to set IPC listener non-blocking")?;
-    let handle = thread::Builder::new()
+    // Set the live flag *before* spawning the accept loop; otherwise the new
+    // thread can observe false and exit immediately, removing the token.
+    state.ipc_enabled.store(true, Ordering::SeqCst);
+    let spawn_state = state.clone();
+    let thread_token_path = token_path.clone();
+    let handle = match thread::Builder::new()
         .name("mu-ipc".into())
         .spawn(move || {
-            while state.running.load(Ordering::SeqCst) && state.ipc_enabled.load(Ordering::SeqCst) {
+            while spawn_state.running.load(Ordering::SeqCst)
+                && spawn_state.ipc_enabled.load(Ordering::SeqCst)
+            {
                 match listener.accept() {
                     Ok((s, _)) => {
-                        let _ = handle_connection(s, &state, &tx, &processor, &token);
+                        // Handle each connection on its own thread so a slow or
+                        // idle client (within the 2 s auth timeout) cannot stall
+                        // accept/quit/status traffic.
+                        let conn_state = spawn_state.clone();
+                        let conn_tx = tx.clone();
+                        let conn_processor = processor.clone();
+                        let conn_token = token.clone();
+                        if let Err(e) = thread::Builder::new()
+                            .name("mu-ipc-conn".into())
+                            .spawn(move || {
+                                if let Err(e) = handle_connection(
+                                    s,
+                                    &conn_state,
+                                    &conn_tx,
+                                    &conn_processor,
+                                    &conn_token,
+                                ) {
+                                    eprintln!("[Microphone Utilities] IPC connection error: {:#}", e);
+                                }
+                            })
+                        {
+                            eprintln!("[Microphone Utilities] failed to spawn IPC worker: {}", e);
+                        }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(50));
@@ -50,9 +84,16 @@ pub fn start_server(
                     Err(e) => eprintln!("[Microphone Utilities] IPC accept error: {}", e),
                 }
             }
-            let _ = std::fs::remove_file(&token_path);
+            let _ = std::fs::remove_file(&thread_token_path);
         })
-        .context("failed to spawn IPC thread")?;
+    {
+        Ok(h) => h,
+        Err(e) => {
+            state.ipc_enabled.store(false, Ordering::SeqCst);
+            let _ = std::fs::remove_file(&token_path);
+            return Err(e).context("failed to spawn IPC thread");
+        }
+    };
     Ok(Some(handle))
 }
 
@@ -116,11 +157,13 @@ fn handle_connection(
         return Ok(());
     }
     writeln!(out, "ok")?;
-    state.ipc_used.store(true, Ordering::SeqCst);
 
     let mut line = String::new();
     reader.read_line(&mut line)?;
     let cmd = line.trim().to_lowercase();
+    if !cmd.is_empty() {
+        state.ipc_used.store(true, Ordering::SeqCst);
+    }
 
     let response = if cmd == "status" || cmd == "stats" {
         let p = processor.lock();
@@ -175,18 +218,27 @@ pub fn send_command(args: &[String], token_path: &Path, token_override: Option<&
     let mut stream = TcpStream::connect(("127.0.0.1", IPC_PORT))
         .with_context(|| format!("could not connect to running Microphone Utilities on 127.0.0.1:{}", IPC_PORT))?;
     let _ = stream.set_read_timeout(Some(AUTH_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(AUTH_TIMEOUT));
     writeln!(stream, "auth {}", token)?;
     let mut response = String::new();
     let mut reader = BufReader::new(stream.try_clone()?);
-    reader.read_line(&mut response)?;
+    if reader.read_line(&mut response)? == 0 {
+        return Err(anyhow!("IPC server closed the connection during authentication"));
+    }
     if response.trim() != "ok" {
         return Err(anyhow!("IPC authentication failed: {}", response.trim()));
     }
-    writeln!(stream, "{}", args.join(" "))?;
+    let command = args.join(" ");
+    writeln!(stream, "{}", command)?;
     response.clear();
-    reader.read_line(&mut response)?;
-    print!("{}", response.trim_end());
-    println!();
+    if reader.read_line(&mut response)? == 0 {
+        return Err(anyhow!("IPC server closed the connection without a response"));
+    }
+    let line = response.trim();
+    if line.starts_with("unknown command") || line.starts_with("auth failed") {
+        return Err(anyhow!("IPC command '{}' failed: {}", command, line));
+    }
+    println!("{}", line);
     Ok(())
 }
 

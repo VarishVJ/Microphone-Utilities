@@ -7,12 +7,8 @@ Tracking board for **Microphone Utilities**. See [README.md](README.md) for usag
 ### Core audio quality
 - [ ] **Neural speaker isolation (optional `--ml` feature):** quantized ONNX speaker embedding (ECAPA/Silero-style) + small mask estimator via `ort`, with automatic fallback to the DSP path and a `--ml-model <path>` flag.
 - [ ] **Acoustic echo cancellation (AEC):** subtract speaker/loopback leakage when the user monitors themselves through speakers.
-- [ ] **Per-input-device noise profiles & speech-preservation fixtures:** optionally persist learned noise profiles per input device and add speech-preservation regression fixtures (per-band strength/attack plus reset/snapshot IPC controls now ship in v0.3).
-- [ ] **Transient suppression:** detect keyboard clicks, door slams, and desk taps via spectral flux and attenuate them without clipping speech.
 - [ ] **Dedicated VAD model:** optional Silero VAD for cleaner speech/noise decisions in reverberant rooms.
 - [ ] **WASAPI loopback negative reference:** capture TV/PC speaker output as an automatic `not-me` reference for the profile.
-- [ ] **True-peak lookahead limiter:** oversampled/inter-sample peak detection so extreme gain cannot clip after DAC reconstruction.
-- [ ] **Live stream recovery / device hot-swap:** re-open capture/playback when a device is unplugged or the default device changes, without restarting the process.
 
 ### Controls, UX & packaging
 - [ ] **GUI calibration wizard:** `egui` window showing live voice probability, pitch vs enrolled range, and one-click `me` / `not-me` labeling (the terminal HUD is already available).
@@ -25,9 +21,17 @@ Tracking board for **Microphone Utilities**. See [README.md](README.md) for usag
 ### Security, reliability & performance
 - [ ] **Benchmark harness with real speech fixtures:** recorded WAV corpus + latency, CPU, and signal-quality metrics (SI-SDR / PESQ / STOI).
 - [ ] **Windows named-pipe IPC with user DACL:** replace localhost TCP + token file with a per-user pipe, avoiding the fixed port entirely.
-- [ ] **Live FFT/hop and device switching:** restart/reconfigure the audio stream and processor automatically when `fft_len`/`hop` or device names change in `settings.toml` instead of waiting for the next process restart.
 
 ## Completed (implemented on top of the v0.1 baseline)
+
+### v0.4 features & reliability
+- [x] **Per-input-device noise profiles + speech-preservation fixtures:** learned adaptive noise-floor snapshots persist in `noise_profiles.toml` keyed by the configured input selector (`<default>` when unset), restore on startup, save periodically (~60 s) and on exit, save-old/load-or-reset on live device switch, and are cleared by `noise-reset`; regression tests cover store round-trip/sanitization, noise-state export/import, trained-voice preservation over a saved noise profile, and a strength/attack sweep speech-preservation fixture.
+- [x] **Transient suppression:** per-frame spectral-flux click/tap detection with instant attack and smooth release, enabled by default via `transient_suppression` / `--transient-suppression` / `--no-transient-suppression`; transient frames are excluded from noise learning.
+- [x] **True-peak lookahead limiter:** 4× Catmull-Rom inter-sample peak detection and smoothed per-hop gain reduction after the soft-knee ceiling, enabled by default via `true_peak_limiter` / `--true-peak-limiter` / `--no-true-peak-limiter`; stereo widener output is ceiling-limited.
+- [x] **Live stream recovery / device hot-swap:** audio supervisor reopens capture/playback streams with interruptible exponential backoff (250 ms..5 s) on stream errors or unplug; stream error callbacks request a restart instead of exiting the process.
+- [x] **Live FFT/hop and device switching:** live `settings.toml` edits to `fft_len`/`hop` or `input`/`output` queue a pending config and reopen streams automatically via `Processor::reconfigure` (FFT plans/windows/COLA/buffers rebuilt, noise/profile preserved), swapping per-device noise profiles on input change; scalar DSP edits still apply immediately.
+- [x] **Audit fixes:** partial capture-frame carry across callbacks, `Resampler` zero-rate guard, `AudioRing` timestamp/underrun fixes, `SpatialWidener` raw dual-mono at width 0, atomic write unique temp+fsync+retries with no direct-write fallback, settings device trimming, state-lock in `load_or_init`, empty feature-list rejection, recommendation day clamping, Windows `raw_arg` URL launch, IPC stale-token cleanup/worker threads/timeouts/usage gating, option-aware autostart arg stripping and VBS target-aware self-heal, setup uninstaller `%` escaping/cleanup retries, packager semver/footer/stream fixes, profile pitch-metadata repair and WAV sample-rate checks, batch usage mark only on success.
+- [x] **Tests:** 58 total (55 main + 3 setup stub).
 
 ### v0.3 features & packaging
 - [x] **Adaptive noise-floor tuning & reset/snapshot controls:** `adaptive_noise_strength` (0..1, default 0.9) and `adaptive_noise_attack` (0.001..0.25, default 0.02) in `settings.toml`, `--noise-gate-strength` / `--noise-gate-attack` CLI overrides, IPC `noise-status`/`noise-snapshot` telemetry (learned bands, mean gate, noise EMA), and `noise-reset` to clear learned bands and reopen band gates without resetting stream/OLA state.
@@ -79,7 +83,7 @@ Tracking board for **Microphone Utilities**. See [README.md](README.md) for usag
 - [x] `ControlMsg` channel drained on a dedicated thread in both background and tray modes.
 - [x] Unified feature extraction (`Processor::learn_frame`) for live, enrollment, offline labeling, and offline processing.
 - [x] Tray migrated to `ApplicationHandler` / `run_app`.
-- [x] Unit test suite (now **46 tests**: 43 main + 3 `mu-setup` stub across pitch, scratch parity, feature extraction, profile scoring/corruption/schema handling and v2 checksums, unity gain across frame geometries, limiter, raw RMS, AGC disable reset, isolation gate, per-band adaptive floor strength/attack/reset, batch output path non-overwrite, resamplers, monotonic spatial widening/zero-ITD delay/live ITD, drift servo, offline WAV length/tail, 8-bit/16-bit/float WAV, config sanitize/FFT-hop validation, IPC parsing/token, argument/VBS quoting and autostart self-heal detection, single-instance mutex, feature catalog/install/uninstall/gates/recommendations, usage-tracker merge under concurrent CLI writes, Feature Manager HTTP actions, and setup payload parsing/CRC/flags/uninstaller generation).
+- [x] Unit test suite (now **58 tests**: 55 main + 3 `mu-setup` stub across pitch, scratch parity, feature extraction, profile scoring/corruption/schema handling and v2 checksums, unity gain across frame geometries, limiter, true-peak limiting, transient suppression preservation, raw RMS, AGC disable reset, isolation gate, per-band adaptive floor strength/attack/reset, noise-profile state round-trip and device store, reconfigure/stream-reset preservation, speech-preservation fixture sweeps, batch output path non-overwrite, resamplers, monotonic spatial widening/zero-ITD delay/live ITD, capture partial-channel carry, drift servo, offline WAV length/tail, 8-bit/16-bit/float WAV, config sanitize/FFT-hop validation, IPC parsing/token, option-aware argument/VBS quoting and autostart self-heal detection, single-instance mutex, feature catalog/install/uninstall/gates/recommendations, usage-tracker merge under concurrent CLI writes, Feature Manager HTTP actions, and setup payload parsing/CRC/flags/uninstaller generation).
 
 ---
 

@@ -107,23 +107,6 @@ impl VoiceProfile {
                 path.display()
             ));
         }
-        // Repair legacy/partial pitch metadata rather than letting NaN or an
-        // inverted range leak into the out-of-range pitch gate.
-        if p.me_pitch_n > 0
-            && (!p.me_pitch_mean.is_finite() || !p.me_pitch_m2.is_finite() || p.me_pitch_m2 < 0.0)
-        {
-            p.me_pitch_mean = 0.0;
-            p.me_pitch_m2 = 0.0;
-            p.me_pitch_n = 0;
-        }
-        if !p.me_pitch_min.is_finite()
-            || !p.me_pitch_max.is_finite()
-            || p.me_pitch_min <= 0.0
-            || p.me_pitch_max <= p.me_pitch_min
-        {
-            p.me_pitch_min = 85.0;
-            p.me_pitch_max = 320.0;
-        }
         if legacy {
             // Version 0/1 profiles predate the embedded checksum and bin-layout
             // marker; accept them only with the v1 64-bin layout and migrate in memory.
@@ -135,6 +118,7 @@ impl VoiceProfile {
                     FEATURE_BINS
                 ));
             }
+            repair_pitch_metadata(&mut p);
             p.version = PROFILE_VERSION;
             p.feature_bins = FEATURE_BINS as u32;
             p.checksum = p.compute_checksum();
@@ -155,6 +139,9 @@ impl VoiceProfile {
                     PROFILE_VERSION
                 ));
             }
+            // Verify the checksum over the raw parsed fields first; repairing
+            // pitch metadata must not turn a valid but slightly out-of-range
+            // stored value into a checksum mismatch.
             let expected = p.compute_checksum();
             if !p.checksum.eq_ignore_ascii_case(&expected) {
                 return Err(anyhow!(
@@ -164,6 +151,7 @@ impl VoiceProfile {
                     expected
                 ));
             }
+            repair_pitch_metadata(&mut p);
             Ok(p)
         }
     }
@@ -292,7 +280,7 @@ impl VoiceProfile {
                     let delta = p - self.me_pitch_mean;
                     self.me_pitch_mean += delta / self.me_pitch_n as f32;
                     let delta2 = p - self.me_pitch_mean;
-                    self.me_pitch_m2 += delta * delta2;
+                    self.me_pitch_m2 = (self.me_pitch_m2 + delta * delta2).max(0.0);
                 }
             }
         }
@@ -375,6 +363,13 @@ pub fn read_wav_mono(path: &Path) -> Result<(Vec<f32>, u32)> {
     let spec = reader.spec();
     let channels = spec.channels.max(1) as usize;
     let sample_rate = spec.sample_rate;
+    if sample_rate == 0 || sample_rate > 768_000 {
+        return Err(anyhow!(
+            "WAV {} has an invalid sample rate ({} Hz)",
+            path.display(),
+            sample_rate
+        ));
+    }
     let mut samples: Vec<f32> = Vec::new();
     match spec.sample_format {
         hound::SampleFormat::Float => {
@@ -425,6 +420,26 @@ pub fn write_wav_mono(path: &Path, sample_rate: u32, samples: &[f32]) -> Result<
     }
     writer.finalize()?;
     Ok(())
+}
+
+/// Repair legacy/partial pitch metadata rather than letting NaN or an inverted
+/// range leak into the out-of-range pitch gate.
+fn repair_pitch_metadata(p: &mut VoiceProfile) {
+    if p.me_pitch_n > 0
+        && (!p.me_pitch_mean.is_finite() || !p.me_pitch_m2.is_finite() || p.me_pitch_m2 < 0.0)
+    {
+        p.me_pitch_mean = 0.0;
+        p.me_pitch_m2 = 0.0;
+        p.me_pitch_n = 0;
+    }
+    if !p.me_pitch_min.is_finite()
+        || !p.me_pitch_max.is_finite()
+        || p.me_pitch_min <= 0.0
+        || p.me_pitch_max <= p.me_pitch_min
+    {
+        p.me_pitch_min = 85.0;
+        p.me_pitch_max = 320.0;
+    }
 }
 
 fn sigmoid(x: f32) -> f32 {

@@ -89,10 +89,11 @@ fn open_url(url: &str) -> bool {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let quoted = format!("\"{}\"", url);
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", &quoted])
-            .creation_flags(CREATE_NO_WINDOW)
+        // Launch via cmd's raw argument string so the URL's `?`/`&` query
+        // characters are not re-parsed or stripped by intermediate quoting.
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.raw_arg(format!("/C start \"\" \"{}\"", url.replace('"', "%22")));
+        cmd.creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map(|_| true)
             .unwrap_or(false)
@@ -401,6 +402,9 @@ fn dispatch_action(
         }
         "set_installed" => {
             let ids = parse_id_list(form.get("features").map(String::as_str).unwrap_or(""));
+            if ids.is_empty() {
+                return Err(anyhow!("no features selected"));
+            }
             features::set_installed_features(profile_path, &ids, now)
         }
         "recommendations" => {

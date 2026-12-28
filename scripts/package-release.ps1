@@ -13,6 +13,10 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+if ($Version -notmatch '^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$') {
+    throw "Invalid -Version '$Version': expected semantic version like 0.4.0"
+}
+
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {
     $OutputDir = Join-Path $env:TEMP "opencode\mu_release_v$Version"
 }
@@ -91,34 +95,45 @@ $entries = @(
     @{ Name = "LICENSE"; Bytes = [System.IO.File]::ReadAllBytes($license) }
 )
 $bundleStream = New-Object System.IO.MemoryStream
-$bw = New-Object System.IO.BinaryWriter($bundleStream)
-$bw.Write([System.Text.Encoding]::ASCII.GetBytes("MUPK0001"))
-$bw.Write([uint32]$entries.Count)
-foreach ($e in $entries) {
-    $nameBytes = [System.Text.Encoding]::UTF8.GetBytes($e.Name)
-    $bw.Write([uint32]$nameBytes.Length)
-    $bw.Write($nameBytes)
-    $bw.Write([uint64]$e.Bytes.Length)
-    $bw.Write($e.Bytes)
+$bw = $null
+try {
+    $bw = New-Object System.IO.BinaryWriter($bundleStream)
+    $bw.Write([System.Text.Encoding]::ASCII.GetBytes("MUPK0001"))
+    $bw.Write([uint32]$entries.Count)
+    foreach ($e in $entries) {
+        $nameBytes = [System.Text.Encoding]::UTF8.GetBytes($e.Name)
+        $bw.Write([uint32]$nameBytes.Length)
+        $bw.Write($nameBytes)
+        $bw.Write([uint64]$e.Bytes.Length)
+        $bw.Write($e.Bytes)
+    }
+    $bw.Flush()
+    $bundle = $bundleStream.ToArray()
+} finally {
+    if ($null -ne $bw) { $bw.Dispose() }
+    $bundleStream.Dispose()
 }
-$bw.Flush()
-$bundle = $bundleStream.ToArray()
-$bw.Dispose()
-$bundleStream.Dispose()
 $crc = [MuSetupCrc32]::Compute($bundle)
 
+$stubBytes = [System.IO.File]::ReadAllBytes($SetupStub)
+if ($stubBytes.Length -ge 24 -and [System.Text.Encoding]::ASCII.GetString($stubBytes, $stubBytes.Length - 8, 8) -eq "MUSETUP1") {
+    throw "Setup stub '$SetupStub' already ends with a payload footer; pass the compiled stub, not a packaged setup EXE"
+}
 $setupExe = Join-Path $OutputDir "microphone-utilities-v$Version-windows-x64-setup.exe"
 $setupStream = [System.IO.File]::Create($setupExe)
 try {
-    $stubBytes = [System.IO.File]::ReadAllBytes($SetupStub)
     $setupStream.Write($stubBytes, 0, $stubBytes.Length)
     $setupStream.Write($bundle, 0, $bundle.Length)
-    $fw = New-Object System.IO.BinaryWriter($setupStream)
-    $fw.Write([uint64]$bundle.Length)
-    $fw.Write([uint32]$crc)
-    $fw.Write([uint32]0)
-    $fw.Write([System.Text.Encoding]::ASCII.GetBytes("MUSETUP1"))
-    $fw.Flush()
+    $fw = New-Object System.IO.BinaryWriter($setupStream, [System.Text.Encoding]::ASCII, $true)
+    try {
+        $fw.Write([uint64]$bundle.Length)
+        $fw.Write([uint32]$crc)
+        $fw.Write([uint32]0)
+        $fw.Write([System.Text.Encoding]::ASCII.GetBytes("MUSETUP1"))
+        $fw.Flush()
+    } finally {
+        $fw.Dispose()
+    }
 } finally {
     $setupStream.Dispose()
 }
