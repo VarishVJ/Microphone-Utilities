@@ -369,30 +369,56 @@ impl Resampler {
 /// Sub-millisecond interaural time difference + complementary level difference
 /// for a "talking directly to you" stereo image from a mono source.
 /// L + R stays close to 2*s, preserving mono compatibility.
+///
+/// Uses a fixed circular delay line (no allocation on the audio thread) and
+/// linear fractional-delay interpolation. The ITD can be updated live when the
+/// configuration hot-reloads.
 pub struct SpatialWidener {
-    delay: VecDeque<f32>,
-    itd_frac: f32,
+    buffer: Vec<f32>,
+    write_pos: usize,
+    sample_rate: u32,
+    delay_samples: f32,
 }
 
 impl SpatialWidener {
+    const MAX_DELAY_SAMPLES: usize = 64;
+
     pub fn new(sample_rate: u32, itd_us: f32) -> Self {
-        let total = (itd_us.max(0.0) * sample_rate as f32 / 1_000_000.0).min(8.0);
-        let itd_int = total.floor() as usize;
-        let delay = VecDeque::from(vec![0.0f32; itd_int + 1]);
-        Self { delay, itd_frac: total - itd_int as f32 }
+        let mut s = Self {
+            buffer: vec![0.0f32; Self::MAX_DELAY_SAMPLES],
+            write_pos: 0,
+            sample_rate,
+            delay_samples: 0.0,
+        };
+        s.set_itd_us(itd_us);
+        s
+    }
+
+    /// Update the fractional delay without reallocating (safe from callbacks).
+    pub fn set_itd_us(&mut self, itd_us: f32) {
+        let max_delay = (Self::MAX_DELAY_SAMPLES - 3) as f32;
+        let samples = itd_us.clamp(0.0, 60.0) * self.sample_rate as f32 / 1_000_000.0;
+        self.delay_samples = samples.clamp(0.0, max_delay);
     }
 
     pub fn process(&mut self, s: f32, width: f32, out_l: &mut f32, out_r: &mut f32) {
-        let delayed = self.delay.pop_front().unwrap_or(0.0);
-        self.delay.push_back(s);
-        let r_delayed = delayed + (s - delayed) * self.itd_frac;
+        let len = self.buffer.len();
+        self.buffer[self.write_pos] = s;
+        let d = self.delay_samples;
+        let i0 = d.floor() as usize;
+        let frac = d - i0 as f32;
+        let newer = self.buffer[(self.write_pos + len - (i0 % len)) % len];
+        let older = self.buffer[(self.write_pos + len - ((i0 + 1) % len)) % len];
+        let delayed = newer + (older - newer) * frac;
+        self.write_pos = (self.write_pos + 1) % len;
         let w = (width * 0.18).clamp(0.0, 0.25);
         *out_l = (s * (1.0 + w)).clamp(-1.0, 1.0);
-        *out_r = (r_delayed * (1.0 - w)).clamp(-1.0, 1.0);
+        *out_r = (delayed * (1.0 - w)).clamp(-1.0, 1.0);
     }
 
     pub fn reset(&mut self) {
-        for v in &mut self.delay { *v = 0.0; }
+        self.buffer.fill(0.0);
+        self.write_pos = 0;
     }
 }
 
@@ -405,32 +431,50 @@ pub fn process_wav(
 ) -> Result<()> {
     let (mono, in_rate) = read_wav_mono(in_path)?;
     const WORK_RATE: u32 = 48000;
-    let mut to_work = Resampler::new(in_rate, WORK_RATE);
-    let mut work = Vec::with_capacity(mono.len());
-    to_work.push(&mono, &mut work);
-    if work.len() < 1024 {
-        return Err(anyhow!("input WAV is too short"));
-    }
-
     let mut proc = Processor::new(config, profile.clone());
     let fft_len = proc.fft_len();
     let hop = proc.hop();
+    if mono.len() < fft_len {
+        return Err(anyhow!(
+            "input WAV is too short ({} samples; need at least {} at {} Hz)",
+            mono.len(),
+            fft_len,
+            in_rate
+        ));
+    }
+
+    // Resample to the 48 kHz working rate, padding with silence so the resampler's
+    // lookahead flushes the final samples instead of truncating the tail.
+    let pad = [0.0f32; SINC_TAPS];
+    let mut to_work = Resampler::new(in_rate, WORK_RATE);
+    let expected_work =
+        ((mono.len() as f64) * (WORK_RATE as f64) / (in_rate as f64)).round() as usize;
+    let mut work = Vec::with_capacity(expected_work + SINC_TAPS);
+    to_work.push(&mono, &mut work);
+    to_work.push(&pad, &mut work);
+    work.truncate(expected_work);
+
     let mut input = vec![0.0f32; fft_len];
     let mut out_hop = vec![0.0f32; hop];
-    let mut processed: Vec<f32> = Vec::with_capacity(work.len() + fft_len);
+    let mut processed: Vec<f32> = Vec::with_capacity(work.len() + hop);
 
+    // Zero-pad the final partial frame so the whole input tail is processed.
     let mut i = 0usize;
-    while i + fft_len <= work.len() {
-        input.copy_from_slice(&work[i..i + fft_len]);
+    while i < work.len() {
+        let n = (work.len() - i).min(fft_len);
+        input[..n].copy_from_slice(&work[i..i + n]);
+        input[n..].fill(0.0);
         proc.process_frame(&input, WORK_RATE, &mut out_hop);
         processed.extend_from_slice(&out_hop);
         i += hop;
     }
-    processed.resize(work.len(), 0.0);
+    processed.truncate(work.len());
+
     let mut back = Resampler::new(WORK_RATE, in_rate);
-    let mut output = Vec::with_capacity(mono.len());
+    let mut output = Vec::with_capacity(mono.len() + SINC_TAPS);
     back.push(&processed, &mut output);
-    output.resize(mono.len(), 0.0);
+    back.push(&pad, &mut output);
+    output.truncate(mono.len());
     write_wav_mono(out_path, in_rate, &output)?;
 
     println!(
@@ -454,8 +498,9 @@ struct AudioRing {
 }
 
 impl AudioRing {
-    fn new(channels: usize) -> Self {
-        let max_frames = 48000 * 2; // 2 s ceiling
+    fn new(channels: usize, sample_rate: u32) -> Self {
+        // 2 s ceiling at the output device's actual sample rate.
+        let max_frames = (sample_rate as usize).saturating_mul(2).max(4800);
         let mut stamps = VecDeque::with_capacity(256);
         stamps.push_back((0, Instant::now()));
         Self {
@@ -563,7 +608,7 @@ pub fn run_live(cli: Cli, cfg: Config, processor: Arc<Mutex<Processor>>, state: 
     }
     eprintln!("[Microphone Utilities] Tip: set --output to a virtual cable (e.g. 'CABLE Input' / VB-CABLE) and select that cable as your mic in apps.");
 
-    let ring = Arc::new(Mutex::new(AudioRing::new(out_channels)));
+    let ring = Arc::new(Mutex::new(AudioRing::new(out_channels, out_rate)));
     let ring_in = ring.clone();
     let ring_out = ring.clone();
 
@@ -820,6 +865,8 @@ fn push_processed_to_rb(
         (false, 0.0, 0.0)
     } else {
         let p = proc.lock();
+        // Reflect settings hot-reloads of the spatial ITD without reallocating.
+        spatial.set_itd_us(p.config.spatial_itd_us);
         (p.config.presence, p.config.presence_strength, p.last_voice_prob)
     };
 
@@ -915,6 +962,60 @@ mod tests {
             out.len()
         };
         assert!(produce(4800) < produce(1200), "expected fuller buffer to produce fewer frames");
+    }
+
+    #[test]
+    fn spatial_widener_zero_itd_has_no_sample_delay() {
+        let mut sp = SpatialWidener::new(48000, 0.0);
+        for i in 0..64 {
+            let s = (i as f32 / 64.0) - 0.5;
+            let (mut l, mut r) = (0.0, 0.0);
+            sp.process(s, 0.0, &mut l, &mut r);
+            assert!((l - s).abs() < 1e-6, "L sample {i}: {l} vs {s}");
+            assert!((r - s).abs() < 1e-6, "R sample {i}: {r} vs {s}");
+        }
+        // Live ITD updates take effect without rebuilding the widener.
+        sp.set_itd_us(60.0);
+        let mut r_last = 0.0;
+        for _ in 0..16 {
+            let (mut l, mut r) = (0.0, 0.0);
+            sp.process(1.0, 0.0, &mut l, &mut r);
+            r_last = r;
+        }
+        assert!(r_last > 0.999, "expected full sample delay to pass unity signal, got {r_last}");
+    }
+
+    #[test]
+    fn process_wav_preserves_length_and_tail_samples() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let in_path = dir.join(format!("mu_process_wav_in_{pid}.wav"));
+        let out_path = dir.join(format!("mu_process_wav_out_{pid}.wav"));
+        let rate = 48000u32;
+        let n = rate as usize / 2;
+        let input: Vec<f32> = (0..n)
+            .map(|i| 0.2 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / rate as f32).sin())
+            .collect();
+        write_wav_mono(&in_path, rate, &input).unwrap();
+        let cfg = Config {
+            isolation: 0.0,
+            auto_level: false,
+            presence: false,
+            gain_db: 0.0,
+            adaptive_noise_floor: false,
+            fft_len: 512,
+            hop: 128,
+            ..Config::default()
+        };
+        process_wav(&in_path, &out_path, &VoiceProfile::default(), cfg).unwrap();
+        let (output, out_rate) = read_wav_mono(&out_path).unwrap();
+        let _ = std::fs::remove_file(&in_path);
+        let _ = std::fs::remove_file(&out_path);
+        assert_eq!(out_rate, rate);
+        assert_eq!(output.len(), input.len(), "offline processing must not truncate output");
+        let tail: Vec<f32> = output[output.len() - 4800..].to_vec();
+        let rms = (tail.iter().map(|x| x * x).sum::<f32>() / tail.len() as f32).sqrt();
+        assert!(rms > 0.1, "tail was truncated or silent: tail RMS {rms:.4}");
     }
 
     #[test]

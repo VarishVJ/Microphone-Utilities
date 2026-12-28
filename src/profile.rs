@@ -4,6 +4,11 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub const FEATURE_BINS: usize = 64; // mel-like log-spaced bins over voice range
+pub const PROFILE_VERSION: u32 = 1;
+
+fn default_profile_version() -> u32 {
+    PROFILE_VERSION
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoiceProfile {
@@ -22,7 +27,8 @@ pub struct VoiceProfile {
     pub me_pitch_mean: f32,
     pub me_pitch_m2: f32,
     pub me_pitch_n: u64,
-    /// Schema/version marker.
+    /// Schema/version marker. Missing/legacy version 0 is migrated to 1.
+    #[serde(default = "default_profile_version")]
     pub version: u32,
 }
 
@@ -38,7 +44,7 @@ impl Default for VoiceProfile {
             me_pitch_mean: 0.0,
             me_pitch_m2: 0.0,
             me_pitch_n: 0,
-            version: 1,
+            version: PROFILE_VERSION,
         }
     }
 }
@@ -64,6 +70,18 @@ impl VoiceProfile {
     fn from_toml(text: &str, path: &Path) -> Result<Self> {
         let mut p: Self = toml::from_str(text)
             .with_context(|| format!("failed to parse profile {}", path.display()))?;
+        if p.version > PROFILE_VERSION {
+            return Err(anyhow!(
+                "profile {} uses schema version {}, but this build only supports up to version {}; upgrade Microphone Utilities or export the profile from the newer build",
+                path.display(),
+                p.version,
+                PROFILE_VERSION
+            ));
+        }
+        if p.version == 0 {
+            // Legacy profiles written before the version marker default to v1.
+            p.version = PROFILE_VERSION;
+        }
         if p.me_mean.len() != FEATURE_BINS || p.not_me_mean.len() != FEATURE_BINS {
             return Err(anyhow!(
                 "profile {} has invalid feature vector size (me={}, not_me={}, expected {})",
@@ -102,6 +120,34 @@ impl VoiceProfile {
     pub fn save(&self, path: &Path) -> Result<()> {
         let text = toml::to_string_pretty(self).context("failed to serialize profile")?;
         crate::config::write_atomic(path, &text)
+    }
+
+    /// Write a validated copy of this profile for backup/transfer.
+    pub fn export_to(&self, path: &Path) -> Result<()> {
+        let text = toml::to_string_pretty(self).context("failed to serialize profile")?;
+        crate::config::write_atomic(path, &text)
+    }
+
+    /// Copy an existing profile to `<path>.bak` before overwriting it.
+    /// Returns the backup path when a file existed.
+    pub fn backup_existing(path: &Path) -> Result<Option<std::path::PathBuf>> {
+        match std::fs::metadata(path) {
+            Ok(_) => {
+                let mut old = path.as_os_str().to_os_string();
+                old.push(".bak");
+                let backup = std::path::PathBuf::from(old);
+                std::fs::copy(path, &backup).with_context(|| {
+                    format!(
+                        "failed to back up profile {} to {}",
+                        path.display(),
+                        backup.display()
+                    )
+                })?;
+                Ok(Some(backup))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("failed to inspect profile {}", path.display())),
+        }
     }
 
     pub fn is_trained(&self) -> bool {
@@ -368,21 +414,46 @@ fn normalize_vec(v: &mut [f32]) {
 }
 
 /// Simple autocorrelation pitch detector. Returns Hz if confident.
+/// Allocates scratch buffers; use `detect_pitch_with_scratch` on the audio thread.
+#[cfg(test)]
 pub fn detect_pitch(frame: &[f32], sample_rate: u32) -> Option<f32> {
+    let max_lag = ((sample_rate as f32 / 60.0) as usize).min(frame.len().saturating_sub(2));
+    let mut scratch = vec![0.0f32; frame.len()];
+    let mut correlations = vec![0.0f32; max_lag + 1];
+    detect_pitch_with_scratch(frame, sample_rate, &mut scratch, &mut correlations)
+}
+
+/// Allocation-free pitch detector backing the live DSP path. `buf` must be at
+/// least `frame.len()` long and `correlations` at least the 60 Hz lag + 1.
+pub fn detect_pitch_with_scratch(
+    frame: &[f32],
+    sample_rate: u32,
+    buf: &mut [f32],
+    correlations: &mut [f32],
+) -> Option<f32> {
     let n = frame.len();
-    if n < 256 { return None; }
+    if n < 256 || buf.len() < n {
+        return None;
+    }
     // Remove DC. A rectangular window keeps the autocorrelation peak unbiased at low
     // fundamental frequencies where only a few periods fit in the frame.
     let mean: f32 = frame.iter().sum::<f32>() / n as f32;
-    let buf: Vec<f32> = frame.iter().map(|s| s - mean).collect();
-    let energy: f32 = buf.iter().map(|s| s * s).sum();
-    if energy < 1e-6 { return None; }
+    let mut energy = 0.0f32;
+    for (dst, &s) in buf[..n].iter_mut().zip(frame.iter()) {
+        let v = s - mean;
+        *dst = v;
+        energy += v * v;
+    }
+    if energy < 1e-6 {
+        return None;
+    }
 
     let min_lag = (sample_rate as f32 / 500.0) as usize; // 500 Hz max
     let max_lag = ((sample_rate as f32 / 60.0) as usize).min(n - 2); // 60 Hz min
-    if min_lag >= max_lag { return None; }
+    if min_lag >= max_lag || correlations.len() <= max_lag {
+        return None;
+    }
 
-    let mut correlations = vec![0.0f32; max_lag + 1];
     let mut best_lag = 0usize;
     let mut best_corr = 0.0f32;
     // Energy-normalized autocorrelation
@@ -533,7 +604,37 @@ mod tests {
         std::fs::write(&nan, toml::to_string(&bad).unwrap()).unwrap();
         assert!(VoiceProfile::load_or_default(&nan).is_err());
 
+        // Future schema versions are rejected instead of being silently reset.
+        let future = dir.join("future.toml");
+        let mut newer = VoiceProfile::default();
+        newer.version = PROFILE_VERSION + 1;
+        std::fs::write(&future, toml::to_string(&newer).unwrap()).unwrap();
+        let err = VoiceProfile::load(&future).unwrap_err().to_string();
+        assert!(err.contains("schema version"), "unexpected error: {err}");
+
+        // A legacy profile without the version marker is migrated to v1.
+        let legacy = dir.join("legacy.toml");
+        let text = toml::to_string(&VoiceProfile::default())
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("version ="))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&legacy, text).unwrap();
+        let loaded = VoiceProfile::load(&legacy).unwrap();
+        assert_eq!(loaded.version, PROFILE_VERSION);
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pitch_scratch_path_matches_allocating_wrapper() {
+        let frame = sine(180.0, 48000, 1024, 0.3);
+        let expected = detect_pitch(&frame, 48000).expect("pitch");
+        let mut buf = vec![0.0f32; frame.len()];
+        let mut corr = vec![0.0f32; 1024];
+        let got = detect_pitch_with_scratch(&frame, 48000, &mut buf, &mut corr).expect("pitch");
+        assert_eq!(expected, got);
     }
 
     #[test]

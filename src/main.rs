@@ -107,6 +107,18 @@ pub struct Cli {
     #[arg(long, global = true, allow_hyphen_values = true)]
     pub limiter_dbfs: Option<f32>,
 
+    /// DSP latency preset: ultra (256/64, ~4 ms lookahead, highest CPU), low (512/128, ~8 ms), normal (1024/256, ~16 ms).
+    #[arg(long, global = true, value_enum, value_name = "PRESET")]
+    pub latency_ms: Option<LatencyPreset>,
+
+    /// Force the per-band adaptive noise floor on, overriding settings.toml.
+    #[arg(long, global = true, conflicts_with = "no_adaptive_noise")]
+    pub adaptive_noise: bool,
+
+    /// Disable the per-band adaptive noise floor.
+    #[arg(long, global = true)]
+    pub no_adaptive_noise: bool,
+
     /// Print detailed DSP/CPU telemetry every second instead of every 5 seconds.
     #[arg(long, global = true)]
     pub stats: bool,
@@ -129,6 +141,26 @@ pub enum RunMode {
     Background,
     /// Run with a system tray icon for quick controls (requires --features tray).
     Tray,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+pub enum LatencyPreset {
+    /// 512-sample FFT / 128-sample hop (~8 ms algorithmic lookahead).
+    Low,
+    /// 1024-sample FFT / 256-sample hop (~16 ms algorithmic lookahead, default).
+    Normal,
+    /// 256-sample FFT / 64-sample hop (~4 ms algorithmic lookahead, highest CPU, coarsest spectrum).
+    Ultra,
+}
+
+impl LatencyPreset {
+    pub fn dims(self) -> (usize, usize) {
+        match self {
+            LatencyPreset::Low => (512, 128),
+            LatencyPreset::Normal => (1024, 256),
+            LatencyPreset::Ultra => (256, 64),
+        }
+    }
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -154,6 +186,11 @@ pub enum Command {
     },
     /// Show current profile info.
     ProfileInfo,
+    /// Backup/transfer/reset the voice profile.
+    Profile {
+        #[command(subcommand)]
+        action: ProfileAction,
+    },
     /// Show resolved settings (settings.toml + CLI overrides).
     Settings,
     /// Send a live control command to a running instance over localhost IPC.
@@ -243,6 +280,22 @@ pub enum FeaturesAction {
         #[arg(long)]
         no_open: bool,
     },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum ProfileAction {
+    /// Export the current voice profile to a TOML file.
+    Export {
+        /// Destination file to write.
+        file: PathBuf,
+    },
+    /// Import a previously exported voice profile (the existing profile is backed up first).
+    Import {
+        /// Source profile TOML file to import.
+        file: PathBuf,
+    },
+    /// Reset to an untrained profile (the existing profile is backed up first).
+    Reset,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
@@ -384,6 +437,60 @@ fn main() -> Result<()> {
             let profile = VoiceProfile::load_or_default(&profile_path)?;
             println!("{}", profile.summary(&profile_path));
         }
+        Command::Profile { action } => match action {
+            ProfileAction::Export { file } => {
+                if !profile_path.exists() {
+                    anyhow::bail!(
+                        "no voice profile found at {}; enroll or import one first",
+                        profile_path.display()
+                    );
+                }
+                let profile = VoiceProfile::load(&profile_path)?;
+                profile.export_to(&file)?;
+                println!(
+                    "Exported voice profile ({} me frames, {} not-me frames) to {}",
+                    profile.me_count,
+                    profile.not_me_count,
+                    file.display()
+                );
+            }
+            ProfileAction::Import { file } => {
+                features::require_installed(&profile_path, "voice-isolation")?;
+                let _instance = acquire_profile_writer()?;
+                let imported = VoiceProfile::load(&file)
+                    .with_context(|| format!("failed to read profile to import from {}", file.display()))?;
+                let same = match (std::fs::canonicalize(&file), std::fs::canonicalize(&profile_path)) {
+                    (Ok(a), Ok(b)) => a == b,
+                    _ => file == profile_path,
+                };
+                if same {
+                    anyhow::bail!("source and destination profile are the same file: {}", file.display());
+                }
+                let backup = VoiceProfile::backup_existing(&profile_path)?;
+                imported.save(&profile_path)?;
+                features::mark_features_used(&profile_path, &["voice-isolation"], now)?;
+                println!(
+                    "Imported voice profile ({} me frames, {} not-me frames) to {}",
+                    imported.me_count,
+                    imported.not_me_count,
+                    profile_path.display()
+                );
+                if let Some(b) = backup {
+                    println!("Previous profile backed up to {}", b.display());
+                }
+            }
+            ProfileAction::Reset => {
+                features::require_installed(&profile_path, "voice-isolation")?;
+                let _instance = acquire_profile_writer()?;
+                let backup = VoiceProfile::backup_existing(&profile_path)?;
+                VoiceProfile::default().save(&profile_path)?;
+                features::mark_features_used(&profile_path, &["voice-isolation"], now)?;
+                println!("Reset voice profile to untrained default at {}", profile_path.display());
+                if let Some(b) = backup {
+                    println!("Previous profile backed up to {}", b.display());
+                }
+            }
+        },
         Command::Settings => {
             let (_, path, cfg) = resolve_config(&cli)?;
             println!("Settings file: {}", path.display());
@@ -687,8 +794,8 @@ fn run_processor(
         "disabled".to_string()
     };
     eprintln!("[Microphone Utilities] Running. Press Ctrl+C to stop.");
-    eprintln!("  mode={:?} gain_db={} auto_level={} isolation={} presence={} limiter={} dBFS stats={} ipc={}",
-        cli.mode, cfg.gain_db, cfg.auto_level, cfg.isolation, cfg.presence, cfg.limiter_dbfs, cli.stats, ipc_banner);
+    eprintln!("  mode={:?} gain_db={} auto_level={} isolation={} presence={} limiter={} dBFS fft={} hop={} adaptive_noise={} stats={} ipc={}",
+        cli.mode, cfg.gain_db, cfg.auto_level, cfg.isolation, cfg.presence, cfg.limiter_dbfs, cfg.fft_len, cfg.hop, cfg.adaptive_noise_floor, cli.stats, ipc_banner);
     if ipc_handle.is_some() {
         eprintln!("  IPC token: {} (read by `send` automatically, or pass --token <TOKEN>)", token_path.display());
     }
@@ -924,7 +1031,28 @@ fn run_control_loop(
                                 "[Microphone Utilities] settings reload kept uninstalled segments off."
                             );
                         }
-                        processor.lock().config = new_cfg;
+                        let mut p = processor.lock();
+                        // Frame/hop geometry is baked into the FFT plan and
+                        // callback scratch buffers, so it needs a restart. Keep
+                        // the live values here while settings.toml already has
+                        // the new ones for the next start.
+                        if new_cfg.fft_len != p.config.fft_len || new_cfg.hop != p.config.hop {
+                            eprintln!(
+                                "[Microphone Utilities] FFT frame/hop change ({}/{} -> {}/{}) will apply on next restart.",
+                                p.config.fft_len, p.config.hop, new_cfg.fft_len, new_cfg.hop
+                            );
+                            new_cfg.fft_len = p.config.fft_len;
+                            new_cfg.hop = p.config.hop;
+                        }
+                        if new_cfg.input != p.config.input || new_cfg.output != p.config.output {
+                            eprintln!(
+                                "[Microphone Utilities] audio device changes take effect on next restart."
+                            );
+                            // Keep runtime device fields aligned so repeated reloads don't spam.
+                            new_cfg.input = p.config.input.clone();
+                            new_cfg.output = p.config.output.clone();
+                        }
+                        p.config = new_cfg;
                         eprintln!("[Microphone Utilities] reloaded settings from {}", settings_path.display());
                     }
                     Err(e) => eprintln!("[Microphone Utilities] ignoring invalid settings.toml: {}", e),

@@ -7,11 +7,10 @@ Tracking board for **Microphone Utilities**. See [README.md](README.md) for usag
 ### Core audio quality
 - [ ] **Neural speaker isolation (optional `--ml` feature):** quantized ONNX speaker embedding (ECAPA/Silero-style) + small mask estimator via `ort`, with automatic fallback to the DSP path and a `--ml-model <path>` flag.
 - [ ] **Acoustic echo cancellation (AEC):** subtract speaker/loopback leakage when the user monitors themselves through speakers.
-- [ ] **Per-band adaptive noise floor:** replace the single broadband `noise_ema` with log-band EMAs so steady hum/fan noise is removed without gating speech formants.
+- [ ] **Adaptive noise-floor tuning & learning controls:** expose per-band noise-gate strength/attack, add a reset/snapshot command and optional per-input-device noise profiles, and build speech-preservation regression fixtures.
 - [ ] **Transient suppression:** detect keyboard clicks, door slams, and desk taps via spectral flux and attenuate them without clipping speech.
 - [ ] **Dedicated VAD model:** optional Silero VAD for cleaner speech/noise decisions in reverberant rooms.
 - [ ] **WASAPI loopback negative reference:** capture TV/PC speaker output as an automatic `not-me` reference for the profile.
-- [ ] **Latency presets:** `--latency-ms low|normal|ultra` tuning FFT/hop size (e.g. 512/128 for low latency) with a documented CPU/latency tradeoff.
 - [ ] **True-peak lookahead limiter:** oversampled/inter-sample peak detection so extreme gain cannot clip after DAC reconstruction.
 - [ ] **Live stream recovery / device hot-swap:** re-open capture/playback when a device is unplugged or the default device changes, without restarting the process.
 
@@ -19,8 +18,9 @@ Tracking board for **Microphone Utilities**. See [README.md](README.md) for usag
 - [ ] **GUI calibration wizard:** `egui` window showing live voice probability, pitch vs enrolled range, and one-click `me` / `not-me` labeling (the terminal HUD is already available).
 - [ ] **Multi-profile support:** switch between saved profiles (`--profile` / tray / IPC `profile <name>`) for different rooms or microphones.
 - [ ] **Diagnostics recorder:** `--record-debug <dir>` writes raw + processed WAV snippets when voice probability is low for post-mortem tuning.
-- [ ] **Hidden auto-start launcher:** HKCU Run launches a console-subsystem exe with `--daemon`; a generated VBS/shortcut wrapper would remove the brief logon console flash entirely.
-- [ ] **Profile backup, version migration & import/export:** `profile export/import/reset` commands and guarded `version = 1` schema migration (atomic writes already in place).
+- [ ] **Autostart launcher self-heal:** detect a moved executable or changed profile path and regenerate/validate `autostart-hidden.vbs` automatically (plus an optional shortcut wrapper).
+- [ ] **Profile schema v2 migration & checksum:** versioned feature-bin layout migration, embedded checksum for export/import integrity, and explicit `profile migrate` tooling.
+- [ ] **Batch offline processing:** folder/batch mode for `process` with progress reporting and non-overwriting output naming.
 - [ ] **Packaging:** MSI installer / winget / Scoop manifest and a Windows Service option.
 - [ ] **Cross-platform verification:** macOS (CoreAudio) and Linux (PulseAudio/PipeWire) builds and CI matrix.
 - [ ] **Localization & accessibility:** localized tray/status messages, clear tooltips, and documented keyboard shortcuts.
@@ -28,9 +28,17 @@ Tracking board for **Microphone Utilities**. See [README.md](README.md) for usag
 ### Security, reliability & performance
 - [ ] **Benchmark harness with real speech fixtures:** recorded WAV corpus + latency, CPU, and signal-quality metrics (SI-SDR / PESQ / STOI).
 - [ ] **Windows named-pipe IPC with user DACL:** replace localhost TCP + token file with a per-user pipe, avoiding the fixed port entirely.
-- [ ] **Configurable DSP frame/hop sizes:** plumb `fft_len`/`hop` through `Processor` and config (currently hardcoded to 1024/256); required for latency presets and low-latency tuning.
+- [ ] **Live FFT/hop and device switching:** restart/reconfigure the audio stream and processor automatically when `fft_len`/`hop` or device names change in `settings.toml` instead of waiting for the next process restart.
 
 ## Completed (implemented on top of the v0.1 baseline)
+
+### v0.2 features & bug fixes
+- [x] **Configurable DSP frame/hop sizes + latency presets:** `fft_len`/`hop` in `settings.toml` validated as power-of-two 256..4096 with exact divisor and 2x..8x overlap, `--latency-ms low|normal|ultra` (512/128, 1024/256, 256/64), exact COLA recomputed for every geometry, shared by live/enroll/label/offline processing; hot-reload defers geometry/device changes to restart with a log instead of mismatching the live stream.
+- [x] **Per-band adaptive noise floor:** 24 log-spaced band EMAs track steady noise when frames are noise-like or spectrally flat; noise-only bands receive smoothed attenuation scaled by `isolation`; `--adaptive-noise`/`--no-adaptive-noise` and `adaptive_noise_floor` toggle it; reset clears learned bands/gates.
+- [x] **Profile backup, export/import/reset + schema guard:** `profile export|import|reset`, automatic `profile.toml.bak`, `version = 1` (missing/0 migrates, newer rejected), import/reset require `voice-isolation` and the profile-writer mutex.
+- [x] **Hidden auto-start launcher:** generated `autostart-hidden.vbs` launched by `wscript.exe //B //Nologo` removes the logon console flash; VBS quoting escaped; uninstall (including feature side effect, silent variant) removes registry value and script.
+- [x] **Real-time DSP/offline bug fixes:** per-frame pitch detection uses preallocated scratch (`detect_pitch_with_scratch`) so audio callbacks do not allocate; `SpatialWidener` fixed circular fractional-delay line removes the unintended 1-sample delay at ITD=0 and supports live ITD updates; `process_wav` uses active `fft_len`, zero-pads the final partial frame, flushes resampler lookahead on both passes, and preserves exact input length/tail; `AudioRing` capacity derives from actual output sample rate.
+- [x] **Tests:** 39 total (7 added for v0.2): FFT/hop sanitize geometry, pitch scratch equivalence, per-geometry COLA unity gain, per-band floor attenuation, spatial zero-ITD/live update, offline WAV length/tail, hidden VBScript escaping.
 
 ### Audio & DSP
 - [x] **True spatial/direct stereo:** `SpatialWidener` applies a short interaural time difference (default 20 µs, `--spatial-itd-us` 0..60) plus complementary ILD, scaled by `--presence-strength` and live voice probability; L+R ≈ 2·mono (mono-compatibility test).
@@ -66,7 +74,7 @@ Tracking board for **Microphone Utilities**. See [README.md](README.md) for usag
 - [x] `ControlMsg` channel drained on a dedicated thread in both background and tray modes.
 - [x] Unified feature extraction (`Processor::learn_frame`) for live, enrollment, offline labeling, and offline processing.
 - [x] Tray migrated to `ApplicationHandler` / `run_app`.
-- [x] Unit test suite (now **32 tests** across pitch, features, profile scoring/corruption handling, unity gain, limiter, raw RMS, AGC disable reset, isolation gate, resamplers, monotonic spatial widening, drift servo, 8-bit/16-bit/float WAV, sanitize, IPC parsing/token, argument quoting, single-instance mutex, feature catalog/install/uninstall/gates/recommendations, usage-tracker merge under concurrent CLI writes, and Feature Manager HTTP actions).
+- [x] Unit test suite (now **39 tests** across pitch, scratch parity, feature extraction, profile scoring/corruption/schema handling, unity gain across frame geometries, limiter, raw RMS, AGC disable reset, isolation gate, per-band adaptive floor, resamplers, monotonic spatial widening/zero-ITD delay/live ITD, drift servo, offline WAV length/tail, 8-bit/16-bit/float WAV, config sanitize/FFT-hop validation, IPC parsing/token, argument/VBS quoting, single-instance mutex, feature catalog/install/uninstall/gates/recommendations, usage-tracker merge under concurrent CLI writes, and Feature Manager HTTP actions).
 
 ---
 

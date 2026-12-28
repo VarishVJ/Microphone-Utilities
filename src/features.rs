@@ -496,7 +496,7 @@ pub fn apply_uninstall_side_effects(profile_path: &Path, removed: &[String]) {
     if removed.iter().any(|id| id == "autostart") {
         #[cfg(windows)]
         {
-            if let Err(e) = crate::autostart::uninstall() {
+            if let Err(e) = crate::autostart::uninstall_silent() {
                 eprintln!(
                     "[Microphone Utilities] could not remove auto-start entry: {:#}",
                     e

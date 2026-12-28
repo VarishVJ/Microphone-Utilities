@@ -1,11 +1,17 @@
 ﻿use crate::config::Config;
 use crate::profile::{
-    compute_features_from_spectrum, db_to_linear, detect_pitch, frame_rms, linear_to_db,
-    VoiceProfile, FEATURE_BINS,
+    compute_features_from_spectrum, db_to_linear, detect_pitch_with_scratch, frame_rms,
+    linear_to_db, VoiceProfile, FEATURE_BINS,
 };
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use std::sync::Arc;
 use std::time::Instant;
+
+/// Log-spaced bands used by the per-band adaptive noise floor.
+const NOISE_BANDS: usize = 24;
+/// Preallocated scratch for the allocation-free autocorrelation pitch detector.
+/// Covers frames up to 4096 samples and sample rates up to 192 kHz.
+const PITCH_SCRATCH: usize = 8192;
 
 /// Per-frame processing state. Owns FFT buffers and smoothing state.
 pub struct Processor {
@@ -34,6 +40,17 @@ pub struct Processor {
     noise_ema: f32,
     voice_prob_smooth: f32,
 
+    // Per-band adaptive noise floor
+    bin_band: Vec<u8>,
+    band_rate: u32,
+    noise_bands: [f32; NOISE_BANDS],
+    band_energy: [f32; NOISE_BANDS],
+    band_gate: [f32; NOISE_BANDS],
+
+    // Allocation-free pitch scratch
+    pitch_buf: Vec<f32>,
+    pitch_corr: Vec<f32>,
+
     // Feature buffer
     features: Vec<f32>,
 
@@ -53,9 +70,10 @@ pub struct Processor {
 }
 
 impl Processor {
-    pub fn new(config: Config, profile: VoiceProfile) -> Self {
-        let fft_len = 1024usize;
-        let hop = fft_len / 4;
+    pub fn new(mut config: Config, profile: VoiceProfile) -> Self {
+        config.sanitize();
+        let fft_len = config.fft_len;
+        let hop = config.hop;
         let mut planner = RealFftPlanner::<f32>::new();
         let fft = planner.plan_fft_forward(fft_len);
         let ifft = planner.plan_fft_inverse(fft_len);
@@ -73,6 +91,7 @@ impl Processor {
         }
         let cola_norm = cola_sum / fft_len as f32;
         let mags = vec![0.0f32; spectrum.len()];
+        let bin_band = vec![0u8; spectrum.len()];
         Self {
             config,
             profile,
@@ -91,6 +110,13 @@ impl Processor {
             agc_gain: 1.0,
             noise_ema: db_to_linear(-60.0),
             voice_prob_smooth: 0.0,
+            bin_band,
+            band_rate: 0,
+            noise_bands: [0.0; NOISE_BANDS],
+            band_energy: [0.0; NOISE_BANDS],
+            band_gate: [1.0; NOISE_BANDS],
+            pitch_buf: vec![0.0f32; PITCH_SCRATCH],
+            pitch_corr: vec![0.0f32; PITCH_SCRATCH],
             features: vec![0.0f32; FEATURE_BINS],
             last_frame_features: vec![0.0f32; FEATURE_BINS],
             last_frame_pitch: None,
@@ -121,6 +147,8 @@ impl Processor {
         self.agc_gain = 1.0;
         self.noise_ema = db_to_linear(-60.0);
         self.voice_prob_smooth = 0.0;
+        self.noise_bands.fill(0.0);
+        self.band_gate.fill(1.0);
         self.last_voice_prob = 0.0;
         self.last_rms_dbfs = -90.0;
         self.last_output_gain = 0.0;
@@ -159,26 +187,83 @@ impl Processor {
         // Features + pitch (pitch updates at ~47 Hz, which is ample for speech and saves CPU).
         compute_features_from_spectrum(&self.mags, sample_rate, &mut self.features);
         let pitch = if self.frames_processed % 4 == 0 {
-            detect_pitch(input, sample_rate)
+            detect_pitch_with_scratch(
+                input,
+                sample_rate,
+                &mut self.pitch_buf,
+                &mut self.pitch_corr,
+            )
         } else {
             self.last_pitch
         };
         self.last_pitch = pitch;
 
+        // Refresh the bin -> log-band map when the stream sample rate changes.
+        if self.band_rate != sample_rate {
+            let nbins = self.mags.len();
+            let nyquist = sample_rate as f32 / 2.0;
+            let fmin = 40.0f32;
+            let fmax = nyquist.min(8000.0).max(fmin * 1.01);
+            let log_span = (fmax / fmin).ln();
+            for (i, band) in self.bin_band.iter_mut().enumerate() {
+                let hz = i as f32 * nyquist / (nbins.saturating_sub(1).max(1) as f32);
+                let t = if hz <= fmin {
+                    0.0
+                } else {
+                    ((hz / fmin).ln() / log_span).clamp(0.0, 0.9999)
+                };
+                *band = ((t * NOISE_BANDS as f32) as usize).min(NOISE_BANDS - 1) as u8;
+            }
+            self.band_rate = sample_rate;
+        }
+
         // Voice probability from profile
         let raw_prob = self.profile.score(&self.features, pitch);
-
-        // Noise floor tracking (only when not very voice-like)
-        let noise_floor_lin = db_to_linear(self.config.noise_floor_dbfs);
-        if raw_prob < 0.35 {
-            let alpha = 0.02;
-            self.noise_ema = self.noise_ema * (1.0 - alpha) + rms.max(1e-7) * alpha;
-        }
-        let effective_noise = self.noise_ema.max(noise_floor_lin * 0.1);
 
         // Spectral flatness (Wiener entropy): broadband noise/music tends to be flatter than speech.
         // Conservative penalty only kicks in above 0.45 so normal speech is unaffected.
         let flatness = spectral_flatness(&self.mags);
+
+        // Per-band power for the adaptive noise floor.
+        self.band_energy.fill(0.0);
+        for (i, &m) in self.mags.iter().enumerate() {
+            let b = self.bin_band[i] as usize;
+            self.band_energy[b] += m * m;
+        }
+        let noise_like = raw_prob < 0.35 || flatness > 0.55;
+        // Noise floor tracking (only when not very voice-like; flat steady noise is
+        // tracked even with an untrained profile so hum/fan bands can be identified).
+        let noise_floor_lin = db_to_linear(self.config.noise_floor_dbfs);
+        if noise_like {
+            let alpha = 0.02;
+            self.noise_ema = self.noise_ema * (1.0 - alpha) + rms.max(1e-7) * alpha;
+            if rms > 1e-5 {
+                for (learned, &power) in self.noise_bands.iter_mut().zip(self.band_energy.iter()) {
+                    if *learned <= 0.0 {
+                        *learned = power.max(1e-12);
+                    } else {
+                        *learned = *learned * (1.0 - alpha) + power * alpha;
+                    }
+                }
+            }
+        }
+        let effective_noise = self.noise_ema.max(noise_floor_lin * 0.1);
+
+        let isolation = self.config.isolation.clamp(0.0, 1.0);
+        let denoise_strength = if self.config.adaptive_noise_floor { isolation } else { 0.0 };
+        for b in 0..NOISE_BANDS {
+            let target = if denoise_strength <= 0.0 || self.noise_bands[b] <= 1e-12 {
+                1.0
+            } else {
+                let band_snr = self.band_energy[b] / self.noise_bands[b];
+                let pass = ((band_snr - 1.25) / 2.25).clamp(0.0, 1.0);
+                // At most ~20 dB of attenuation per noise-only band, scaled by isolation.
+                1.0 - 0.9 * denoise_strength * (1.0 - pass)
+            };
+            // Smooth band gates to avoid musical noise / zipper artifacts.
+            self.band_gate[b] += 0.35 * (target - self.band_gate[b]);
+        }
+
         let noise_penalty = ((flatness - 0.45) / 0.35).clamp(0.0, 1.0) * 0.35;
 
         // VAD: combine RMS gate, profile score, and flatness penalty
@@ -201,7 +286,6 @@ impl Processor {
 
         // Compute attenuation/gain mask.
         // isolation=1.0 => hard gate on non-me. isolation=0.0 => pass through.
-        let isolation = self.config.isolation.clamp(0.0, 1.0);
         // target gain: 1.0 when me, (1-isolation) when not me, scaled by vad
         let target_gain = (1.0 - isolation) + isolation * p;
         // Also apply a noise gate when well below noise floor
@@ -251,7 +335,8 @@ impl Processor {
             } else {
                 1.0
             };
-            let g = final_gain * hp * presence;
+            let denoise = self.band_gate[self.bin_band[i] as usize];
+            let g = final_gain * hp * presence * denoise;
             c.re *= g;
             c.im *= g;
         }
@@ -335,7 +420,12 @@ impl Processor {
             *m = (c.re * c.re + c.im * c.im).sqrt();
         }
         compute_features_from_spectrum(&self.mags, sample_rate, &mut self.features);
-        let pitch = detect_pitch(input, sample_rate);
+        let pitch = detect_pitch_with_scratch(
+            input,
+            sample_rate,
+            &mut self.pitch_buf,
+            &mut self.pitch_corr,
+        );
         self.profile.update(&self.features, pitch, is_me);
     }
 }
@@ -460,6 +550,92 @@ mod tests {
         }
         let peak = out.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         assert!(peak < 0.05, "old AGC boost leaked into disabled output: peak={}", peak);
+    }
+
+    #[test]
+    fn unity_gain_holds_for_latency_frame_geometries() {
+        for (fft_len, hop) in [(1024usize, 256usize), (512, 128), (256, 64), (2048, 512)] {
+            let cfg = Config {
+                isolation: 0.0,
+                auto_level: false,
+                presence: false,
+                gain_db: 0.0,
+                fft_len,
+                hop,
+                ..Config::default()
+            };
+            let mut proc = Processor::new(cfg, VoiceProfile::default());
+            assert_eq!(proc.fft_len(), fft_len);
+            assert_eq!(proc.hop(), hop);
+            let warmup = 40usize;
+            let total = warmup + 8;
+            let input = sine(440.0, 48000, total * hop + fft_len, 0.2);
+            let mut out = vec![0.0f32; hop];
+            let mut produced = Vec::new();
+            for k in 0..total {
+                proc.process_frame(&input[k * hop..k * hop + fft_len], 48000, &mut out);
+                if k >= warmup {
+                    produced.extend_from_slice(&out);
+                }
+            }
+            let offset = warmup * hop;
+            let mut err = 0.0f32;
+            for (i, &y) in produced.iter().enumerate() {
+                err = err.max((y - input[offset + i]).abs());
+            }
+            assert!(err < 0.005, "OLA unity gain error for {fft_len}/{hop}: {err:.4}");
+        }
+    }
+
+    #[test]
+    fn per_band_noise_floor_attenuates_steady_noise() {
+        let mut proc_on = Processor::new(
+            Config {
+                isolation: 1.0,
+                auto_level: false,
+                presence: false,
+                adaptive_noise_floor: true,
+                ..Config::default()
+            },
+            VoiceProfile::default(),
+        );
+        let mut proc_off = Processor::new(
+            Config {
+                isolation: 1.0,
+                auto_level: false,
+                presence: false,
+                adaptive_noise_floor: false,
+                ..Config::default()
+            },
+            VoiceProfile::default(),
+        );
+        let fft_len = proc_on.fft_len();
+        let hop = proc_on.hop();
+        let frames = 90usize;
+        // Deterministic broadband noise (LCG) so both processors see identical input.
+        let mut state = 0x1234_5678u32;
+        let mut input = Vec::with_capacity(frames * hop + fft_len);
+        for _ in 0..input.capacity() {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            input.push(((state >> 8) as f32 / 16_777_216.0 - 0.5) * 0.2);
+        }
+        let mut out_on = vec![0.0f32; hop];
+        let mut out_off = vec![0.0f32; hop];
+        let mut energy_on = 0.0f64;
+        let mut energy_off = 0.0f64;
+        for k in 0..frames {
+            let frame = &input[k * hop..k * hop + fft_len];
+            proc_on.process_frame(frame, 48000, &mut out_on);
+            proc_off.process_frame(frame, 48000, &mut out_off);
+            if k >= frames - 20 {
+                energy_on += out_on.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>();
+                energy_off += out_off.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>();
+            }
+        }
+        assert!(
+            energy_on < energy_off * 0.6,
+            "adaptive per-band floor should attenuate steady noise: on={energy_on:e} off={energy_off:e}"
+        );
     }
 
     #[test]

@@ -28,6 +28,12 @@ pub struct Config {
     pub max_agc_gain_db: f32,
     /// Peak ceiling in dBFS for the output brickwall limiter.
     pub limiter_dbfs: f32,
+    /// FFT analysis/synthesis frame length in samples (power of two, 256..4096).
+    pub fft_len: usize,
+    /// Overlap-add hop size in samples (must divide `fft_len`, overlap 2..8x).
+    pub hop: usize,
+    /// Per-band adaptive noise floor attenuation (applied through voice isolation).
+    pub adaptive_noise_floor: bool,
     /// Optional persistent input device substring.
     pub input: Option<String>,
     /// Optional persistent output device substring.
@@ -47,6 +53,9 @@ impl Default for Config {
             presence_strength: 0.7,
             spatial_itd_us: 20.0,
             limiter_dbfs: -0.5,
+            fft_len: 1024,
+            hop: 256,
+            adaptive_noise_floor: true,
             input: None,
             output: None,
         }
@@ -79,6 +88,22 @@ impl Config {
         self.noise_floor_dbfs = finite(self.noise_floor_dbfs, defaults.noise_floor_dbfs).clamp(-100.0, -10.0);
         self.max_agc_gain_db = finite(self.max_agc_gain_db, defaults.max_agc_gain_db).clamp(0.0, 60.0);
         self.limiter_dbfs = finite(self.limiter_dbfs, defaults.limiter_dbfs).clamp(-60.0, -0.1);
+        const VALID_FFT: [usize; 5] = [256, 512, 1024, 2048, 4096];
+        if !VALID_FFT.contains(&self.fft_len) {
+            self.fft_len = defaults.fft_len;
+        }
+        // Keep the overlap-add factor in 2..=8x and require an exact divisor
+        // so COLA normalization stays valid for the Hann window.
+        let overlaps = if self.hop == 0 {
+            0
+        } else if self.fft_len % self.hop == 0 {
+            self.fft_len / self.hop
+        } else {
+            0
+        };
+        if !(2..=8).contains(&overlaps) {
+            self.hop = self.fft_len / 4;
+        }
         if self.input.as_deref().map(str::trim).unwrap_or("").is_empty() {
             self.input = None;
         }
@@ -135,6 +160,16 @@ impl Config {
                 self.limiter_dbfs = v.clamp(-60.0, -0.1);
             }
         }
+        if let Some(preset) = cli.latency_ms {
+            let (fft_len, hop) = preset.dims();
+            self.fft_len = fft_len;
+            self.hop = hop;
+        }
+        if cli.adaptive_noise {
+            self.adaptive_noise_floor = true;
+        } else if cli.no_adaptive_noise {
+            self.adaptive_noise_floor = false;
+        }
         if let Some(v) = &cli.input {
             // Empty string clears a persisted device choice.
             self.input = if v.is_empty() { None } else { Some(v.clone()) };
@@ -188,6 +223,8 @@ mod tests {
             noise_floor_dbfs: -200.0,
             max_agc_gain_db: 100.0,
             limiter_dbfs: 3.0,
+            fft_len: 300,
+            hop: 0,
             input: Some("   ".into()),
             output: Some("CABLE Input".into()),
             ..Config::default()
@@ -201,8 +238,30 @@ mod tests {
         assert_eq!(cfg.noise_floor_dbfs, -100.0);
         assert_eq!(cfg.max_agc_gain_db, 60.0);
         assert_eq!(cfg.limiter_dbfs, -0.1);
+        assert_eq!(cfg.fft_len, 1024);
+        assert_eq!(cfg.hop, 256);
         assert_eq!(cfg.input, None);
         assert_eq!(cfg.output.as_deref(), Some("CABLE Input"));
+    }
+
+    #[test]
+    fn sanitize_validates_fft_and_hop_geometry() {
+        let mut cfg = Config { fft_len: 512, hop: 128, ..Config::default() };
+        cfg.sanitize();
+        assert_eq!((cfg.fft_len, cfg.hop), (512, 128));
+
+        // Non-divisor hop falls back to a quarter-frame hop.
+        let mut cfg = Config { fft_len: 1024, hop: 300, ..Config::default() };
+        cfg.sanitize();
+        assert_eq!((cfg.fft_len, cfg.hop), (1024, 256));
+
+        // Overlap factor must stay between 2x and 8x.
+        let mut cfg = Config { fft_len: 1024, hop: 64, ..Config::default() };
+        cfg.sanitize();
+        assert_eq!(cfg.hop, 256);
+        let mut cfg = Config { fft_len: 1024, hop: 1024, ..Config::default() };
+        cfg.sanitize();
+        assert_eq!(cfg.hop, 256);
     }
 }
 

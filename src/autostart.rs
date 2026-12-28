@@ -6,6 +6,25 @@ use std::process::Command;
 
 pub const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 pub const RUN_VALUE: &str = "Microphone Utilities";
+const HIDDEN_LAUNCHER_FILE: &str = "autostart-hidden.vbs";
+
+/// Path of the generated VBS wrapper that launches the daemon with a hidden
+/// window. Kept in the user's config directory (independent of `--profile`).
+pub fn hidden_launcher_path() -> Result<PathBuf> {
+    let dirs = directories::ProjectDirs::from("dev", "Microphone Utilities", "Microphone Utilities")
+        .ok_or_else(|| anyhow!("could not resolve config directory for hidden launcher"))?;
+    Ok(dirs.config_dir().join(HIDDEN_LAUNCHER_FILE))
+}
+
+/// VBScript that runs `command` with window style 0 (hidden) and returns
+/// immediately. Double quotes inside the command are VBScript-escaped.
+pub fn vbs_script(command: &str) -> String {
+    let escaped = command.replace('"', "\"\"");
+    format!(
+        "Option Explicit\r\nDim shell\r\nSet shell = CreateObject(\"WScript.Shell\")\r\nshell.Run \"{}\", 0, False\r\n",
+        escaped
+    )
+}
 
 /// Executable plus forwarded arguments (excluding launch-control flags) used
 /// for the auto-start entry and display.
@@ -307,10 +326,28 @@ mod win_detach {
 
 /// Install a per-user auto-start entry under HKCU Run. This needs no admin
 /// rights (unlike Task Scheduler in the root folder) and supports long paths.
+/// The Run value launches a generated hidden VBScript wrapper via `wscript.exe`
+/// so no console window flashes at logon.
 pub fn install() -> Result<()> {
     #[cfg(windows)]
     {
-        let cmd = launch_command()?;
+        let direct_cmd = launch_command()?;
+        let (cmd, hidden_script) = match hidden_launcher_path().and_then(|path| {
+            crate::config::write_atomic(&path, &vbs_script(&direct_cmd))?;
+            Ok(path)
+        }) {
+            Ok(path) => {
+                let run = format!("wscript.exe //B //Nologo {}", quote_arg(&path.to_string_lossy()));
+                (run, Some(path))
+            }
+            Err(e) => {
+                eprintln!(
+                    "[Microphone Utilities] hidden auto-start launcher unavailable ({:#}); falling back to a direct logon command",
+                    e
+                );
+                (direct_cmd.clone(), None)
+            }
+        };
         let output = Command::new("reg")
             .args(["add", RUN_KEY, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", &cmd, "/f"])
             .output()
@@ -325,6 +362,10 @@ pub fn install() -> Result<()> {
         }
         println!("Installed per-user logon auto-start entry '{}'", RUN_VALUE);
         println!("  {}", cmd);
+        if let Some(path) = hidden_script {
+            println!("  hidden launcher script: {}", path.display());
+        }
+        println!("  launch command: {}", direct_cmd);
         println!("It starts automatically at next logon; run `microphone-utilities --daemon` to start now.");
         Ok(())
     }
@@ -337,33 +378,61 @@ pub fn install() -> Result<()> {
 }
 
 pub fn uninstall() -> Result<()> {
+    uninstall_impl(true)
+}
+
+/// Like `uninstall`, but silent when no entry exists (used by feature
+/// uninstall side effects so routine installs stay quiet).
+pub fn uninstall_silent() -> Result<()> {
+    uninstall_impl(false)
+}
+
+fn uninstall_impl(verbose: bool) -> Result<()> {
     #[cfg(windows)]
     {
+        let mut had_registry_entry = false;
         let query = Command::new("reg")
             .args(["query", RUN_KEY, "/v", RUN_VALUE])
             .output()
             .context("failed to run reg query")?;
-        if !query.status.success() {
-            println!("No auto-start entry '{}' found (nothing to remove).", RUN_VALUE);
-            return Ok(());
+        if query.status.success() {
+            had_registry_entry = true;
+            let output = Command::new("reg")
+                .args(["delete", RUN_KEY, "/v", RUN_VALUE, "/f"])
+                .output()
+                .context("failed to run reg delete")?;
+            if !output.status.success() {
+                let msg = format!(
+                    "{} {}",
+                    String::from_utf8_lossy(&output.stdout).trim(),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+                return Err(anyhow!("reg delete failed: {}", msg.trim()));
+            }
         }
-        let output = Command::new("reg")
-            .args(["delete", RUN_KEY, "/v", RUN_VALUE, "/f"])
-            .output()
-            .context("failed to run reg delete")?;
-        if !output.status.success() {
-            let msg = format!(
-                "{} {}",
-                String::from_utf8_lossy(&output.stdout).trim(),
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-            return Err(anyhow!("reg delete failed: {}", msg.trim()));
+        let mut removed_script = false;
+        if let Ok(path) = hidden_launcher_path() {
+            if std::fs::remove_file(&path).is_ok() {
+                removed_script = true;
+            }
         }
-        println!("Removed auto-start entry '{}'.", RUN_VALUE);
+        if verbose {
+            if !had_registry_entry {
+                println!("No auto-start entry '{}' found (nothing to remove).", RUN_VALUE);
+            } else {
+                println!("Removed auto-start entry '{}'.", RUN_VALUE);
+            }
+            if removed_script {
+                if let Ok(path) = hidden_launcher_path() {
+                    println!("Removed hidden launcher script {}.", path.display());
+                }
+            }
+        }
         Ok(())
     }
     #[cfg(not(windows))]
     {
+        let _ = verbose;
         Err(anyhow!("--uninstall-autostart is Windows-only (uses HKCU Run)"))
     }
 }
@@ -380,5 +449,14 @@ mod tests {
         // A trailing backslash without whitespace needs no quoting.
         assert_eq!(quote_arg("trailing\\"), "trailing\\");
         assert_eq!(quote_arg("C:\\Program Files\\"), "\"C:\\Program Files\\\\\"");
+    }
+
+    #[test]
+    fn hidden_launcher_script_escapes_embedded_quotes() {
+        let script = vbs_script("\"C:\\Program Files\\MU\\mu.exe\" --daemon --autostarted");
+        assert!(script.contains("shell.Run \"\"\"C:\\Program Files\\MU\\mu.exe\"\" --daemon --autostarted\", 0, False"));
+        assert!(script.contains("CreateObject(\"WScript.Shell\")"));
+        let p = hidden_launcher_path().unwrap();
+        assert!(p.to_string_lossy().ends_with("autostart-hidden.vbs"));
     }
 }
