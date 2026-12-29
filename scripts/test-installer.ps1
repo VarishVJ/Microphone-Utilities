@@ -163,8 +163,19 @@ if ($propMap["ProductVersion"] -ne $Version) { throw "Unexpected ProductVersion:
 if ($propMap["ProductName"] -ne "Microphone Utilities") { throw "Unexpected ProductName: $($propMap['ProductName'])" }
 
 $shortcuts = Get-MsiRows $db "SELECT ``Shortcut``, ``Directory_``, ``Name``, ``Target`` FROM ``Shortcut``"
-$startShortcut = @($shortcuts | Where-Object { ($_ -split "`t")[1] -eq "ProgramMenuFolder" -and ($_ -split "`t")[2] -eq "Microphone Utilities" })
-$desktopShortcut = @($shortcuts | Where-Object { ($_ -split "`t")[1] -eq "DesktopFolder" -and ($_ -split "`t")[2] -eq "Microphone Utilities" })
+function Get-ShortcutLongName {
+    param([string]$Name)
+    if ($Name -match "\|") { return ($Name -split "\|")[-1] }
+    return $Name
+}
+$startShortcut = @($shortcuts | Where-Object {
+    $f = $_ -split "`t"
+    $f[1] -eq "ProgramMenuFolder" -and (Get-ShortcutLongName $f[2]) -eq "Microphone Utilities"
+})
+$desktopShortcut = @($shortcuts | Where-Object {
+    $f = $_ -split "`t"
+    $f[1] -eq "DesktopFolder" -and (Get-ShortcutLongName $f[2]) -eq "Microphone Utilities"
+})
 if ($startShortcut.Count -ne 1) { throw "Start Menu shortcut row is missing: $($shortcuts -join '; ')" }
 if ($desktopShortcut.Count -ne 1) { throw "Desktop shortcut row is missing: $($shortcuts -join '; ')" }
 $allComponents = Get-MsiRows $db "SELECT ``Component``, ``Condition`` FROM ``Component``"
