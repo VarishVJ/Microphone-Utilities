@@ -6,7 +6,7 @@ The goal: **only your voice gets through** — even when parents, roommates, or 
 
 Choose between a **plain background process** (lowest overhead, no UI) or an optional **system-tray mode** with a menu for quick controls. A Windows setup EXE, terminal calibration HUD, daemon detach, and per-user logon auto-start are included. Features are modular: pick just the voice-isolation segment at install time, add or remove features later, and optionally get recommendations for uninstalling features you have not used for a long time.
 
-> **Honest expectations:** This is v0.4 built with lightweight DSP + an enrolled acoustic profile, **not** a neural source-separation model. It can strongly suppress voices that don't match your enrolled pitch/spectral signature and environmental noise, but a single mic physically capturing overlapping speech cannot be separated perfectly. See [TODO.md](TODO.md) for the planned ML upgrade path and [AGENTS.md](AGENTS.md) for architecture and maintainer notes.
+> **Honest expectations:** This is v0.5.0 built with lightweight DSP + an enrolled acoustic profile, **not** a neural source-separation model. It can strongly suppress voices that don't match your enrolled pitch/spectral signature and environmental noise, but a single mic physically capturing overlapping speech cannot be separated perfectly. See [TODO.md](TODO.md) for the roadmap and [AGENTS.md](AGENTS.md) for architecture and maintainer notes.
 
 ## Features
 
@@ -108,14 +108,14 @@ microphone-utilities --mode tray --output "CABLE Input"
 
 #### Install from the Windows setup EXE (recommended)
 
-Download `microphone-utilities-v0.4.0-windows-x64-setup.exe` from [GitHub Releases](https://github.com/VarishVJ/Microphone-Utilities/releases). Double-click to install for the current user (no admin rights needed). It installs the tray-enabled build to `%LOCALAPPDATA%\Programs\Microphone Utilities`, creates a Start Menu shortcut that launches `--mode tray`, optionally creates a Desktop shortcut and enables logon auto-start, and registers an uninstaller under **Settings → Apps → Installed apps** (or run `uninstall.cmd` in the install folder). Uninstalling removes the app files, shortcuts, auto-start entry, and install directory while keeping your voice profile, settings, and feature state.
+When v0.5.0 is published, download `microphone-utilities-v0.5.0-windows-x64-setup.exe` from [GitHub Releases](https://github.com/VarishVJ/Microphone-Utilities/releases). Double-click to install for the current user (no admin rights needed). It installs the tray-enabled build to `%LOCALAPPDATA%\Programs\Microphone Utilities`, creates a Start Menu shortcut that launches `--mode tray`, optionally creates a Desktop shortcut and enables logon auto-start, and registers an uninstaller under **Settings → Apps → Installed apps** (or run `uninstall.cmd` in the install folder). Uninstalling removes the app files, shortcuts, auto-start entry, and install directory while keeping your voice profile, settings, and feature state.
 
 Silent/scripted install examples:
 
 ```powershell
-.\microphone-utilities-v0.4.0-windows-x64-setup.exe /S
-.\microphone-utilities-v0.4.0-windows-x64-setup.exe /S /DIR="D:\Apps\Microphone Utilities" /AUTOSTART /DESKTOP /STARTMENU
-.\microphone-utilities-v0.4.0-windows-x64-setup.exe /S /NOADDREMOVE /NOSTARTMENU /NODESKTOP
+.\microphone-utilities-v0.5.0-windows-x64-setup.exe /S
+.\microphone-utilities-v0.5.0-windows-x64-setup.exe /S /DIR="D:\Apps\Microphone Utilities" /AUTOSTART /DESKTOP /STARTMENU
+.\microphone-utilities-v0.5.0-windows-x64-setup.exe /S /NOADDREMOVE /NOSTARTMENU /NODESKTOP
 ```
 
 Run the setup with `--help` for all options (`/S` or `--silent`, `/DIR=<path>` or `--dir <path>`, `/AUTOSTART`, `/NOAUTOSTART`, `/DESKTOP`, `/NODESKTOP`, `/STARTMENU`, `/NOSTARTMENU`, `/NOADDREMOVE`). Silent install defaults to no auto-start and no Desktop shortcut, with a Start Menu shortcut. Prefer a portable copy? The release also includes `...-windows-x64-tray.zip` and `...-windows-x64-lean.zip` (no tray), plus `SHA256SUMS.txt` and per-asset `.sha256` files.
@@ -136,7 +136,7 @@ rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
 cargo +stable-x86_64-pc-windows-gnu build --release --features tray
 ```
 
-The binary is at `target\release\microphone-utilities.exe`. Omit `--features tray` if you only want the lean background process. Run `cargo test` for the unit test suite (58 tests: 55 main + 3 setup stub; `--features tray` also passes). After building, choose features with `microphone-utilities install` (all available), `install --only voice-isolation` (minimal), or `install --ui` (browser picker).
+The binary is at `target\release\microphone-utilities.exe`. Omit `--features tray` if you only want the lean background process. Run `cargo test` for the unit test suite (58 tests: 55 main + 3 setup stub; `--features tray` also passes). GitHub Actions also runs the default suite on Windows, Linux, and macOS. After building, choose features with `microphone-utilities install` (all available), `install --only voice-isolation` (minimal), or `install --ui` (browser picker).
 
 ### 2. Enroll your voice
 
@@ -380,6 +380,11 @@ See [TODO.md](TODO.md) for the full tracking board and [AGENTS.md](AGENTS.md) fo
 - [ ] **Audio-quality upgrades:** acoustic echo cancellation, Silero VAD option, WASAPI loopback `not-me` reference.
 - [ ] **Controls & packaging:** GUI calibration wizard (`egui`), multi-profile switching, diagnostics recorder, MSI/winget/Scoop packaging and Windows Service option, macOS/Linux verification, localization/accessibility.
 - [ ] **Security, reliability & benchmarks:** Windows named-pipe IPC with user DACL, speech-fixture benchmark harness (SI-SDR / PESQ / STOI).
+
+### Completed (v0.5.0)
+
+- [x] **Cross-platform CI baseline:** GitHub Actions runs the default test suite on Windows, Linux, and macOS; Windows additionally tests the optional tray feature. Linux CI installs the ALSA development headers required by `cpal`.
+- [x] **Versioned release baseline:** crate/package metadata and user-facing release instructions are aligned on v0.5.0; this is a milestone version, not a claim of feature completeness or a published GitHub release.
 
 ### Completed (v0.4)
 
