@@ -29,6 +29,7 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
 function Invoke-Msi {
     param([string[]]$Arguments)
     $log = Join-Path $LogDir ("msiexec-" + [guid]::NewGuid().ToString("N") + ".log")
+    $script:LastMsiLog = $log
     $argsWithLog = $Arguments + @("/l*v", $log)
     $proc = Start-Process -FilePath "msiexec.exe" -ArgumentList $argsWithLog -Wait -PassThru
     $proc.Refresh()
@@ -48,7 +49,15 @@ function Wait-PathGone {
     }
     if (Test-Path -LiteralPath $Path) {
         $remaining = @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
-        throw "Path was not removed: $Path (remaining: [$($remaining -join ', ')])"
+        $logText = "no-log"
+        if ($script:LastMsiLog -and (Test-Path -LiteralPath $script:LastMsiLog)) {
+            $lines = @(Get-Content -LiteralPath $script:LastMsiLog -ErrorAction SilentlyContinue)
+            $picked = @($lines | Where-Object { $_ -match "Return value 3|Installation success or error status|Product: |MainExecutable|INSTALLFOLDER|Note: 1: 2205|Note: 1: 2219|Note: 1: 2262|APPLY" } | Select-Object -Last 18)
+            if ($picked.Count -eq 0) { $picked = @($lines | Select-Object -Last 12) }
+            $logText = ($picked -join " || ")
+            if ($logText.Length -gt 2500) { $logText = $logText.Substring($logText.Length - 2500) }
+        }
+        throw "Path was not removed: $Path (remaining: [$($remaining -join ', ')]; arp=$(($null -ne (Find-MsiProduct))); start=$(Test-Path -LiteralPath $startMenuLink); log=$logText)"
     }
 }
 
