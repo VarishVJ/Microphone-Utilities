@@ -238,7 +238,10 @@ impl GuiApp {
     fn reload_cfg(&mut self) {
         match Config::load(&self.settings_path) {
             Ok(cfg) => self.cfg = cfg,
-            Err(e) => self.error = Some(format!("Could not read settings: {:#}", e)),
+            Err(e) => {
+                self.error = Some(format!("Could not read settings: {:#}", e));
+                self.status = None;
+            }
         }
     }
 
@@ -252,6 +255,7 @@ impl GuiApp {
                 self.profile_trained = false;
                 self.profile_summary.clear();
                 self.error = Some(format!("Could not read voice profile: {:#}", e));
+                self.status = None;
             }
         }
     }
@@ -277,7 +281,10 @@ impl GuiApp {
         let now = features::now_unix();
         match FeatureState::load_or_default(&self.profile_path, now) {
             Ok(s) => self.state = s,
-            Err(e) => self.error = Some(format!("Could not read feature state: {:#}", e)),
+            Err(e) => {
+                self.error = Some(format!("Could not read feature state: {:#}", e));
+                self.status = None;
+            }
         }
         self.update = update::view(&self.profile_path);
         if reset_forms || !self.initialized {
@@ -1185,7 +1192,14 @@ fn read_log_tail(path: &Path) -> String {
 
 impl eframe::App for GuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.last_refresh.elapsed() >= Duration::from_millis(450) {
+        let due_refresh = self.last_refresh.elapsed() >= Duration::from_millis(450);
+        let enrollment_finished_this_frame = due_refresh
+            && self
+                .enroll
+                .as_ref()
+                .map(|job| job.result.lock().is_some())
+                .unwrap_or(false);
+        if due_refresh {
             self.refresh(false);
         }
         let now = features::now_unix();
@@ -1226,7 +1240,7 @@ impl eframe::App for GuiApp {
                 ui.selectable_value(&mut self.tab, Tab::Features, "Features");
                 ui.selectable_value(&mut self.tab, Tab::Updates, "Updates");
                 ui.selectable_value(&mut self.tab, Tab::Recommendations, "Recommendations");
-                if self.tab != tab_before {
+                if self.tab != tab_before && !enrollment_finished_this_frame {
                     self.status = None;
                     self.error = None;
                 }
