@@ -7,6 +7,8 @@
 //! install directory, creates shortcuts/uninstall metadata, and optionally
 //! enables the hidden logon auto-start entry.
 
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::HashMap;
 use std::io::{self, Write};
@@ -702,18 +704,64 @@ fn uninstall_script(install_dir: &Path) -> String {
         "@echo off\r\n\
          setlocal\r\n\
          cd /d \"%TEMP%\"\r\n\
+         set \"MODE=ask\"\r\n\
+         if /I \"%~1\"==\"/S\" set \"MODE=remove\"\r\n\
+         if /I \"%~1\"==\"/SILENT\" set \"MODE=remove\"\r\n\
+         if /I \"%~1\"==\"--silent\" set \"MODE=remove\"\r\n\
+         if /I \"%~1\"==\"/REMOVE\" set \"MODE=remove\"\r\n\
+         if /I \"%~1\"==\"--remove-files\" set \"MODE=remove\"\r\n\
+         if /I \"%~1\"==\"/KEEP\" set \"MODE=keep\"\r\n\
+         if /I \"%~1\"==\"--keep-files\" set \"MODE=keep\"\r\n\
          if not exist \"{dir}\\microphone-utilities.exe\" goto :fallback\r\n\
+         if \"%MODE%\"==\"remove\" goto :run_remove\r\n\
+         if \"%MODE%\"==\"keep\" goto :run_keep\r\n\
          \"{dir}\\microphone-utilities.exe\" --uninstall\r\n\
          if not errorlevel 1 goto :done\r\n\
+         goto :fallback\r\n\
+         :run_remove\r\n\
+         \"{dir}\\microphone-utilities.exe\" --uninstall --remove-files\r\n\
+         if not errorlevel 1 goto :done\r\n\
+         goto :fallback\r\n\
+         :run_keep\r\n\
+         \"{dir}\\microphone-utilities.exe\" --uninstall --keep-files\r\n\
+         if not errorlevel 1 goto :done\r\n\
          :fallback\r\n\
+         echo The app executable could not run uninstall; removing startup, registration, and shortcuts directly.\r\n\
          reg delete \"{RUN_KEY}\" /v \"{RUN_VALUE}\" /f >nul 2>&1\r\n\
          reg delete \"{UNINSTALL_KEY}\" /f >nul 2>&1\r\n\
          powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"Remove-Item -LiteralPath (Join-Path ([Environment]::GetFolderPath('Programs')) 'Microphone Utilities.lnk') -Force -ErrorAction SilentlyContinue; Remove-Item -LiteralPath (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Microphone Utilities.lnk') -Force -ErrorAction SilentlyContinue; Remove-Item -LiteralPath (Join-Path $env:APPDATA 'Microphone Utilities\\Microphone Utilities\\config\\autostart-hidden.vbs') -Force -ErrorAction SilentlyContinue\" >nul 2>&1\r\n\
+         if \"%MODE%\"==\"keep\" goto :kept\r\n\
          echo Removed Microphone Utilities. Your voice profile and settings were kept.\r\n\
          start \"\" /b powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Command \"Start-Sleep -Milliseconds 500; for ($i = 0; $i -lt 60; $i++) {{ if (-not (Test-Path -LiteralPath '{ps_dir}')) {{ break }}; Remove-Item -LiteralPath '{ps_dir}' -Recurse -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500 }}\" >nul 2>&1\r\n\
+         goto :done\r\n\
+         :kept\r\n\
+         echo Removed Microphone Utilities shortcuts, startup entry, and registration. Program files were kept in the install folder.\r\n\
          :done\r\n\
          exit /b 0\r\n"
     )
+}
+
+fn civil_from_days(days: i64) -> (i32, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let y = if m <= 2 { y + 1 } else { y };
+    (y as i32, m, d)
+}
+
+fn install_date_string() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
+    format!("{:04}{:02}{:02}", y, m, d)
 }
 
 fn enable_autostart(exe: &Path) -> Result<()> {
@@ -822,29 +870,51 @@ fn install(opts: &Options, entries: Vec<PayloadEntry>) -> Result<()> {
         .with_context(|| format!("failed to write {}", marker_path.display()))?;
 
     if start_menu {
-        create_shortcut("Programs", &exe_path, "--mode tray", &install_dir)
+        create_shortcut("Programs", &exe_path, "", &install_dir)
             .context("failed to create Start Menu shortcut")?;
     }
     if desktop {
-        create_shortcut("Desktop", &exe_path, "--mode tray", &install_dir)
+        create_shortcut("Desktop", &exe_path, "", &install_dir)
             .context("failed to create Desktop shortcut")?;
     }
 
     if !opts.no_add_remove {
         let dir_s = install_dir.to_string_lossy();
-        let uninstall_string = format!("cmd /c \"\"{}\\uninstall.cmd\"\"", dir_s);
+        let exe_s = exe_path.to_string_lossy();
+        // Windows-native entries: Apps & Features runs the app directly. The
+        // normal entry asks whether to remove the program folder; the quiet
+        // entry removes it without prompting (used by silent/managed uninstall).
+        let uninstall_string = format!("\"{}\" --uninstall", exe_s);
+        let quiet_uninstall_string = format!("\"{}\" --uninstall --remove-files", exe_s);
+        let size_bytes = std::fs::metadata(&exe_path).map(|m| m.len()).unwrap_or(0)
+            + std::fs::metadata(install_dir.join("README.md"))
+                .map(|m| m.len())
+                .unwrap_or(0)
+            + std::fs::metadata(install_dir.join("LICENSE"))
+                .map(|m| m.len())
+                .unwrap_or(0)
+            + std::fs::metadata(&uninstall_path).map(|m| m.len()).unwrap_or(0)
+            + std::fs::metadata(&marker_path).map(|m| m.len()).unwrap_or(0);
+        let estimated_kb = (size_bytes / 1024).max(1);
         reg_add(UNINSTALL_KEY, "DisplayName", "REG_SZ", "Microphone Utilities")?;
         reg_add(UNINSTALL_KEY, "DisplayVersion", "REG_SZ", version)?;
         reg_add(UNINSTALL_KEY, "Publisher", "REG_SZ", "Microphone Utilities")?;
         reg_add(UNINSTALL_KEY, "InstallLocation", "REG_SZ", &dir_s)?;
+        reg_add(UNINSTALL_KEY, "InstallDate", "REG_SZ", &install_date_string())?;
         reg_add(
             UNINSTALL_KEY,
-            "DisplayIcon",
-            "REG_SZ",
-            &exe_path.to_string_lossy(),
+            "EstimatedSize",
+            "REG_DWORD",
+            &estimated_kb.to_string(),
         )?;
+        reg_add(UNINSTALL_KEY, "DisplayIcon", "REG_SZ", &exe_s)?;
         reg_add(UNINSTALL_KEY, "UninstallString", "REG_SZ", &uninstall_string)?;
-        reg_add(UNINSTALL_KEY, "QuietUninstallString", "REG_SZ", &uninstall_string)?;
+        reg_add(
+            UNINSTALL_KEY,
+            "QuietUninstallString",
+            "REG_SZ",
+            &quiet_uninstall_string,
+        )?;
         reg_add(UNINSTALL_KEY, "NoModify", "REG_DWORD", "1")?;
         reg_add(UNINSTALL_KEY, "NoRepair", "REG_DWORD", "1")?;
     }
@@ -868,7 +938,7 @@ fn install(opts: &Options, entries: Vec<PayloadEntry>) -> Result<()> {
     }
     println!(
         "  Start Menu shortcut: {}",
-        if start_menu { "created (tray mode)" } else { "skipped" }
+        if start_menu { "created (opens the app window)" } else { "skipped" }
     );
     println!(
         "  Desktop shortcut: {}",
@@ -881,14 +951,14 @@ fn install(opts: &Options, entries: Vec<PayloadEntry>) -> Result<()> {
     if !opts.no_add_remove {
         println!("  Uninstall: Windows Settings > Apps > Installed apps, or run {}", uninstall_path.display());
     }
-    println!("Run `microphone-utilities enroll` (or launch the Start Menu shortcut) to train your voice profile.");
+    println!("Launch Microphone Utilities from the Start Menu or Desktop shortcut to open the app window, or run `microphone-utilities enroll` to train your voice profile.");
 
     #[cfg(windows)]
     if wizard.is_some() && !opts.silent {
         show_message(
             "Microphone Utilities Setup",
             &format!(
-                "Microphone Utilities v{} was installed to:\n{}\n\nStart Menu shortcut: {}\nDesktop shortcut: {}\nStart at sign-in: {}",
+                "Microphone Utilities v{} was installed to:\n{}\n\nLaunch it from the Start Menu or Desktop shortcut to open the app window.\n\nStart Menu shortcut: {}\nDesktop shortcut: {}\nStart at sign-in: {}",
                 version,
                 install_dir.display(),
                 if start_menu { "yes" } else { "no" },
@@ -901,8 +971,89 @@ fn install(opts: &Options, entries: Vec<PayloadEntry>) -> Result<()> {
     Ok(())
 }
 
+/// The setup EXE is a Windows GUI program so double-clicking it never opens a
+/// console window. When it is started with arguments from a terminal (or with
+/// redirected output), attach to the parent console / keep inherited handles
+/// so `--help`, `/NOUI`, and silent install logs still work.
+#[cfg(windows)]
+fn setup_windows_stdio(has_args: bool) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Console::{
+        AttachConsole, GetStdHandle, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE,
+        STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    unsafe fn open_device(name: &str, access: u32) -> HANDLE {
+        let wide: Vec<u16> = std::ffi::OsStr::new(name)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        CreateFileW(
+            wide.as_ptr(),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    }
+    unsafe fn has_handle(which: u32) -> bool {
+        let h = GetStdHandle(which);
+        !h.is_null() && h != INVALID_HANDLE_VALUE
+    }
+    unsafe {
+        let attached = has_args && AttachConsole(ATTACH_PARENT_PROCESS) != 0;
+        if attached {
+            if !has_handle(STD_OUTPUT_HANDLE) {
+                let h = open_device("CONOUT$", GENERIC_READ | GENERIC_WRITE);
+                if h != INVALID_HANDLE_VALUE {
+                    SetStdHandle(STD_OUTPUT_HANDLE, h);
+                }
+            }
+            if !has_handle(STD_ERROR_HANDLE) {
+                let h = open_device("CONOUT$", GENERIC_READ | GENERIC_WRITE);
+                if h != INVALID_HANDLE_VALUE {
+                    SetStdHandle(STD_ERROR_HANDLE, h);
+                }
+            }
+            if !has_handle(STD_INPUT_HANDLE) {
+                let h = open_device("CONIN$", GENERIC_READ | GENERIC_WRITE);
+                if h != INVALID_HANDLE_VALUE {
+                    SetStdHandle(STD_INPUT_HANDLE, h);
+                }
+            }
+        } else {
+            if !has_handle(STD_OUTPUT_HANDLE) {
+                let h = open_device("NUL", GENERIC_WRITE);
+                if h != INVALID_HANDLE_VALUE {
+                    SetStdHandle(STD_OUTPUT_HANDLE, h);
+                }
+            }
+            if !has_handle(STD_ERROR_HANDLE) {
+                let h = open_device("NUL", GENERIC_WRITE);
+                if h != INVALID_HANDLE_VALUE {
+                    SetStdHandle(STD_ERROR_HANDLE, h);
+                }
+            }
+            if !has_handle(STD_INPUT_HANDLE) {
+                let h = open_device("NUL", GENERIC_READ);
+                if h != INVALID_HANDLE_VALUE {
+                    SetStdHandle(STD_INPUT_HANDLE, h);
+                }
+            }
+        }
+    }
+}
+
 fn main() {
-    let _silent_or_console = std::env::args().skip(1).any(|arg| {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    setup_windows_stdio(!args.is_empty());
+    let silent_or_console = args.iter().any(|arg| {
         matches!(
             arg.to_lowercase().as_str(),
             "/s" | "-s" | "--silent" | "/noui" | "--no-ui"
@@ -911,7 +1062,7 @@ fn main() {
     if let Err(e) = run() {
         eprintln!("Setup error: {:#}", e);
         #[cfg(windows)]
-        if !_silent_or_console {
+        if !silent_or_console {
             show_message(
                 "Microphone Utilities Setup",
                 &format!("Setup could not finish:\n{:#}", e),
@@ -1048,6 +1199,11 @@ mod tests {
         let script = uninstall_script(Path::new(r"C:\Users\Test User\AppData\Local\Programs\Microphone Utilities"));
         assert!(script.contains("cd /d \"%TEMP%\""));
         assert!(script.contains(r#""C:\Users\Test User\AppData\Local\Programs\Microphone Utilities\microphone-utilities.exe" --uninstall"#));
+        assert!(script.contains("--uninstall --remove-files"));
+        assert!(script.contains("--uninstall --keep-files"));
+        assert!(script.contains("if /I \"%~1\"==\"/S\" set \"MODE=remove\""));
+        assert!(script.contains("if /I \"%~1\"==\"/KEEP\" set \"MODE=keep\""));
+        assert!(script.contains("if \"%MODE%\"==\"keep\" goto :kept"));
         assert!(script.contains("goto :fallback"));
         assert!(script.contains("reg delete \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\""));
         assert!(script.contains("Remove-Item -LiteralPath 'C:\\Users\\Test User\\AppData\\Local\\Programs\\Microphone Utilities' -Recurse"));
@@ -1058,5 +1214,15 @@ mod tests {
         let percent_script = uninstall_script(Path::new(r"C:\Users\A%T\App Data\Micro'phone Utilities"));
         assert!(percent_script.contains(r"C:\Users\A%%T\App Data\Micro''phone Utilities"));
         assert!(!percent_script.contains(r"A%T"));
+    }
+
+    #[test]
+    fn install_date_formatting_is_valid() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(20_000), (2024, 10, 4));
+        let date = install_date_string();
+        assert_eq!(date.len(), 8);
+        assert!(date.chars().all(|c| c.is_ascii_digit()));
+        assert!(date.starts_with("20"));
     }
 }

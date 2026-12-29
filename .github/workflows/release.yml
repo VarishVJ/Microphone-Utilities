@@ -104,42 +104,92 @@ jobs:
             }
           }
 
-          $help = & $setup --help
-          if ($LASTEXITCODE -ne 0) { throw "setup --help failed with exit code $LASTEXITCODE" }
-          if (-not ($help -join "`n").Contains("--silent")) { throw "setup --help output is missing expected options" }
+          # The setup EXE and the installed app are Windows GUI-subsystem programs,
+          # so PowerShell does not wait for them or capture their output with `&`.
+          # Start-Process -Wait -RedirectStandardOutput waits and captures logs even
+          # though no console window appears.
+          function Invoke-GuiExe {
+            param([string]$FilePath, [string[]]$ArgumentList = @())
+            $outFile = Join-Path $env:RUNNER_TEMP ("mu-out-" + [guid]::NewGuid().ToString("N") + ".txt")
+            $errFile = Join-Path $env:RUNNER_TEMP ("mu-err-" + [guid]::NewGuid().ToString("N") + ".txt")
+            $proc = Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -Wait -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+            $text = ""
+            if (Test-Path -LiteralPath $outFile) { $text += Get-Content -LiteralPath $outFile -Raw -ErrorAction SilentlyContinue }
+            if (Test-Path -LiteralPath $errFile) { $text += Get-Content -LiteralPath $errFile -Raw -ErrorAction SilentlyContinue }
+            Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue
+            [pscustomobject]@{ ExitCode = $proc.ExitCode; Output = $text }
+          }
 
-          # Install silently, then self-uninstall from the installed executable.
+          function Install-Silent {
+            param([string]$Dir)
+            Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue
+            $r = Invoke-GuiExe -FilePath $setup -ArgumentList @("/S", "/DIR=$Dir", "/NOADDREMOVE", "/NOSTARTMENU", "/NODESKTOP")
+            if ($r.ExitCode -ne 0) { throw "Silent setup failed with exit code $($r.ExitCode): $($r.Output)" }
+            foreach ($name in @("microphone-utilities.exe", "README.md", "LICENSE", "uninstall.cmd", ".mu-install")) {
+              if (-not (Test-Path -LiteralPath (Join-Path $Dir $name))) { throw "Installed file missing: $name" }
+            }
+            Write-Host $r.Output
+          }
+
+          function Run-UninstallCmd {
+            param([string]$Dir, [string]$Switch = "")
+            Push-Location $env:RUNNER_TEMP
+            try {
+              if ($Switch) {
+                & cmd.exe /c "`"$Dir\uninstall.cmd`" $Switch" | Out-Host
+              } else {
+                & cmd.exe /c "`"$Dir\uninstall.cmd`"" | Out-Host
+              }
+              if ($LASTEXITCODE -ne 0) { throw "uninstall.cmd $Switch failed with exit code $LASTEXITCODE" }
+            } finally {
+              Pop-Location
+            }
+          }
+
+          $help = Invoke-GuiExe -FilePath $setup -ArgumentList @("--help")
+          if ($help.ExitCode -ne 0) { throw "setup --help failed with exit code $($help.ExitCode)" }
+          if (-not $help.Output.Contains("--silent")) { throw "setup --help output is missing expected options: $($help.Output)" }
+
+          # 1) Installed exe: --version works, and --uninstall --remove-files deletes the folder.
           $install1 = Join-Path $env:RUNNER_TEMP "mu-smoke-uninstall-exe"
-          Remove-Item -LiteralPath $install1 -Recurse -Force -ErrorAction SilentlyContinue
-          & $setup /S "/DIR=$install1" /NOADDREMOVE /NOSTARTMENU /NODESKTOP | Out-Host
-          if ($LASTEXITCODE -ne 0) { throw "Silent setup failed with exit code $LASTEXITCODE" }
-          foreach ($name in @("microphone-utilities.exe", "README.md", "LICENSE", "uninstall.cmd", ".mu-install")) {
-            if (-not (Test-Path -LiteralPath (Join-Path $install1 $name))) { throw "Installed file missing: $name" }
-          }
+          Install-Silent $install1
           $installedExe = Join-Path $install1 "microphone-utilities.exe"
-          $versionOutput = & $installedExe --version
-          if ($LASTEXITCODE -ne 0) { throw "Installed exe --version failed" }
-          if (-not ($versionOutput -join " ").Contains($env:VERSION)) {
-            throw "Installed exe reported an unexpected version: $versionOutput"
+          $versionOutput = Invoke-GuiExe -FilePath $installedExe -ArgumentList @("--version")
+          if ($versionOutput.ExitCode -ne 0) { throw "Installed exe --version failed with exit code $($versionOutput.ExitCode)" }
+          if (-not $versionOutput.Output.Contains($env:VERSION)) {
+            throw "Installed exe reported an unexpected version: $($versionOutput.Output)"
           }
-          & $installedExe --uninstall | Out-Host
-          if ($LASTEXITCODE -ne 0) { throw "microphone-utilities --uninstall failed with exit code $LASTEXITCODE" }
+          $remove1 = Invoke-GuiExe -FilePath $installedExe -ArgumentList @("--uninstall", "--remove-files")
+          if ($remove1.ExitCode -ne 0) { throw "microphone-utilities --uninstall --remove-files failed with exit code $($remove1.ExitCode): $($remove1.Output)" }
+          if (-not $remove1.Output.Contains("Removed Microphone Utilities")) { throw "Unexpected remove-files output: $($remove1.Output)" }
           Wait-ForRemoval $install1
 
-          # Install silently again and uninstall through the generated uninstall.cmd
-          # from a different working directory (the path used from Explorer and Apps & Features).
-          $install2 = Join-Path $env:RUNNER_TEMP "mu-smoke-uninstall-cmd"
-          Remove-Item -LiteralPath $install2 -Recurse -Force -ErrorAction SilentlyContinue
-          & $setup /S "/DIR=$install2" /NOADDREMOVE /NOSTARTMENU /NODESKTOP | Out-Host
-          if ($LASTEXITCODE -ne 0) { throw "Second silent setup failed with exit code $LASTEXITCODE" }
-          Push-Location $env:RUNNER_TEMP
-          try {
-            & cmd.exe /c "`"$install2\uninstall.cmd`"" | Out-Host
-            if ($LASTEXITCODE -ne 0) { throw "uninstall.cmd failed with exit code $LASTEXITCODE" }
-          } finally {
-            Pop-Location
-          }
+          # 2) --uninstall --keep-files removes shortcuts/registration but keeps program files.
+          $install2 = Join-Path $env:RUNNER_TEMP "mu-smoke-uninstall-keep"
+          Install-Silent $install2
+          $installedExe2 = Join-Path $install2 "microphone-utilities.exe"
+          $keep2 = Invoke-GuiExe -FilePath $installedExe2 -ArgumentList @("--uninstall", "--keep-files")
+          if ($keep2.ExitCode -ne 0) { throw "microphone-utilities --uninstall --keep-files failed with exit code $($keep2.ExitCode): $($keep2.Output)" }
+          if (-not $keep2.Output.Contains("Program files were kept")) { throw "Unexpected keep-files output: $($keep2.Output)" }
+          if (-not (Test-Path -LiteralPath $installedExe2)) { throw "--keep-files removed the installed executable" }
+          # A second run without --keep-files can still delete the kept copy.
+          $remove2 = Invoke-GuiExe -FilePath $installedExe2 -ArgumentList @("--uninstall", "--remove-files")
+          if ($remove2.ExitCode -ne 0) { throw "Second --uninstall --remove-files failed with exit code $($remove2.ExitCode): $($remove2.Output)" }
           Wait-ForRemoval $install2
+
+          # 3) uninstall.cmd /S removes registration and the folder from any working directory.
+          $install3 = Join-Path $env:RUNNER_TEMP "mu-smoke-uninstall-cmd-silent"
+          Install-Silent $install3
+          Run-UninstallCmd -Dir $install3 -Switch "/S"
+          Wait-ForRemoval $install3
+
+          # 4) uninstall.cmd /KEEP keeps program files, and a later /S removes them.
+          $install4 = Join-Path $env:RUNNER_TEMP "mu-smoke-uninstall-cmd-keep"
+          Install-Silent $install4
+          Run-UninstallCmd -Dir $install4 -Switch "/KEEP"
+          if (-not (Test-Path -LiteralPath (Join-Path $install4 "microphone-utilities.exe"))) { throw "uninstall.cmd /KEEP removed the installed executable" }
+          Run-UninstallCmd -Dir $install4 -Switch "/S"
+          Wait-ForRemoval $install4
 
           Write-Host "Setup and uninstall smoke tests passed for v$env:VERSION."
 

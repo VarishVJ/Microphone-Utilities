@@ -43,9 +43,9 @@ fn feature_flags(state: &features::FeatureState, now: u64) -> FeatureUiFlags {
 
 fn manage_item_text(flags: &FeatureUiFlags) -> String {
     if flags.rec_enabled && flags.rec_count > 0 {
-        format!("Features and recommendations ({} unused)…", flags.rec_count)
+        format!("Open app ({} unused feature{})…", flags.rec_count, if flags.rec_count == 1 { "" } else { "s" })
     } else {
-        "Features and recommendations…".to_string()
+        "Open Microphone Utilities…".to_string()
     }
 }
 
@@ -299,9 +299,8 @@ impl ApplicationHandler<UserEvent> for TrayApp {
             }
             UserEvent::TrayIconEvent(e) => {
                 if matches!(e, TrayIconEvent::DoubleClick { .. }) {
-                    let next = !self.bypass_item.is_checked();
-                    self.bypass_item.set_checked(next);
-                    let _ = self.tx.send(ControlMsg::ToggleBypass);
+                    // Double-clicking a tray icon opens the app window (standard Windows behavior).
+                    self.open_native_ui();
                 }
             }
         }

@@ -95,13 +95,62 @@ fn remove_shortcuts() {
     .output();
 }
 
+/// What `--uninstall` should do with the installed program folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoveMode {
+    /// Ask with a native Windows dialog when running from an installed copy.
+    Ask,
+    /// Delete the installed program folder after the uninstaller exits.
+    Remove,
+    /// Keep the program files; remove only shortcuts, startup, and registration.
+    Keep,
+}
+
+#[cfg(windows)]
+enum AskChoice {
+    Remove,
+    Keep,
+    Cancel,
+}
+
+/// Native Windows Yes/No/Cancel prompt for choosing whether the program files
+/// are deleted. Yes removes the folder; No keeps it; Cancel aborts.
+#[cfg(windows)]
+fn ask_remove_choice(install_dir: &Path) -> AskChoice {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, IDNO, IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_SETFOREGROUND,
+        MB_TOPMOST, MB_YESNOCANCEL,
+    };
+    let text = format!(
+        "Remove Microphone Utilities?\n\nProgram folder:\n{}\n\nYes: remove the program folder and installed files.\nNo: keep the program files and remove only shortcuts, startup, and Windows registration.\nCancel: stop the uninstall.\n\nYour voice profile, settings, feature state, and noise profiles are always kept.",
+        install_dir.display()
+    );
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let body = wide(&text);
+    let caption = wide("Uninstall Microphone Utilities");
+    let result = unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            body.as_ptr(),
+            caption.as_ptr(),
+            MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
+        )
+    };
+    match result {
+        IDYES => AskChoice::Remove,
+        IDNO => AskChoice::Keep,
+        _ => AskChoice::Cancel,
+    }
+}
+
 /// Stop the live processor (via IPC), remove registration/shortcuts/startup
-/// entries, and schedule deletion of the installed files after this process
-/// exits. Returns the install directory when files are scheduled for removal.
-pub fn run(profile_path: &Path) -> Result<()> {
+/// entries, and optionally schedule deletion of the installed files after this
+/// process exits. User profile, settings, feature state, and noise profiles are
+/// always preserved.
+pub fn run(profile_path: &Path, mode: RemoveMode) -> Result<()> {
     #[cfg(not(windows))]
     {
-        let _ = profile_path;
+        let _ = (profile_path, mode);
         Err(anyhow!("--uninstall is only supported on Windows"))
     }
     #[cfg(windows)]
@@ -111,6 +160,23 @@ pub fn run(profile_path: &Path) -> Result<()> {
             .parent()
             .map(Path::to_path_buf)
             .ok_or_else(|| anyhow!("could not determine the install directory"))?;
+        let installed = is_installed_dir(&install_dir);
+
+        let mode = match mode {
+            RemoveMode::Ask if installed => match ask_remove_choice(&install_dir) {
+                AskChoice::Remove => RemoveMode::Remove,
+                AskChoice::Keep => RemoveMode::Keep,
+                AskChoice::Cancel => {
+                    println!("Uninstall cancelled. Nothing was changed.");
+                    return Ok(());
+                }
+            },
+            // A portable copy has no installation marker: never delete files
+            // just because the user ran `--uninstall` from that folder.
+            RemoveMode::Ask => RemoveMode::Keep,
+            other => other,
+        };
+        let remove_files = mode == RemoveMode::Remove && installed;
 
         // Ask a running live processor to quit, then wait for the single-instance
         // mutex so its exit save can finish before files are removed.
@@ -138,7 +204,7 @@ pub fn run(profile_path: &Path) -> Result<()> {
         remove_shortcuts();
         crate::update::discard_pending(profile_path);
 
-        if is_installed_dir(&install_dir) {
+        if remove_files {
             let temp = std::env::temp_dir();
             std::fs::create_dir_all(&temp)?;
             let script_path = cleanup_script_path(&temp, std::process::id());
@@ -161,6 +227,12 @@ pub fn run(profile_path: &Path) -> Result<()> {
                 .map_err(|e| anyhow!("failed to start uninstall cleanup: {e}"))?;
             println!(
                 "Removed Microphone Utilities. The install folder will be deleted after this window closes: {}",
+                install_dir.display()
+            );
+        } else if installed {
+            println!("Removed Microphone Utilities shortcuts, startup entry, and Windows registration.");
+            println!(
+                "Program files were kept in {}. Delete that folder manually if you no longer want the files.",
                 install_dir.display()
             );
         } else {

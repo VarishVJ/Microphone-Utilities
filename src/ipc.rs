@@ -208,7 +208,9 @@ fn handle_connection(
     Ok(())
 }
 
-pub fn send_command(args: &[String], token_path: &Path, token_override: Option<&str>) -> Result<()> {
+/// Send one command to a running processor and return its response line
+/// without printing it (used by the native app's live status/control panel).
+pub fn request_command(args: &[String], token_path: &Path, token_override: Option<&str>) -> Result<String> {
     if args.is_empty() {
         return Err(anyhow!(
             "usage: microphone-utilities send <me|not-me|bypass|gain N|isolation N|auto-level on|off|presence on|off|presence-strength N|noise-reset|noise-status|status|quit>"
@@ -238,8 +240,70 @@ pub fn send_command(args: &[String], token_path: &Path, token_override: Option<&
     if line.starts_with("unknown command") || line.starts_with("auth failed") {
         return Err(anyhow!("IPC command '{}' failed: {}", command, line));
     }
+    Ok(line.to_string())
+}
+
+pub fn send_command(args: &[String], token_path: &Path, token_override: Option<&str>) -> Result<()> {
+    let line = request_command(args, token_path, token_override)?;
     println!("{}", line);
     Ok(())
+}
+
+/// Parsed fields of the `status` IPC response, shown in the native app.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[cfg_attr(not(all(windows, feature = "gui")), allow(dead_code))]
+pub struct LiveStatus {
+    pub bypass: bool,
+    pub voice_prob: f32,
+    pub rms_dbfs: f32,
+    pub gain_db: f32,
+    pub target_dbfs: f32,
+    pub auto_level: bool,
+    pub isolation: f32,
+    pub presence: bool,
+    pub frames: u64,
+    pub dsp_us: f32,
+    pub lat_ms: f32,
+    pub buffer: String,
+    pub peak_buf: u64,
+    pub underruns: u64,
+}
+
+/// Parse one `status` response line (`key=value` pairs). Returns `None` when the
+/// line is not a status response.
+#[cfg_attr(not(all(windows, feature = "gui")), allow(dead_code))]
+pub fn parse_status_line(line: &str) -> Option<LiveStatus> {
+    let mut st = LiveStatus::default();
+    let mut saw_any = false;
+    for token in line.split_whitespace() {
+        let Some((key, value)) = token.split_once('=') else {
+            continue;
+        };
+        saw_any = true;
+        let bool_value = || matches!(value, "true" | "1");
+        match key {
+            "bypass" => st.bypass = bool_value(),
+            "voice_prob" => st.voice_prob = value.parse().unwrap_or(0.0),
+            "rms_dbfs" => st.rms_dbfs = value.parse().unwrap_or(0.0),
+            "gain_db" => st.gain_db = value.parse().unwrap_or(0.0),
+            "target_dbfs" => st.target_dbfs = value.parse().unwrap_or(0.0),
+            "auto_level" => st.auto_level = bool_value(),
+            "isolation" => st.isolation = value.parse().unwrap_or(0.0),
+            "presence" => st.presence = bool_value(),
+            "frames" => st.frames = value.parse().unwrap_or(0),
+            "dsp_us" => st.dsp_us = value.parse().unwrap_or(0.0),
+            "lat_ms" => st.lat_ms = value.parse().unwrap_or(0.0),
+            "buf" => st.buffer = value.to_string(),
+            "peak_buf" => st.peak_buf = value.parse().unwrap_or(0),
+            "underruns" => st.underruns = value.parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+    if saw_any {
+        Some(st)
+    } else {
+        None
+    }
 }
 
 /// Parse a raw IPC line into a ControlMsg (used by the server and unit tests).
@@ -285,6 +349,23 @@ mod tests {
         assert_eq!(parse_command("nonsense"), None);
         assert_eq!(parse_command("gain nan"), None);
         assert_eq!(parse_command("isolation inf"), None);
+    }
+
+    #[test]
+    fn parses_status_response_line() {
+        let line = "bypass=false voice_prob=0.87 rms_dbfs=-21.5 gain_db=6.0 target_dbfs=-16.0 auto_level=true isolation=0.92 presence=true frames=589 dsp_us=25.0 lat_ms=52 buf=2656/96000 peak_buf=2740 underruns=1";
+        let st = parse_status_line(line).unwrap();
+        assert!(!st.bypass);
+        assert!((st.voice_prob - 0.87).abs() < 1e-6);
+        assert!((st.gain_db - 6.0).abs() < 1e-6);
+        assert!(st.auto_level);
+        assert!(st.presence);
+        assert_eq!(st.frames, 589);
+        assert_eq!(st.buffer, "2656/96000");
+        assert_eq!(st.peak_buf, 2740);
+        assert_eq!(st.underruns, 1);
+        assert!(parse_status_line("ok").is_none());
+        assert!(parse_status_line("").is_none());
     }
 
     #[test]

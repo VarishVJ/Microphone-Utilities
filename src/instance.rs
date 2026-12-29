@@ -56,6 +56,32 @@ pub fn acquire(_name: &str) -> Result<Option<InstanceGuard>> {
     Ok(Some(InstanceGuard))
 }
 
+/// Non-owning check for an existing named mutex. Unlike `acquire`, this never
+/// creates or owns the mutex, so a status poll cannot race a starting processor.
+#[cfg(windows)]
+#[cfg_attr(not(all(windows, feature = "gui")), allow(dead_code))]
+pub fn exists(name: &str) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let handle = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, wide.as_ptr());
+        if handle.is_null() {
+            false
+        } else {
+            CloseHandle(handle);
+            true
+        }
+    }
+}
+
+#[cfg(not(windows))]
+#[cfg_attr(not(all(windows, feature = "gui")), allow(dead_code))]
+pub fn exists(_name: &str) -> bool {
+    false
+}
+
 /// Short-lived cross-process lock for read-modify-write updates to shared state
 /// files (e.g. `features.toml`). Waits up to `timeout_ms` for a concurrent
 /// holder and returns `Ok(None)` on timeout.
@@ -123,9 +149,12 @@ mod tests {
     #[test]
     fn second_acquire_is_rejected_until_first_guard_drops() {
         let name = format!("Local\\MicrophoneUtilitiesTest-{}", std::process::id());
+        assert!(!exists(&name));
         let first = acquire(&name).unwrap().expect("first acquire should succeed");
+        assert!(exists(&name));
         assert!(acquire(&name).unwrap().is_none(), "second acquire must be rejected");
         drop(first);
+        assert!(!exists(&name));
         assert!(acquire(&name).unwrap().is_some(), "mutex should be reusable after drop");
     }
 }

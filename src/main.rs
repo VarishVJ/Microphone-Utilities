@@ -1,4 +1,6 @@
-﻿use anyhow::{Context, Result};
+﻿#![cfg_attr(all(windows, feature = "gui", not(test)), windows_subsystem = "windows")]
+
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use std::path::PathBuf;
@@ -108,11 +110,20 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub uninstall_autostart: bool,
 
-    /// Uninstall Microphone Utilities: stop the running app, remove shortcuts,
-    /// Apps & Features registration, and auto-start, then delete the program folder.
-    /// Your profile, settings, and feature state are kept.
+    /// Uninstall Microphone Utilities: stop the running app and remove shortcuts,
+    /// Apps & Features registration, and auto-start. Deletion of the program folder
+    /// is optional (you are asked; use --remove-files or --keep-files to skip the prompt).
+    /// Your profile, settings, and feature state are always kept.
     #[arg(long, global = true)]
     pub uninstall: bool,
+
+    /// With --uninstall: keep the program files and remove only shortcuts, startup, and registration.
+    #[arg(long, global = true, conflicts_with = "remove_files")]
+    pub keep_files: bool,
+
+    /// With --uninstall: delete the installed program folder without prompting.
+    #[arg(long, global = true)]
+    pub remove_files: bool,
 
     /// Output peak ceiling in dBFS for the brickwall limiter (default -0.5).
     #[arg(long, global = true, allow_hyphen_values = true)]
@@ -465,7 +476,7 @@ impl SharedState {
 /// Profile-writing commands (enroll, label, calibrate) must not run while a live
 /// processor is active: the live instance holds the profile in memory and saves
 /// it on exit, which would overwrite external profile changes.
-fn acquire_profile_writer() -> Result<instance::InstanceGuard> {
+pub(crate) fn acquire_profile_writer() -> Result<instance::InstanceGuard> {
     instance::acquire(instance::INSTANCE_MUTEX_NAME)?.ok_or_else(|| {
         anyhow::anyhow!(
             "Microphone Utilities is already running; stop it before modifying the profile, or live-label with `send me` / `send not-me`"
@@ -486,12 +497,137 @@ fn resolve_config(cli: &Cli) -> Result<(PathBuf, PathBuf, Config)> {
     Ok((profile_path, settings_path, cfg))
 }
 
+#[cfg(all(windows, feature = "gui"))]
+fn setup_windows_stdio(has_args: bool) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Console::{
+        AttachConsole, GetStdHandle, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE,
+        STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+
+    unsafe fn open_device(name: &str, access: u32) -> HANDLE {
+        let wide: Vec<u16> = std::ffi::OsStr::new(name)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        CreateFileW(
+            wide.as_ptr(),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    }
+    unsafe fn has_handle(which: u32) -> bool {
+        let h = GetStdHandle(which);
+        !h.is_null() && h != INVALID_HANDLE_VALUE
+    }
+    unsafe {
+        let attached = has_args && AttachConsole(ATTACH_PARENT_PROCESS) != 0;
+        if attached {
+            // CLI mode from a terminal: print to that terminal.
+            if !has_handle(STD_OUTPUT_HANDLE) {
+                let h = open_device("CONOUT$", GENERIC_READ | GENERIC_WRITE);
+                if h != INVALID_HANDLE_VALUE {
+                    SetStdHandle(STD_OUTPUT_HANDLE, h);
+                }
+            }
+            if !has_handle(STD_ERROR_HANDLE) {
+                let h = open_device("CONOUT$", GENERIC_READ | GENERIC_WRITE);
+                if h != INVALID_HANDLE_VALUE {
+                    SetStdHandle(STD_ERROR_HANDLE, h);
+                }
+            }
+            if !has_handle(STD_INPUT_HANDLE) {
+                let h = open_device("CONIN$", GENERIC_READ | GENERIC_WRITE);
+                if h != INVALID_HANDLE_VALUE {
+                    SetStdHandle(STD_INPUT_HANDLE, h);
+                }
+            }
+        } else {
+            // App/tray mode with no terminal: send stray library prints to NUL
+            // so a missing console handle can never fail a write.
+            if !has_handle(STD_OUTPUT_HANDLE) {
+                let h = open_device("NUL", GENERIC_WRITE);
+                if h != INVALID_HANDLE_VALUE {
+                    SetStdHandle(STD_OUTPUT_HANDLE, h);
+                }
+            }
+            if !has_handle(STD_ERROR_HANDLE) {
+                let h = open_device("NUL", GENERIC_WRITE);
+                if h != INVALID_HANDLE_VALUE {
+                    SetStdHandle(STD_ERROR_HANDLE, h);
+                }
+            }
+            if !has_handle(STD_INPUT_HANDLE) {
+                let h = open_device("NUL", GENERIC_READ);
+                if h != INVALID_HANDLE_VALUE {
+                    SetStdHandle(STD_INPUT_HANDLE, h);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(windows, feature = "gui"))]
+fn native_message_box(title: &str, text: &str, is_error: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK,
+    };
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let body = wide(text);
+    let caption = wide(title);
+    let icon = if is_error { MB_ICONERROR } else { MB_ICONINFORMATION };
+    unsafe {
+        MessageBoxW(std::ptr::null_mut(), body.as_ptr(), caption.as_ptr(), MB_OK | icon);
+    }
+}
+
 fn main() -> Result<()> {
+    #[cfg(all(windows, feature = "gui"))]
+    let no_args = std::env::args_os().len() <= 1;
+    #[cfg(all(windows, feature = "gui"))]
+    setup_windows_stdio(!no_args);
+
+    // The installed Windows app is a real windowed application: double-clicking
+    // the EXE or a shortcut opens the native app directly, with no terminal.
+    #[cfg(all(windows, feature = "gui"))]
+    if no_args {
+        let result = (|| -> Result<()> {
+            let profile_path = config::resolve_profile_path(None)?;
+            if update::apply_pending_on_startup(&profile_path) {
+                return Ok(());
+            }
+            gui::run(profile_path)
+        })();
+        if let Err(e) = &result {
+            native_message_box(
+                "Microphone Utilities",
+                &format!("Microphone Utilities could not start:\n{:#}", e),
+                true,
+            );
+        }
+        return result;
+    }
+
     let cli = Cli::parse();
 
     if cli.uninstall {
         let profile_path = config::resolve_profile_path(cli.profile.clone())?;
-        uninstall::run(&profile_path)?;
+        let mode = if cli.keep_files {
+            uninstall::RemoveMode::Keep
+        } else if cli.remove_files {
+            uninstall::RemoveMode::Remove
+        } else {
+            uninstall::RemoveMode::Ask
+        };
+        uninstall::run(&profile_path, mode)?;
         return Ok(());
     }
     if cli.uninstall_autostart {

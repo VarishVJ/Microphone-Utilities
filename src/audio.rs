@@ -12,6 +12,29 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Enumerate input/output device names for the native app's device pickers.
+#[cfg_attr(not(all(windows, feature = "gui")), allow(dead_code))]
+pub fn device_names() -> Result<(Vec<String>, Vec<String>)> {
+    let host = cpal::default_host();
+    let mut inputs = Vec::new();
+    for d in host.input_devices()? {
+        if let Ok(name) = d.name() {
+            if !name.trim().is_empty() {
+                inputs.push(name);
+            }
+        }
+    }
+    let mut outputs = Vec::new();
+    for d in host.output_devices()? {
+        if let Ok(name) = d.name() {
+            if !name.trim().is_empty() {
+                outputs.push(name);
+            }
+        }
+    }
+    Ok((inputs, outputs))
+}
+
 pub fn list_devices() -> Result<()> {
     let host = cpal::default_host();
     println!("Input devices:");

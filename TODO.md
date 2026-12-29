@@ -4,13 +4,14 @@ Tracking board for **Microphone Utilities**. See [README.md](README.md) for usag
 
 ## Path to v1.0.0-beta.1
 
-The 0.5.0 milestone is halfway by version number, not a claim that the product is halfway through validation. v0.7.0 adds the native Rust UI, setup wizard, and a working self-uninstall. The beta gate is based on measurable reliability and user-facing readiness:
+The 0.5.0 milestone is halfway by version number, not a claim that the product is halfway through validation. v0.7.0 added the first native Rust UI, setup wizard, and a working self-uninstall; v0.8.0 turns it into a real standalone desktop app and makes program-folder removal on uninstall optional. The beta gate is based on measurable reliability and user-facing readiness:
 
 - [x] **v0.5.0 — CI baseline:** configure the automated test suite for Windows, Linux, and macOS plus the optional Windows tray build.
 - [x] **v0.6.0 — Automatic updates (shipped in v0.7.0):** verified GitHub Releases auto-updates, a Feature Manager Updates panel with a Check for updates button, and selectable install timing (immediate, background, on exit, next launch). The 0.6.0 build was not published as a separate release because 0.7.0 was made right after it.
 - [x] **v0.7.0 — Native Rust UI, setup wizard, reliable uninstall, published release:** egui settings window, Windows folder-picker setup wizard, `--uninstall` cleanup path, and the release workflow that builds/packages/smoke-tests Windows assets.
+- [x] **v0.8.0 — Native desktop app + optional uninstall removal:** GUI-subsystem EXE opens a full Rust/egui app (Home, Features, Updates, Recommendations) with Start/Stop, live telemetry, devices, and enrollment; Windows-native setup/uninstall integration; uninstall asks whether to remove the program folder and supports `--remove-files`/`--keep-files` and `uninstall.cmd /S`/`/KEEP`; published release with checksums.
 - [ ] **Next — Audio quality evidence:** add a redistributable, consented speech/noise fixture set and report latency, CPU, and objective quality metrics.
-- [ ] **v0.8.0 — Profile workflows:** support multiple named profiles with explicit import/export, live switching, and backward-compatible migration tests.
+- [ ] **v0.9.0 — Profile workflows:** support multiple named profiles with explicit import/export, live switching, and backward-compatible migration tests.
 - [ ] **v0.9.0 — Diagnostics and recovery:** add opt-in, bounded debug capture with clear privacy controls and tests for disk-full/interrupted writes.
 - [ ] **v0.10.0 — Release candidate hardening:** verify upgrade/uninstall behavior, checksums, profile migration, and documented support boundaries on each supported platform.
 - [ ] **v1.0.0-beta.1 — Beta readiness:** publish known limitations, collect reproducible issue reports, and require the release checklist and CI to pass before tagging.
@@ -36,6 +37,14 @@ The 0.5.0 milestone is halfway by version number, not a claim that the product i
 - [ ] **Windows named-pipe IPC with user DACL:** replace localhost TCP + token file with a per-user pipe, avoiding the fixed port entirely.
 
 ## Completed (implemented on top of the v0.1 baseline)
+
+### v0.8 native desktop app, optional uninstall removal & Windows integration
+- [x] **Real native desktop app (Windows GUI subsystem):** the installed EXE is a windowed Rust app (no terminal). No arguments or shortcuts open the full egui/eframe window: Home (Start/Stop background processor, live telemetry and controls, input/output device pickers, sound settings, voice profile summary, background enrollment with progress), Features, Updates, and Recommendations. CLI arguments still attach the console; `ui` opens the window explicitly; closing the window leaves the background processor running.
+- [x] **Optional program-folder removal on uninstall:** bare `--uninstall` asks with a native Yes/No/Cancel dialog (Yes removes the folder, No keeps files, Cancel aborts); `--remove-files` and `--keep-files` are explicit flags; `uninstall.cmd /S` removes and `/KEEP` keeps; the batch fallback respects KEEP; portable copies are never deleted.
+- [x] **Windows-native setup/uninstall integration:** `mu-setup.exe` and the app are GUI-subsystem programs with parent-console attach when run with arguments; shortcuts launch the app with no arguments; Apps & Features `UninstallString` runs the app's uninstall prompt and `QuietUninstallString` runs silent removal; added `InstallDate` and `EstimatedSize`; setup completion text and shortcut output updated.
+- [x] **Tray/polish:** tray double-click opens the app window; menu text is **Open Microphone Utilities…**; IPC `request_command` + `LiveStatus` parsing; audio device enumeration; clean warnings across default/gui/tray builds.
+- [x] **Release workflow smoke tests:** Start-Process-based GUI-exe output capture; tests `--version`, `--uninstall --remove-files`, `--uninstall --keep-files` then remove, `uninstall.cmd /S`, and `uninstall.cmd /KEEP` then `/S`.
+- [x] **Tests:** 63 main + 6 setup-stub tests on Linux/macOS, plus the Windows-only mutex test and Windows tray GUI tests on Windows.
 
 ### v0.7 native UI, setup wizard, uninstall & release
 - [x] **Native Rust UI:** egui/eframe window (`microphone-utilities ui`, feature `gui`, included by `tray`) with Updates, Features, and Uninstall recommendations sections; tray opens the native window instead of a browser (browser Feature Manager remains as fallback); programmatic window icon.
