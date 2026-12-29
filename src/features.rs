@@ -1035,18 +1035,20 @@ mod tests {
         let profile = dir.join("profile.toml");
         let now = 100 * DAY_SECS;
         let mut seed = FeatureState::default_all(now);
-        seed.last_used.insert("autostart".into(), now - 40 * DAY_SECS);
+        // Use a feature available on every platform; the persisted merge is
+        // the same for platform-specific startup marks such as `autostart`.
+        seed.last_used.insert("voice-isolation".into(), now - 40 * DAY_SECS);
         seed.save(&profile).unwrap();
 
         let mut tracker = UsageTracker::load(&profile, now).unwrap();
-        tracker.mark_used("autostart", now);
+        tracker.mark_used("voice-isolation", now);
         // Simulate `send quit` persisting an IPC usage mark after startup while
-        // the tracker still holds the newer in-memory autostart timestamp.
+        // the tracker still holds the newer in-memory startup timestamp.
         mark_features_used(&profile, &["ipc-control"], now).unwrap();
         tracker.flush(now);
 
         let state = FeatureState::load_or_default(&profile, now).unwrap();
-        assert_eq!(state.last_used.get("autostart"), Some(&now));
+        assert_eq!(state.last_used.get("voice-isolation"), Some(&now));
         assert_eq!(state.last_used.get("ipc-control"), Some(&now));
         let _ = std::fs::remove_dir_all(&dir);
     }
