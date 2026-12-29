@@ -328,6 +328,28 @@
     </div>
   </div>
 
+  <section class="panel" id="updatesPanel">
+    <div class="section-head">
+      <div>
+        <h2>Updates</h2>
+        <p>Current version <strong id="updCurrent">...</strong>. <span id="updStatusText">Loading update status...</span></p>
+      </div>
+      <button type="button" class="btn primary" id="updCheckBtn">Check for updates</button>
+    </div>
+    <label class="switch-row">
+      <input type="checkbox" id="updAuto">
+      <span>
+        <strong>Check for updates automatically</strong>
+        <small>Checks GitHub Releases on startup and every 24 hours. Downloads are verified with SHA-256 before they are staged.</small>
+      </span>
+    </label>
+    <fieldset>
+      <legend>When to install an update</legend>
+      <div id="updModes"></div>
+      <p class="hint" id="updModeHint"></p>
+    </fieldset>
+  </section>
+
   <section class="panel">
     <div class="section-head">
       <div>
@@ -392,6 +414,8 @@
   var state = null;
   var installSelection = null;
   var recSelection = null;
+  var updateState = null;
+  var updPollTimer = null;
 
   var X_ICON = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>';
   var GEAR_ICON = '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1.08-1.5 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.5-1.08 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>';
@@ -430,6 +454,54 @@
       throw new Error(data.message || ("Request failed (" + res.status + ")"));
     }
     return data;
+  }
+  async function loadUpdate() {
+    try {
+      updateState = await api("/api/update");
+      renderUpdate();
+    } catch (e) {
+      var el = $("updStatusText");
+      if (el) el.textContent = "Update status unavailable: " + (e.message || e);
+    }
+  }
+  function renderUpdate() {
+    if (!updateState) return;
+    $("updCurrent").textContent = "v" + updateState.current_version;
+    var stateLabels = {
+      idle: "Idle",
+      checking: "Checking...",
+      "up-to-date": "Up to date",
+      downloading: "Downloading...",
+      ready: "Update ready",
+      error: "Update failed"
+    };
+    var line = stateLabels[updateState.state] || updateState.state;
+    if (updateState.message) line += " - " + updateState.message;
+    if (updateState.pending_version) line += " (v" + updateState.pending_version + " staged)";
+    $("updStatusText").textContent = line;
+    $("updAuto").checked = !!updateState.auto_update;
+    var busy = updateState.state === "checking" || updateState.state === "downloading";
+    $("updCheckBtn").disabled = busy;
+    $("updCheckBtn").textContent = busy ? "Checking for updates..." : "Check for updates";
+    var modes = updateState.modes || [];
+    $("updModes").innerHTML = modes.map(function (m) {
+      var checked = m.id === updateState.update_mode;
+      return '<label class="never-item"><input type="radio" name="updMode" data-mode-id="' + esc(m.id) + '"' + (checked ? ' checked' : '') + '>' +
+        '<span><strong>' + esc(m.label) + '</strong> <small style="color:var(--muted)">' + esc(m.description) + '</small></span></label>';
+    }).join("");
+    var selected = modes.filter(function (m) { return m.id === updateState.update_mode; })[0];
+    $("updModeHint").textContent = selected ? selected.description : "";
+    clearTimeout(updPollTimer);
+    if (busy) updPollTimer = setTimeout(loadUpdate, 1000);
+  }
+  async function saveUpdateSettings(params) {
+    try {
+      var res = await sendAction(Object.assign({ action: "update_settings" }, params));
+      toast(res.message || "Update settings saved");
+      await loadUpdate();
+    } catch (e) {
+      toast(e.message || String(e), true);
+    }
   }
   async function loadState() {
     state = await api("/api/state");
@@ -607,6 +679,15 @@
       doAction({ action: "uninstall", features: target.dataset.id });
       return;
     }
+    if (target.id === "updCheckBtn") {
+      sendAction({ action: "update_check" }).then(function (res) {
+        toast(res.message || "Checking for updates...");
+        setTimeout(loadUpdate, 400);
+      }).catch(function (e) {
+        toast(e.message || String(e), true);
+      });
+      return;
+    }
     if (target.dataset.preset === "minimal") {
       installSelection = new Set(["voice-isolation"]);
       render();
@@ -628,6 +709,14 @@
 
   document.addEventListener("change", function (ev) {
     var t = ev.target;
+    if (t && t.id === "updAuto") {
+      saveUpdateSettings({ auto_update: t.checked ? "true" : "false" });
+      return;
+    }
+    if (t && t.dataset && t.dataset.modeId) {
+      saveUpdateSettings({ update_mode: t.dataset.modeId });
+      return;
+    }
     if (t && t.dataset && t.dataset.installId) {
       if (!installSelection) installSelection = new Set();
       if (t.checked) installSelection.add(t.dataset.installId); else installSelection.delete(t.dataset.installId);
@@ -659,7 +748,7 @@
 
   loadState().catch(function (e) {
     toast("Could not load feature state: " + (e.message || e), true);
-  });
+  }).then(function () { return loadUpdate(); });
 })();
 </script>
 </body>

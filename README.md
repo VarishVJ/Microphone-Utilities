@@ -6,7 +6,7 @@ The goal: **only your voice gets through** — even when parents, roommates, or 
 
 Choose between a **plain background process** (lowest overhead, no UI) or an optional **system-tray mode** with a menu for quick controls. A Windows setup EXE, terminal calibration HUD, daemon detach, and per-user logon auto-start are included. Features are modular: pick just the voice-isolation segment at install time, add or remove features later, and optionally get recommendations for uninstalling features you have not used for a long time.
 
-> **Honest expectations:** This is v0.4 built with lightweight DSP + an enrolled acoustic profile, **not** a neural source-separation model. It can strongly suppress voices that don't match your enrolled pitch/spectral signature and environmental noise, but a single mic physically capturing overlapping speech cannot be separated perfectly. See [TODO.md](TODO.md) for the planned ML upgrade path and [AGENTS.md](AGENTS.md) for architecture and maintainer notes.
+> **Honest expectations:** This is v0.6 built with lightweight DSP + an enrolled acoustic profile, **not** a neural source-separation model. It can strongly suppress voices that don't match your enrolled pitch/spectral signature and environmental noise, but a single mic physically capturing overlapping speech cannot be separated perfectly. See [TODO.md](TODO.md) for the planned ML upgrade path and [AGENTS.md](AGENTS.md) for architecture and maintainer notes.
 
 ## Features
 
@@ -27,6 +27,7 @@ Choose between a **plain background process** (lowest overhead, no UI) or an opt
 - **Background friendly** — `--daemon` detaches cleanly (`CreateProcessW` with an explicit handle list, so shells/pipes don't hang), `--log-file <PATH>` captures daemon stdout/stderr with 5 MB rotation to `<path>.old`, and `--install-autostart` / `--uninstall-autostart` manage a per-user HKCU Run entry with no admin rights. The Run value launches a generated hidden VBScript wrapper (`autostart-hidden.vbs`, run via `wscript.exe //B //Nologo`) so logon has no console flash; uninstall removes both the registry value and wrapper script. If the executable moves while auto-start is installed, the next live run self-heals a missing/stale wrapper and registry pointer for the current executable (without creating an entry if you never opted in). A single-instance guard prevents two live processors from competing for the mic, and profile-editing commands refuse to overwrite a running instance's profile.
 - **Offline WAV processing** — `process in.wav out.wav` runs the exact same DSP pipeline without audio hardware, zero-pads the final partial frame, flushes the resampler tail on both resampling passes, and preserves the exact input length. Batch mode accepts a directory of top-level `.wav` files and an output directory, prints per-file progress, continues past individual failures, and never overwrites existing output files (`name.processed.wav`, `name.processed.2.wav`, ...).
 - **Windows setup & portable builds** — the release ships a self-extracting setup EXE with an interactive or silent per-user installer, Start Menu/Desktop shortcuts, optional logon auto-start, an Apps & Features uninstaller, and embedded `README.md`/`LICENSE`, plus portable tray and lean zip builds with SHA-256 checksums.
+- **Automatic updates** — checks GitHub Releases automatically (at startup and every 24 hours) and offers a **Check for updates** button in the Feature Manager UI and tray menu. Choose when updates install: **immediately**, **in the background**, **when the app is closed**, or **on the next launch**. Downloads use `curl.exe`, are verified against the release's `SHA256SUMS.txt`, staged beside your profile, and swapped in by a small hidden PowerShell helper that waits for the app to exit (and optionally restarts it). Disable automatic checks or change the timing in the UI, `settings.toml`, or with `microphone-utilities update ...`.
 - **Two run modes** — `--mode background` (default, no GUI, smallest footprint) and `--mode tray` (requires `--features tray`).
 - **Low CPU** — optimized Rust release build, default 1024-point real FFT per 256-sample hop with 4x pitch decimation, preallocated allocation-free pitch scratch buffers, and zero audio-thread allocations. DSP costs roughly 20–50 µs per frame at normal latency on typical hardware (~0.5–1% of one core); choose `--latency-ms ultra` only when the extra CPU is acceptable. No Python runtime, no model inference.
 - **Modular features + Feature Manager** — install/uninstall feature segments during setup or later (CLI or the local browser UI), track feature usage, and surface uninstall recommendations for features unused for a long time (with a one-click off switch and a settings gear right on the recommendation).
@@ -45,6 +46,7 @@ The app ships as one binary; **installing a feature** enables its segment in `fe
 | `offline-processing` | Offline WAV cleanup and batch folder processing (`process in.wav out.wav` or `process in_dir out_dir`) |
 | `tray-ui` | System tray menu (only in builds with `--features tray`) |
 | `autostart` | Per-user HKCU Run logon entry (`--install-autostart`, Windows only) |
+| `auto-update` | Automatic GitHub Releases checks, Check for updates button, and selectable install timing (Windows only) |
 
 - **Choose features at install time:**
   ```powershell
@@ -61,7 +63,7 @@ The app ships as one binary; **installing a feature** enables its segment in `fe
   microphone-utilities features uninstall stereo-presence
   microphone-utilities features manage
   ```
-- **Gating:** commands and live paths for an uninstalled segment are rejected or turned off. Uninstalling `auto-level` or `stereo-presence` takes effect live (and updates `settings.toml`); uninstalling `ipc-control` stops the live IPC server and removes `ipc.token`; without `tray-ui`, `--mode tray` falls back to background mode; `--install-autostart` requires `autostart` and removing `autostart` removes the HKCU Run entry.
+- **Gating:** commands and live paths for an uninstalled segment are rejected or turned off. Uninstalling `auto-level` or `stereo-presence` takes effect live (and updates `settings.toml`); uninstalling `ipc-control` stops the live IPC server and removes `ipc.token`; without `tray-ui`, `--mode tray` falls back to background mode; `--install-autostart` requires `autostart` and removing `autostart` removes the HKCU Run entry; `update` commands and automatic checks require `auto-update`, and removing `auto-update` discards any staged update.
 - **Usage tracking & recommendations:** the live processor and one-shot commands record last-used timestamps. By default a non-core installed feature unused for **30 days** is recommended for uninstall (shown at startup, in `features list`, in the tray menu, and in the Feature Manager UI). Core features are never recommended.
   ```powershell
   microphone-utilities features recommend                       # show current recommendations
@@ -74,6 +76,19 @@ The app ships as one binary; **installing a feature** enables its segment in `fe
   ```
 - **Feature Manager UI:** `features manage` (or `manage`, or the tray menu's "Features and recommendations…") starts a small token-protected localhost server and opens your browser. The random per-session token protects actions from other local pages; press Ctrl+C in the terminal to stop the server. Each recommendation card has a **cancel icon** (hover: *"Turn off these recommendations"*) that turns recommendations off everywhere, and a **gear icon** that opens detailed settings (master toggle, inactivity threshold in days, per-feature never-recommend, reset usage). The header gear opens the same settings dialog at any time. Installer mode (`install --ui --no-open` prints the URL without launching a browser) shows the feature picker and presets.
 - **Auto-start usage:** the HKCU Run entry launches the app with `--daemon --autostarted`; the hidden `--autostarted` flag marks the `autostart` feature as used so it is not recommended for removal.
+
+## Automatic updates
+
+When the `auto-update` feature is installed (Windows), the app checks the latest [GitHub Release](https://github.com/VarishVJ/Microphone-Utilities/releases/latest) at startup and every 24 hours while running. The **Feature Manager UI** has an **Updates** panel with a **Check for updates** button, an automatic-checks toggle, and the install timing selector; the tray menu also has **Check for updates**. `microphone-utilities update check|install|status|mode <MODE>` works from the CLI.
+
+| Timing (`update_mode`) | Behavior |
+| --- | --- |
+| `immediate` | Install as soon as the update is downloaded and restart the app. |
+| `background` | Download silently while the app runs; install at the next app exit and reopen the new version automatically. |
+| `on-exit` | Install when the app is closed; it does not reopen automatically. |
+| `next-launch` (default) | Keep the update staged and apply it the next time the app starts. |
+
+The updater picks the tray zip for tray-enabled builds (lean zip otherwise) from the release assets, downloads it and `SHA256SUMS.txt` with `curl.exe`, verifies the SHA-256 hash, extracts `microphone-utilities.exe`, and stages it under `updates/` beside `profile.toml` (`pending.json`). A generated hidden PowerShell helper waits for the running process to exit, copies the new executable over the old one with retries, removes the staged copy, and optionally relaunches the app with the same arguments. A restart is scheduled at most once per process. `--install-update` is not needed: staging happens automatically; startup applies any staged newer version before audio or IPC starts. Set `MU_UPDATE_REPO=owner/repo` to point checks at a fork. Updates require Windows with `curl.exe` and PowerShell available (included with supported Windows versions).
 
 ## How routing works
 
@@ -108,14 +123,14 @@ microphone-utilities --mode tray --output "CABLE Input"
 
 #### Install from the Windows setup EXE (recommended)
 
-Download `microphone-utilities-v0.4.0-windows-x64-setup.exe` from [GitHub Releases](https://github.com/VarishVJ/Microphone-Utilities/releases). Double-click to install for the current user (no admin rights needed). It installs the tray-enabled build to `%LOCALAPPDATA%\Programs\Microphone Utilities`, creates a Start Menu shortcut that launches `--mode tray`, optionally creates a Desktop shortcut and enables logon auto-start, and registers an uninstaller under **Settings → Apps → Installed apps** (or run `uninstall.cmd` in the install folder). Uninstalling removes the app files, shortcuts, auto-start entry, and install directory while keeping your voice profile, settings, and feature state.
+Download `microphone-utilities-v0.6.0-windows-x64-setup.exe` from [GitHub Releases](https://github.com/VarishVJ/Microphone-Utilities/releases). Double-click to install for the current user (no admin rights needed). It installs the tray-enabled build to `%LOCALAPPDATA%\Programs\Microphone Utilities`, creates a Start Menu shortcut that launches `--mode tray`, optionally creates a Desktop shortcut and enables logon auto-start, and registers an uninstaller under **Settings → Apps → Installed apps** (or run `uninstall.cmd` in the install folder). Uninstalling removes the app files, shortcuts, auto-start entry, and install directory while keeping your voice profile, settings, and feature state.
 
 Silent/scripted install examples:
 
 ```powershell
-.\microphone-utilities-v0.4.0-windows-x64-setup.exe /S
-.\microphone-utilities-v0.4.0-windows-x64-setup.exe /S /DIR="D:\Apps\Microphone Utilities" /AUTOSTART /DESKTOP /STARTMENU
-.\microphone-utilities-v0.4.0-windows-x64-setup.exe /S /NOADDREMOVE /NOSTARTMENU /NODESKTOP
+.\microphone-utilities-v0.6.0-windows-x64-setup.exe /S
+.\microphone-utilities-v0.6.0-windows-x64-setup.exe /S /DIR="D:\Apps\Microphone Utilities" /AUTOSTART /DESKTOP /STARTMENU
+.\microphone-utilities-v0.6.0-windows-x64-setup.exe /S /NOADDREMOVE /NOSTARTMENU /NODESKTOP
 ```
 
 Run the setup with `--help` for all options (`/S` or `--silent`, `/DIR=<path>` or `--dir <path>`, `/AUTOSTART`, `/NOAUTOSTART`, `/DESKTOP`, `/NODESKTOP`, `/STARTMENU`, `/NOSTARTMENU`, `/NOADDREMOVE`). Silent install defaults to no auto-start and no Desktop shortcut, with a Start Menu shortcut. Prefer a portable copy? The release also includes `...-windows-x64-tray.zip` and `...-windows-x64-lean.zip` (no tray), plus `SHA256SUMS.txt` and per-asset `.sha256` files.
@@ -136,7 +151,7 @@ rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
 cargo +stable-x86_64-pc-windows-gnu build --release --features tray
 ```
 
-The binary is at `target\release\microphone-utilities.exe`. Omit `--features tray` if you only want the lean background process. Run `cargo test` for the unit test suite (58 tests: 55 main + 3 setup stub; `--features tray` also passes). A test PR exists to check the review flow; it does not change runtime behavior. After building, choose features with `microphone-utilities install` (all available), `install --only voice-isolation` (minimal), or `install --ui` (browser picker).
+The binary is at `target\release\microphone-utilities.exe`. Omit `--features tray` if you only want the lean background process. Run `cargo test` for the unit test suite (64 tests: 61 main + 3 setup stub; `--features tray` also passes). After building, choose features with `microphone-utilities install` (all available), `install --only voice-isolation` (minimal), or `install --ui` (browser picker).
 
 ### 2. Enroll your voice
 
@@ -262,6 +277,8 @@ Global options may appear before or after the subcommand.
 | `--noise-gate-attack <0.001..0.25>` | EMA learning rate for the adaptive noise floor (default `0.02`; higher adapts faster) |
 | `--transient-suppression` / `--no-transient-suppression` | Force spectral-flux transient (click/tap) suppression on/off, overriding `settings.toml` (default on) |
 | `--true-peak-limiter` / `--no-true-peak-limiter` | Force the 4× oversampled inter-sample true-peak limiter on/off, overriding `settings.toml` (default on) |
+| `--auto-update` / `--no-auto-update` | Force automatic update checks on/off |
+| `--update-mode immediate\|background\|on-exit\|next-launch` | When downloaded updates install (default `next-launch`) |
 | `--stats` | Print DSP/CPU/latency telemetry every 1 s instead of 5 s |
 | `--save-settings` | Persist effective settings (including CLI overrides) to `settings.toml` |
 | `--daemon` | Detach into a clean background process and return immediately (Windows) |
@@ -285,6 +302,10 @@ Global options may appear before or after the subcommand.
 | `features install FEATURE,...` / `features uninstall FEATURE,...` | Add/remove feature segments; uninstall applies related side effects |
 | `features recommend [--days N] [--off\|--on] [--never FEATURE,...] [--clear-never] [--reset-usage]` | View/preview or configure unused-feature uninstall recommendations |
 | `features manage [--no-open]` / `manage [--no-open]` | Start the local Feature Manager UI (print URL with `--no-open`) |
+| `update [status]` | Show update status, current/staged versions, and settings |
+| `update check` | Check GitHub Releases now (downloads and verifies a newer release, then stages it) |
+| `update install` | Stage/check and install the update now, then restart the app |
+| `update mode immediate\|background\|on-exit\|next-launch` | Save when updates install in `settings.toml` |
 
 ### Settings file
 
@@ -308,11 +329,13 @@ adaptive_noise_strength = 0.9  # max per-band attenuation multiplier, 0..1
 adaptive_noise_attack = 0.02   # noise-floor EMA rate, 0.001..0.25
 transient_suppression = true   # spectral-flux click/tap suppression
 true_peak_limiter = true       # 4x oversampled inter-sample limiter
+auto_update = true             # check GitHub Releases automatically
+update_mode = "next-launch"    # immediate | background | on-exit | next-launch
 input = "HP Webcam"          # optional device substring
 output = "CABLE Input"       # optional device substring
 ```
 
-- Explicit CLI flags override the file for that run; they are **not** written on exit. Use `--save-settings` to commit them. `--latency-ms` writes the corresponding `fft_len`/`hop` pair when saved; `--noise-gate-strength`/`--noise-gate-attack` override `adaptive_noise_strength`/`adaptive_noise_attack`; `--transient-suppression`/`--no-transient-suppression` and `--true-peak-limiter`/`--no-true-peak-limiter` override the two booleans.
+- Explicit CLI flags override the file for that run; they are **not** written on exit. Use `--save-settings` to commit them. `--latency-ms` writes the corresponding `fft_len`/`hop` pair when saved; `--noise-gate-strength`/`--noise-gate-attack` override `adaptive_noise_strength`/`adaptive_noise_attack`; `--transient-suppression`/`--no-transient-suppression` and `--true-peak-limiter`/`--no-true-peak-limiter` override the two booleans; `--auto-update`/`--no-auto-update` and `--update-mode <MODE>` override the update fields. Older `settings.toml` files get `auto_update = true` and `update_mode = "next-launch"`.
 - Editing DSP fields in the file while running hot-reloads immediately; malformed files are ignored with a log message and numeric values are sanitized/clamped (NaN/inf replaced, blank device names cleared, invalid FFT/hop geometry repaired). Changing `input`/`output` or `fft_len`/`hop` **reconfigures the processor and reopens the audio streams live** (logs `live FFT frame/hop change ...` / `live audio device change ...` and `reopening audio stream`), with retry/backoff if a device is temporarily unavailable; a live input switch saves the old device's learned noise profile and restores/resets for the new one. Older `settings.toml` files without the new fields get the defaults (`adaptive_noise_strength = 0.9`, `adaptive_noise_attack = 0.02`, `transient_suppression = true`, `true_peak_limiter = true`).
 - Live changes from `send` or the tray (gain, isolation, auto-level, presence, presence strength) are saved immediately to `settings.toml` by updating only that field.
 - Writes are atomic (temp file + rename) so a crash cannot leave half-written settings or profile files.
@@ -381,6 +404,13 @@ See [TODO.md](TODO.md) for the full tracking board and [AGENTS.md](AGENTS.md) fo
 - [ ] **Controls & packaging:** GUI calibration wizard (`egui`), multi-profile switching, diagnostics recorder, MSI/winget/Scoop packaging and Windows Service option, macOS/Linux verification, localization/accessibility.
 - [ ] **Security, reliability & benchmarks:** Windows named-pipe IPC with user DACL, speech-fixture benchmark harness (SI-SDR / PESQ / STOI).
 
+### Completed (v0.6)
+
+- [x] **Automatic updates + Check for updates button:** GitHub Releases checks on startup and every 24 hours while the live processor runs; Feature Manager **Updates** panel with a **Check for updates** button, automatic-checks toggle, and timing selector; tray **Check for updates** item; `update check|install|status|mode` CLI commands and `--auto-update`/`--no-auto-update`/`--update-mode` flags; `auto-update` feature gate.
+- [x] **Selectable install timing:** `update_mode` in `settings.toml` supports `immediate`, `background`, `on-exit`, and `next-launch`; updates are downloaded with `curl.exe`, verified against the release `SHA256SUMS.txt` hash, extracted, and staged under `updates/` beside the profile; a hidden PowerShell helper swaps the executable after exit and restarts when requested; staged updates apply on startup; removal of the `auto-update` feature discards staged files.
+- [x] **Debug and performance improvements:** settings hot-reload now checks file size/mtime before reading `settings.toml` (no more four disk reads per second while idle); per-frame manual gain conversion in the DSP is computed once instead of twice; the update swap helper is scheduled at most once per process even when both the control loop and exit path request it; update downloads and network checks run on a background thread and control-loop polling of the staging file is throttled to every 2 seconds.
+- [x] **Tests:** 64 total (61 main + 3 setup stub): adds release JSON parsing/asset selection, semver comparison, checksum parsing, update-mode/config sanitization, restart argument quoting, and staged-update/status JSON tests; Feature Manager UI tests cover the `/api/update` endpoint and the Check for updates button.
+
 ### Completed (v0.4)
 
 - [x] **Live stream recovery & live reconfiguration:** audio supervisor (`run_live`/`run_live_once`) reopens capture/output streams with interruptible exponential backoff (250 ms..5 s) on stream errors/device unplug; live settings changes to `fft_len`/`hop` or `input`/`output` queue a pending config and reopen the streams through `Processor::reconfigure` (FFT plans/windows/COLA/buffers rebuilt, noise/profile preserved) instead of waiting for restart; stream error callbacks request a restart rather than killing the process.
@@ -423,7 +453,7 @@ See [TODO.md](TODO.md) for the full tracking board and [AGENTS.md](AGENTS.md) fo
 - [x] Per-user HKCU Run auto-start (`--install-autostart` / `--uninstall-autostart`) + `CreateProcessW` handle-list `--daemon` detach + `--log-file` append logging with 5 MB `<path>.old` rotation.
 - [x] Single-instance named-mutex guard (live processor + profile-writing commands), true high-water ring telemetry (`peak_buf`), AGC gain reset when auto-level is disabled, profile corruption validation (`load_or_default`), mono output fallback, `i32`/`u32`/`f64` live formats, and WAV decode error propagation.
 - [x] **Modular feature management + Feature Manager UI:** install-time feature selection (`install`, `install --only`, `install --ui`), post-install install/uninstall (`features install/uninstall`, browser UI), `features.toml` state beside the profile, runtime gates for audio segments/CLI commands/IPC/tray/auto-start, per-feature usage tracking, unused-feature uninstall recommendations (default 30 days), cancel icon ("Turn off these recommendations") and gear settings dialog, and cross-process feature-state locking with usage-merge on flush.
-- [x] Unit test suite (32 tests covering pitch, features, profile scoring/corruption handling, unity gain, limiter, raw RMS, AGC disable reset, isolation gate, windowed-sinc resampler/chunk invariance, drift servo, spatial mono compatibility, 8-bit/16-bit/float WAV, config sanitize, IPC parse/token, Windows arg quoting, single-instance mutex, feature catalog/install/uninstall/gates/recommendations, usage-tracker merge, and Feature Manager HTTP actions). v0.2 adds 7 more (39 total): FFT/hop geometry validation, pitch scratch equivalence, per-geometry COLA unity gain, per-band noise-floor attenuation, spatial zero-ITD delay/live ITD update, offline WAV length/tail preservation, and hidden VBScript escaping. v0.3/v0.4 bring the suite to 58 tests (55 main + 3 setup stub).
+- [x] Unit test suite (32 tests covering pitch, features, profile scoring/corruption handling, unity gain, limiter, raw RMS, AGC disable reset, isolation gate, windowed-sinc resampler/chunk invariance, drift servo, spatial mono compatibility, 8-bit/16-bit/float WAV, config sanitize, IPC parse/token, Windows arg quoting, single-instance mutex, feature catalog/install/uninstall/gates/recommendations, usage-tracker merge, and Feature Manager HTTP actions). v0.2 adds 7 more (39 total): FFT/hop geometry validation, pitch scratch equivalence, per-geometry COLA unity gain, per-band noise-floor attenuation, spatial zero-ITD delay/live ITD update, offline WAV length/tail preservation, and hidden VBScript escaping. v0.3/v0.4 bring the suite to 58 tests (55 main + 3 setup stub); v0.6 adds 6 update tests (64 total: 61 main + 3 setup stub).
 
 ### Agent notes
 

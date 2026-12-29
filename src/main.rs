@@ -20,6 +20,7 @@ mod instance;
 mod ipc;
 mod noise_profile;
 mod profile;
+mod update;
 #[cfg(feature = "tray")]
 mod tray;
 
@@ -144,6 +145,18 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub no_true_peak_limiter: bool,
 
+    /// Force automatic update checks on, overriding settings.toml.
+    #[arg(long, global = true, conflicts_with = "no_auto_update")]
+    pub auto_update: bool,
+
+    /// Disable automatic update checks.
+    #[arg(long, global = true)]
+    pub no_auto_update: bool,
+
+    /// When to install updates: immediate, background, on-exit, or next-launch.
+    #[arg(long, global = true, value_enum, value_name = "MODE")]
+    pub update_mode: Option<UpdateModeArg>,
+
     /// Print detailed DSP/CPU telemetry every second instead of every 5 seconds.
     #[arg(long, global = true)]
     pub stats: bool,
@@ -184,6 +197,29 @@ impl LatencyPreset {
             LatencyPreset::Low => (512, 128),
             LatencyPreset::Normal => (1024, 256),
             LatencyPreset::Ultra => (256, 64),
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+pub enum UpdateModeArg {
+    /// Install right away and restart the app.
+    Immediate,
+    /// Download silently; install at the next app exit and restart automatically.
+    Background,
+    /// Install when the app is closed (no automatic restart).
+    OnExit,
+    /// Install when the app starts again.
+    NextLaunch,
+}
+
+impl UpdateModeArg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UpdateModeArg::Immediate => "immediate",
+            UpdateModeArg::Background => "background",
+            UpdateModeArg::OnExit => "on-exit",
+            UpdateModeArg::NextLaunch => "next-launch",
         }
     }
 }
@@ -258,8 +294,29 @@ pub enum Command {
         #[arg(long)]
         no_open: bool,
     },
+    /// Automatic updates: check, install, show status, or set install timing.
+    Update {
+        #[command(subcommand)]
+        action: Option<UpdateAction>,
+    },
     /// Run the live processor (default if no subcommand given).
     Run,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum UpdateAction {
+    /// Check GitHub Releases for a newer version (downloads and stages it).
+    Check,
+    /// Install a staged update now (the app restarts after the swap).
+    Install,
+    /// Show update status and settings.
+    Status,
+    /// Set when updates install: immediate, background, on-exit, or next-launch.
+    Mode {
+        /// Install timing.
+        #[arg(value_enum)]
+        mode: UpdateModeArg,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -442,6 +499,14 @@ fn main() -> Result<()> {
 
     let profile_path = config::resolve_profile_path(cli.profile.clone())?;
     let now = features::now_unix();
+
+    // Apply a staged update before audio/IPC start. The generated helper waits
+    // for this process to exit, swaps the executable, and starts it again.
+    if matches!(&cli.command, None | Some(Command::Run))
+        && update::apply_pending_on_startup(&profile_path)
+    {
+        return Ok(());
+    }
 
     match cli.command.clone().unwrap_or(Command::Run) {
         Command::ListDevices => {
@@ -683,6 +748,40 @@ fn main() -> Result<()> {
             let input = cfg.input.clone();
             calibrate::run_calibrate(input.as_deref(), cfg, &mut profile, &profile_path)?;
             features::mark_features_used(&profile_path, &["calibration"], now)?;
+        }
+        Command::Update { action } => {
+            features::require_installed(&profile_path, "auto-update")?;
+            match action.unwrap_or(UpdateAction::Status) {
+                UpdateAction::Check => {
+                    let msg = update::check_blocking(&profile_path)?;
+                    println!("{}", msg);
+                }
+                UpdateAction::Install => {
+                    if !update::has_newer_staged_update(&profile_path) {
+                        let msg = update::check_blocking(&profile_path)?;
+                        println!("{}", msg);
+                    }
+                    if update::apply_pending_after_exit(&profile_path, true)? {
+                        let version = update::staged_update(&profile_path)
+                            .map(|s| s.version)
+                            .unwrap_or_default();
+                        println!("Installing update v{} and restarting Microphone Utilities...", version);
+                    } else {
+                        println!("No newer update is ready to install.");
+                    }
+                }
+                UpdateAction::Status => {
+                    print!("{}", update::format_status(&profile_path));
+                }
+                UpdateAction::Mode { mode } => {
+                    let settings = config::settings_path(&profile_path);
+                    let mut cfg = Config::load(&settings)?;
+                    cfg.update_mode = mode.as_str().to_string();
+                    cfg.save(&settings)?;
+                    println!("Update install timing set to '{}'.", mode.as_str());
+                }
+            }
+            features::mark_features_used(&profile_path, &["auto-update"], now)?;
         }
         Command::Run => {
             let (_, settings_path, mut cfg) = resolve_config(&cli)?;
@@ -1012,8 +1111,43 @@ fn run_processor(
         }
     }
 
+    // Install a staged update now when the selected timing asks for it at exit.
+    apply_update_on_exit(
+        &profile_path,
+        &settings_path,
+        feature_state.is_installed("auto-update"),
+    );
+
     eprintln!("[Microphone Utilities] Stopped.");
     Ok(())
+}
+
+/// Apply a staged update when the app exits, according to `update_mode`.
+fn apply_update_on_exit(
+    profile_path: &std::path::Path,
+    settings_path: &std::path::Path,
+    update_feature: bool,
+) {
+    if !update_feature || !update::has_newer_staged_update(profile_path) {
+        return;
+    }
+    let cfg = Config::load(settings_path).unwrap_or_default();
+    let restart = match update::UpdateMode::from_config(&cfg) {
+        update::UpdateMode::NextLaunch => return,
+        update::UpdateMode::Immediate | update::UpdateMode::Background => true,
+        update::UpdateMode::OnExit => false,
+    };
+    match update::apply_pending_after_exit(profile_path, restart) {
+        Ok(true) => eprintln!(
+            "[Microphone Utilities] staged update will be installed after exit{}",
+            if restart { " and the app restarted" } else { "" }
+        ),
+        Ok(false) => {}
+        Err(e) => eprintln!(
+            "[Microphone Utilities] could not schedule staged update: {:#}",
+            e
+        ),
+    }
 }
 
 fn run_control_loop(
@@ -1037,8 +1171,12 @@ fn run_control_loop(
         tracker.mark_used(id, start_now);
     }
     let mut last_settings = std::fs::read_to_string(&settings_path).unwrap_or_default();
+    let mut last_settings_sig = file_signature(&settings_path);
     let mut last_usage_probe: Option<Instant> = None;
     let mut last_noise_save = Instant::now();
+    let mut last_auto_check: Option<Instant> = None;
+    let mut last_update_poll: Option<Instant> = None;
+    let mut update_restart_scheduled = false;
 
     while state.running.load(Ordering::SeqCst) {
         match rx.recv_timeout(Duration::from_millis(250)) {
@@ -1160,11 +1298,15 @@ fn run_control_loop(
             Err(e) => eprintln!("[Microphone Utilities] ignoring invalid features.toml: {:#}", e),
         }
 
-        // Hot-reload settings.toml when edited externally.
-        if let Ok(text) = std::fs::read_to_string(&settings_path) {
-            if text != last_settings {
-                last_settings = text;
-                match toml::from_str::<Config>(&last_settings) {
+        // Hot-reload settings.toml when edited externally. Check file metadata
+        // first so the control loop does not read the file four times a second.
+        let settings_sig = file_signature(&settings_path);
+        if settings_sig.is_some() && settings_sig != last_settings_sig {
+            last_settings_sig = settings_sig;
+            if let Ok(text) = std::fs::read_to_string(&settings_path) {
+                if text != last_settings {
+                    last_settings = text;
+                    match toml::from_str::<Config>(&last_settings) {
                     Ok(mut new_cfg) => {
                         new_cfg.sanitize();
                         let gated = features::apply_gates(&mut new_cfg, tracker.state());
@@ -1219,6 +1361,50 @@ fn run_control_loop(
                         }
                     }
                     Err(e) => eprintln!("[Microphone Utilities] ignoring invalid settings.toml: {}", e),
+                    }
+                }
+            }
+        }
+
+        // Automatic update checks and immediate-install handling. Network and
+        // staging work run on the update thread; the control loop only polls
+        // the small staging file every 2 seconds.
+        if tracker.state().is_installed("auto-update")
+            && last_update_poll
+                .map(|t| t.elapsed() >= Duration::from_secs(2))
+                .unwrap_or(true)
+        {
+            last_update_poll = Some(Instant::now());
+            let (auto_update, update_mode) = {
+                let p = processor.lock();
+                (p.config.auto_update, p.config.update_mode.clone())
+            };
+            let pending_newer = update::has_newer_staged_update(&profile_path);
+            if pending_newer && update_mode == "immediate" && !update_restart_scheduled {
+                match update::apply_pending_after_exit(&profile_path, true) {
+                    Ok(true) => {
+                        eprintln!("[Microphone Utilities] installing update immediately and restarting...");
+                        state.running.store(false, Ordering::SeqCst);
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        eprintln!("[Microphone Utilities] immediate update install failed: {:#}", e);
+                        update_restart_scheduled = true;
+                    }
+                }
+            }
+            if auto_update
+                && !pending_newer
+                && !update::is_busy()
+                && last_auto_check
+                    .map(|t| t.elapsed() >= update::auto_check_interval())
+                    .unwrap_or(true)
+            {
+                last_auto_check = Some(Instant::now());
+                match update::request_check(&profile_path) {
+                    Ok(_) => tracker.mark_used("auto-update", now),
+                    Err(e) => eprintln!("[Microphone Utilities] update check skipped: {:#}", e),
                 }
             }
         }
@@ -1324,6 +1510,12 @@ fn handle_live_label(
 
 /// Persist a single live control change to `settings.toml` without baking
 /// one-off CLI overrides into the file for this run.
+/// Cheap change detector for settings.toml (size + modification time).
+fn file_signature(path: &std::path::Path) -> Option<(u64, Option<std::time::SystemTime>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
 fn persist_live_change(
     settings_path: &std::path::Path,
     last_settings: &mut String,

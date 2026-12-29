@@ -88,6 +88,13 @@ pub fn catalog() -> Vec<FeatureDef> {
             core: false,
             available: cfg!(windows),
         },
+        FeatureDef {
+            id: "auto-update",
+            name: "Automatic updates",
+            description: "Checks GitHub Releases for new versions and installs them using the selected timing (immediate, background, on exit, or next launch).",
+            core: false,
+            available: cfg!(windows),
+        },
     ]
 }
 
@@ -498,6 +505,9 @@ pub fn apply_uninstall_side_effects(profile_path: &Path, removed: &[String]) {
                 e
             ),
         }
+    }
+    if removed.iter().any(|id| id == "auto-update") {
+        crate::update::discard_pending(profile_path);
     }
     if removed.iter().any(|id| id == "autostart") {
         #[cfg(windows)]
@@ -1034,19 +1044,22 @@ mod tests {
         let dir = temp_dir("usage_race");
         let profile = dir.join("profile.toml");
         let now = 100 * DAY_SECS;
+        // `autostart` only exists on Windows; use any available feature so the
+        // merge logic is covered on every platform.
+        let feature = if cfg!(windows) { "autostart" } else { "auto-level" };
         let mut seed = FeatureState::default_all(now);
-        seed.last_used.insert("autostart".into(), now - 40 * DAY_SECS);
+        seed.last_used.insert(feature.to_string(), now - 40 * DAY_SECS);
         seed.save(&profile).unwrap();
 
         let mut tracker = UsageTracker::load(&profile, now).unwrap();
-        tracker.mark_used("autostart", now);
+        tracker.mark_used(feature, now);
         // Simulate `send quit` persisting an IPC usage mark after startup while
-        // the tracker still holds the newer in-memory autostart timestamp.
+        // the tracker still holds the newer in-memory startup timestamp.
         mark_features_used(&profile, &["ipc-control"], now).unwrap();
         tracker.flush(now);
 
         let state = FeatureState::load_or_default(&profile, now).unwrap();
-        assert_eq!(state.last_used.get("autostart"), Some(&now));
+        assert_eq!(state.last_used.get(feature), Some(&now));
         assert_eq!(state.last_used.get("ipc-control"), Some(&now));
         let _ = std::fs::remove_dir_all(&dir);
     }

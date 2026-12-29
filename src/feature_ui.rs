@@ -5,7 +5,9 @@
 //! `features` module helpers used by the CLI so the installer, post-install
 //! uninstalls, recommendations, and their settings behave identically.
 
+use crate::config::{self, Config};
 use crate::features;
+use crate::update;
 use anyhow::{anyhow, Context, Result};
 use rand::RngCore;
 use std::collections::HashMap;
@@ -331,6 +333,20 @@ fn handle_request(
                 }
             }
         }
+        ("GET", "/api/update") => {
+            if !authorized {
+                let _ = respond(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    "application/json",
+                    &json_result(false, "missing or invalid token"),
+                );
+                return Ok(());
+            }
+            let json = update::state_json(profile_path);
+            let _ = respond(&mut stream, 200, "OK", "application/json", &json);
+        }
         ("POST", "/api/action") => {
             if !authorized {
                 let _ = respond(
@@ -433,6 +449,41 @@ fn dispatch_action(
                 now,
             )
         }
+        "update_check" => {
+            features::require_installed(profile_path, "auto-update")?;
+            let msg = update::request_check(profile_path)?;
+            features::mark_features_used(profile_path, &["auto-update"], now)?;
+            Ok(msg)
+        }
+        "update_settings" => {
+            features::require_installed(profile_path, "auto-update")?;
+            let auto = form
+                .get("auto_update")
+                .map(|v| matches!(v.as_str(), "true" | "1" | "on"));
+            let mode_raw = form.get("update_mode").map(String::as_str);
+            let mode = mode_raw.and_then(update::UpdateMode::parse);
+            if mode_raw.is_some() && mode.is_none() {
+                return Err(anyhow!(
+                    "update_mode must be immediate, background, on-exit, or next-launch"
+                ));
+            }
+            let settings = config::settings_path(profile_path);
+            let mut cfg = Config::load(&settings)?;
+            if let Some(auto) = auto {
+                cfg.auto_update = auto;
+            }
+            if let Some(mode) = mode {
+                cfg.update_mode = mode.as_str().to_string();
+            }
+            cfg.sanitize();
+            cfg.save(&settings)?;
+            features::mark_features_used(profile_path, &["auto-update"], now)?;
+            Ok(format!(
+                "Update settings saved: automatic checks {}; install timing '{}'",
+                if cfg.auto_update { "on" } else { "off" },
+                cfg.update_mode
+            ))
+        }
         other => Err(anyhow!("unknown action '{}'", other)),
     }
 }
@@ -513,6 +564,7 @@ mod tests {
         assert_eq!(status, 200);
         assert!(body.contains("Feature Manager"));
         assert!(body.contains("Turn off these recommendations"));
+        assert!(body.contains("Check for updates"));
 
         // State API requires the token header.
         let (status, _) = request(addr, "GET", "/api/state", None, "");
@@ -521,6 +573,15 @@ mod tests {
         assert_eq!(status, 200);
         assert!(body.contains("\"mode\":\"manage\""));
         assert!(body.contains("\"id\":\"voice-isolation\""));
+
+        // Update status endpoint requires the token and reports the four timings.
+        let (status, _) = request(addr, "GET", "/api/update", None, "");
+        assert_eq!(status, 403);
+        let (status, body) = request(addr, "GET", "/api/update", Some(&token), "");
+        assert_eq!(status, 200);
+        assert!(body.contains("\"current_version\""));
+        assert!(body.contains("\"update_mode\""));
+        assert!(body.contains("\"on-exit\""));
 
         // Installer-style set_installed keeps only voice-isolation.
         let (status, body) = request(

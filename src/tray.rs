@@ -228,6 +228,25 @@ impl ApplicationHandler<UserEvent> for TrayApp {
                     "label_me" => control = Some(ControlMsg::LabelMe),
                     "label_not_me" => control = Some(ControlMsg::LabelNotMe),
                     "features_manage" => self.open_feature_manager(),
+                    "update_check" => {
+                        let installed = features::FeatureState::load_or_default(
+                            &self.profile_path,
+                            features::now_unix(),
+                        )
+                        .map(|s| s.is_installed("auto-update"))
+                        .unwrap_or(false);
+                        if installed {
+                            match crate::update::request_check(&self.profile_path) {
+                                Ok(msg) => eprintln!("[Microphone Utilities] {}", msg),
+                                Err(e) => eprintln!(
+                                    "[Microphone Utilities] update check failed: {:#}",
+                                    e
+                                ),
+                            }
+                        } else {
+                            eprintln!("[Microphone Utilities] update check ignored: 'auto-update' feature is not installed.");
+                        }
+                    }
                     "rec_toggle" => {
                         // Native check items are toggled by the menu before the
                         // event reaches us, so read the new state directly.
@@ -372,6 +391,8 @@ pub fn run_tray(
         &manage_item,
         &rec_toggle_item,
         &rec_off_item,
+        &PredefinedMenuItem::separator(),
+        &MenuItem::with_id("update_check", "Check for updates", true, None),
         &PredefinedMenuItem::separator(),
         &MenuItem::with_id("quit", "Quit", true, None),
     ])?;

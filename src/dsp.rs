@@ -496,10 +496,9 @@ impl Processor {
         } else {
             self.agc_gain = 1.0;
         }
-        self.last_output_gain = frame_gain * db_to_linear(self.config.gain_db);
-
-        // Manual gain
+        // Manual gain (computed once per frame instead of twice).
         let manual = db_to_linear(self.config.gain_db);
+        self.last_output_gain = frame_gain * manual;
         let final_gain = frame_gain * manual;
 
         // Apply gain in frequency domain (simple spectral scaler; keeps phase).

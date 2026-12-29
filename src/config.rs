@@ -42,6 +42,10 @@ pub struct Config {
     pub transient_suppression: bool,
     /// Use 4x oversampled inter-sample peak detection and smoothed gain limiting.
     pub true_peak_limiter: bool,
+    /// Automatically check GitHub Releases for updates and install them using `update_mode`.
+    pub auto_update: bool,
+    /// When to install updates: "immediate", "background", "on-exit", or "next-launch".
+    pub update_mode: String,
     /// Optional persistent input device substring.
     pub input: Option<String>,
     /// Optional persistent output device substring.
@@ -68,6 +72,8 @@ impl Default for Config {
             adaptive_noise_attack: 0.02,
             transient_suppression: true,
             true_peak_limiter: true,
+            auto_update: true,
+            update_mode: "next-launch".to_string(),
             input: None,
             output: None,
         }
@@ -104,6 +110,12 @@ impl Config {
             .clamp(0.0, 1.0);
         self.adaptive_noise_attack = finite(self.adaptive_noise_attack, defaults.adaptive_noise_attack)
             .clamp(0.001, 0.25);
+        // Accept underscores as well as hyphens and fall back to the safe default.
+        let update_mode = self.update_mode.trim().to_ascii_lowercase().replace('_', "-");
+        self.update_mode = match update_mode.as_str() {
+            "immediate" | "background" | "on-exit" | "next-launch" => update_mode,
+            _ => defaults.update_mode,
+        };
         const VALID_FFT: [usize; 5] = [256, 512, 1024, 2048, 4096];
         if !VALID_FFT.contains(&self.fft_len) {
             self.fft_len = defaults.fft_len;
@@ -211,6 +223,14 @@ impl Config {
             self.true_peak_limiter = true;
         } else if cli.no_true_peak_limiter {
             self.true_peak_limiter = false;
+        }
+        if cli.auto_update {
+            self.auto_update = true;
+        } else if cli.no_auto_update {
+            self.auto_update = false;
+        }
+        if let Some(mode) = cli.update_mode {
+            self.update_mode = mode.as_str().to_string();
         }
         if let Some(v) = &cli.input {
             // Empty/whitespace string clears a persisted device choice.
@@ -329,6 +349,7 @@ mod tests {
             hop: 0,
             adaptive_noise_strength: 2.0,
             adaptive_noise_attack: 0.0,
+            update_mode: "bogus".into(),
             input: Some("   ".into()),
             output: Some("CABLE Input".into()),
             ..Config::default()
@@ -346,6 +367,8 @@ mod tests {
         assert_eq!(cfg.hop, 256);
         assert_eq!(cfg.adaptive_noise_strength, 1.0);
         assert_eq!(cfg.adaptive_noise_attack, 0.001);
+        assert_eq!(cfg.update_mode, "next-launch");
+        assert!(cfg.auto_update);
         assert_eq!(cfg.input, None);
         assert_eq!(cfg.output.as_deref(), Some("CABLE Input"));
     }
