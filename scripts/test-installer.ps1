@@ -47,8 +47,8 @@ function Wait-PathGone {
         Start-Sleep -Milliseconds 500
     }
     if (Test-Path -LiteralPath $Path) {
-        Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue | Out-Host
-        throw "Path was not removed: $Path"
+        $remaining = @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+        throw "Path was not removed: $Path (remaining: [$($remaining -join ', ')])"
     }
 }
 
