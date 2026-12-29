@@ -116,36 +116,41 @@ Write-Output "Checking MSI tables in $Msi"
 $installer = New-Object -ComObject WindowsInstaller.Installer
 $db = $installer.GetType().InvokeMember("OpenDatabase", [System.Reflection.BindingFlags]::InvokeMethod, $null, $installer, @($Msi, 0))
 
-$dialogs = Get-MsiRows $db "SELECT ``Dialog`` FROM ``Dialog`` WHERE ``Dialog`` = 'MuInstallDirDlg'"
-if ($dialogs.Count -ne 1) {
-    $allDialogs = Get-MsiRows $db "SELECT ``Dialog`` FROM ``Dialog``"
-    $allTables = Get-MsiRows $db "SELECT ``Name`` FROM ``_Tables``"
+$allDialogs = Get-MsiRows $db "SELECT ``Dialog`` FROM ``Dialog``"
+if ($allDialogs -notcontains "MuInstallDirDlg") {
     $dialogSample = ($allDialogs | Select-Object -First 25) -join ", "
-    $tableSample = ($allTables | Select-Object -First 25) -join ", "
-    throw "Custom destination dialog MuInstallDirDlg is missing. Dialog rows ($($allDialogs.Count)): [$dialogSample]. Tables ($($allTables.Count)): [$tableSample]."
+    throw "Custom destination dialog MuInstallDirDlg is missing. Dialog rows ($($allDialogs.Count)): [$dialogSample]."
 }
-$legacyDialog = Get-MsiRows $db "SELECT ``Dialog`` FROM ``Dialog`` WHERE ``Dialog`` = 'BrowseDlg'"
-if ($legacyDialog.Count -ne 0) { throw "Legacy folder-tree BrowseDlg should not be in the MSI" }
+if ($allDialogs -contains "BrowseDlg") { throw "Legacy folder-tree BrowseDlg should not be in the MSI" }
 
-$ca = Get-MsiRows $db "SELECT ``Action``, ``Type``, ``Source``, ``Target`` FROM ``CustomAction`` WHERE ``Action`` = 'MuBrowseForFolder'"
-if ($ca.Count -ne 1) { throw "Custom action MuBrowseForFolder is missing" }
-$caFields = $ca[0] -split "`t"
+$allCustomActions = Get-MsiRows $db "SELECT ``Action``, ``Type``, ``Source``, ``Target`` FROM ``CustomAction``"
+$caRows = @($allCustomActions | Where-Object { ($_ -split "`t")[0] -eq "MuBrowseForFolder" })
+if ($caRows.Count -ne 1) { throw "Custom action MuBrowseForFolder is missing" }
+$caFields = $caRows[0] -split "`t"
 # Return="ignore" adds the continue-on-error flag (64) to the binary DLL type (1).
 $caType = [int]$caFields[1]
 if (($caType -band 1) -eq 0 -or $caFields[2] -ne "MuBrowseDll" -or $caFields[3] -ne "MuBrowseForFolder") {
-    throw "Unexpected MuBrowseForFolder custom action row: $($ca[0])"
+    throw "Unexpected MuBrowseForFolder custom action row: $($caRows[0])"
 }
-$caBinary = Get-MsiRows $db "SELECT ``Name`` FROM ``Binary`` WHERE ``Name`` = 'MuBrowseDll'"
-if ($caBinary.Count -ne 1) { throw "Custom action DLL binary stream MuBrowseDll is missing" }
+$allBinaries = Get-MsiRows $db "SELECT ``Name`` FROM ``Binary``"
+if ($allBinaries -notcontains "MuBrowseDll") { throw "Custom action DLL binary stream MuBrowseDll is missing" }
 
-$browseEvent = Get-MsiRows $db "SELECT ``Event``, ``Argument`` FROM ``ControlEvent`` WHERE ``Dialog_`` = 'MuInstallDirDlg' AND ``Control_`` = 'Browse'"
-if ($browseEvent.Count -ne 1 -or (($browseEvent[0] -split "`t")[0] -ne "DoAction") -or (($browseEvent[0] -split "`t")[1] -ne "MuBrowseForFolder")) {
-    throw "Browse button is not wired to MuBrowseForFolder: $($browseEvent -join '; ')"
+$allControlEvents = Get-MsiRows $db "SELECT ``Dialog_``, ``Control_``, ``Event``, ``Argument`` FROM ``ControlEvent``"
+$browseEvents = @($allControlEvents | Where-Object {
+    $f = $_ -split "`t"
+    $f[0] -eq "MuInstallDirDlg" -and $f[1] -eq "Browse"
+})
+if ($browseEvents.Count -ne 1) {
+    throw "Browse button event is missing on MuInstallDirDlg: $($browseEvents -join '; ')"
+}
+$browseFields = $browseEvents[0] -split "`t"
+if ($browseFields[2] -ne "DoAction" -or $browseFields[3] -ne "MuBrowseForFolder") {
+    throw "Browse button is not wired to MuBrowseForFolder: $($browseEvents -join '; ')"
 }
 
-$props = Get-MsiRows $db "SELECT ``Property``, ``Value`` FROM ``Property`` WHERE ``Property`` IN ('WIXUI_INSTALLDIR','DESKTOP_SHORTCUT','ALLUSERS','ProductName','ProductVersion','Manufacturer','ARPNOMODIFY')"
+$allProps = Get-MsiRows $db "SELECT ``Property``, ``Value`` FROM ``Property``"
 $propMap = @{}
-foreach ($row in $props) {
+foreach ($row in $allProps) {
     $parts = $row -split "`t", 2
     $propMap[$parts[0]] = $parts[1]
 }
@@ -162,7 +167,8 @@ $startShortcut = @($shortcuts | Where-Object { ($_ -split "`t")[1] -eq "ProgramM
 $desktopShortcut = @($shortcuts | Where-Object { ($_ -split "`t")[1] -eq "DesktopFolder" -and ($_ -split "`t")[2] -eq "Microphone Utilities" })
 if ($startShortcut.Count -ne 1) { throw "Start Menu shortcut row is missing: $($shortcuts -join '; ')" }
 if ($desktopShortcut.Count -ne 1) { throw "Desktop shortcut row is missing: $($shortcuts -join '; ')" }
-$desktopComponents = Get-MsiRows $db "SELECT ``Component``, ``Condition`` FROM ``Component`` WHERE ``Component`` = 'DesktopShortcut'"
+$allComponents = Get-MsiRows $db "SELECT ``Component``, ``Condition`` FROM ``Component``"
+$desktopComponents = @($allComponents | Where-Object { ($_ -split "`t")[0] -eq "DesktopShortcut" })
 if ($desktopComponents.Count -ne 1 -or $desktopComponents[0] -notmatch "DESKTOP_SHORTCUT") {
     throw "Desktop shortcut component is not conditional on DESKTOP_SHORTCUT: $($desktopComponents -join '; ')"
 }
