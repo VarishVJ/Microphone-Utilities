@@ -170,9 +170,9 @@ Packaging sequence (after building the default/lean release first so `mu-setup.e
 
 ```powershell
 Copy-Item .\target\release\microphone-utilities.exe "$env:TEMP\opencode\mu-lean.exe"
-Copy-Item .\target\release\mu-setup.exe "$env:TEMP\opencode\mu-setup-stub.exe"
+Copy-Item .\target\release\mu-setup.exe "$env:TEMP\opencode\mu-setup-stub-v0.5.0.exe"
 cargo +stable-x86_64-pc-windows-gnu build --release --features tray
-.\scripts\package-release.ps1 -Version 0.4.0 -TrayExe .\target\release\microphone-utilities.exe -LeanExe "$env:TEMP\opencode\mu-lean.exe" -SetupStub "$env:TEMP\opencode\mu-setup-stub.exe" -OutputDir "$env:TEMP\opencode\mu_release_v0.4.0"
+.\scripts\package-release.ps1 -Version 0.5.0 -TrayExe .\target\release\microphone-utilities.exe -LeanExe "$env:TEMP\opencode\mu-lean.exe" -SetupStub "$env:TEMP\opencode\mu-setup-stub-v0.5.0.exe" -OutputDir "$env:TEMP\opencode\mu_release_v0.5.0"
 ```
 
 ## Smoke-test recipe used on this machine (audio hardware varies)
