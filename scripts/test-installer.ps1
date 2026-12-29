@@ -84,50 +84,64 @@ function Invoke-GuiExe {
 
 function Query-MsiTable {
     param($Database, [string]$Sql)
-    $view = $Database.GetType().InvokeMember("OpenView", "InvokeMethod", $null, $Database, @($Sql))
-    $view.GetType().InvokeMember("Execute", "InvokeMethod", $null, $view, $null)
+    $invoke = [System.Reflection.BindingFlags]::InvokeMethod
+    $getProp = [System.Reflection.BindingFlags]::GetProperty
+    $view = $Database.GetType().InvokeMember("OpenView", $invoke, $null, $Database, @($Sql))
+    $view.GetType().InvokeMember("Execute", $invoke, $null, $view, $null)
     $rows = New-Object System.Collections.Generic.List[string]
     try {
         while ($true) {
-            $record = $view.GetType().InvokeMember("Fetch", "InvokeMethod", $null, $view, $null)
+            $record = $view.GetType().InvokeMember("Fetch", $invoke, $null, $view, $null)
             if ($null -eq $record) { break }
-            $count = $record.GetType().InvokeMember("FieldCount", "GetProperty", $null, $record, $null)
+            $count = $record.GetType().InvokeMember("FieldCount", $getProp, $null, $record, $null)
             $values = for ($i = 1; $i -le $count; $i++) {
-                $record.GetType().InvokeMember("StringData", "GetProperty", $null, $record, @($i))
+                $record.GetType().InvokeMember("StringData", $getProp, $null, $record, @($i))
             }
             $rows.Add(($values -join "`t"))
         }
     } finally {
-        $view.GetType().InvokeMember("Close", "InvokeMethod", $null, $view, $null)
+        $view.GetType().InvokeMember("Close", $invoke, $null, $view, $null)
     }
     return $rows.ToArray()
+}
+
+function Get-MsiRows {
+    param($Database, [string]$Sql)
+    $result = @(Query-MsiTable $Database $Sql)
+    return $result
 }
 
 # 1) Inspect MSI tables: WiX v7 UI, modern folder picker action, desktop option, shortcuts, per-user scope.
 Write-Output "Checking MSI tables in $Msi"
 $installer = New-Object -ComObject WindowsInstaller.Installer
-$db = $installer.GetType().InvokeMember("OpenDatabase", "InvokeMethod", $null, $installer, @($Msi, 0))
+$db = $installer.GetType().InvokeMember("OpenDatabase", [System.Reflection.BindingFlags]::InvokeMethod, $null, $installer, @($Msi, 0))
 
-$dialogs = Query-MsiTable $db "SELECT ``Dialog`` FROM ``Dialog`` WHERE ``Dialog`` = 'MuInstallDirDlg'"
-if ($dialogs.Count -ne 1) { throw "Custom destination dialog MuInstallDirDlg is missing" }
-$legacyDialog = Query-MsiTable $db "SELECT ``Dialog`` FROM ``Dialog`` WHERE ``Dialog`` = 'BrowseDlg'"
+$dialogs = Get-MsiRows $db "SELECT ``Dialog`` FROM ``Dialog`` WHERE ``Dialog`` = 'MuInstallDirDlg'"
+if ($dialogs.Count -ne 1) {
+    $allDialogs = Get-MsiRows $db "SELECT ``Dialog`` FROM ``Dialog``"
+    $allTables = Get-MsiRows $db "SELECT ``Name`` FROM ``_Tables``"
+    $dialogSample = ($allDialogs | Select-Object -First 25) -join ", "
+    $tableSample = ($allTables | Select-Object -First 25) -join ", "
+    throw "Custom destination dialog MuInstallDirDlg is missing. Dialog rows ($($allDialogs.Count)): [$dialogSample]. Tables ($($allTables.Count)): [$tableSample]."
+}
+$legacyDialog = Get-MsiRows $db "SELECT ``Dialog`` FROM ``Dialog`` WHERE ``Dialog`` = 'BrowseDlg'"
 if ($legacyDialog.Count -ne 0) { throw "Legacy folder-tree BrowseDlg should not be in the MSI" }
 
-$ca = Query-MsiTable $db "SELECT ``Action``, ``Type``, ``Source``, ``Target`` FROM ``CustomAction`` WHERE ``Action`` = 'MuBrowseForFolder'"
+$ca = Get-MsiRows $db "SELECT ``Action``, ``Type``, ``Source``, ``Target`` FROM ``CustomAction`` WHERE ``Action`` = 'MuBrowseForFolder'"
 if ($ca.Count -ne 1) { throw "Custom action MuBrowseForFolder is missing" }
 $caFields = $ca[0] -split "`t"
 if ($caFields[1] -ne "1" -or $caFields[2] -ne "MuBrowseDll" -or $caFields[3] -ne "MuBrowseForFolder") {
     throw "Unexpected MuBrowseForFolder custom action row: $($ca[0])"
 }
-$caBinary = Query-MsiTable $db "SELECT ``Name`` FROM ``Binary`` WHERE ``Name`` = 'MuBrowseDll'"
+$caBinary = Get-MsiRows $db "SELECT ``Name`` FROM ``Binary`` WHERE ``Name`` = 'MuBrowseDll'"
 if ($caBinary.Count -ne 1) { throw "Custom action DLL binary stream MuBrowseDll is missing" }
 
-$browseEvent = Query-MsiTable $db "SELECT ``Event``, ``Argument`` FROM ``ControlEvent`` WHERE ``Dialog_`` = 'MuInstallDirDlg' AND ``Control_`` = 'Browse'"
+$browseEvent = Get-MsiRows $db "SELECT ``Event``, ``Argument`` FROM ``ControlEvent`` WHERE ``Dialog_`` = 'MuInstallDirDlg' AND ``Control_`` = 'Browse'"
 if ($browseEvent.Count -ne 1 -or (($browseEvent[0] -split "`t")[0] -ne "DoAction") -or (($browseEvent[0] -split "`t")[1] -ne "MuBrowseForFolder")) {
     throw "Browse button is not wired to MuBrowseForFolder: $($browseEvent -join '; ')"
 }
 
-$props = Query-MsiTable $db "SELECT ``Property``, ``Value`` FROM ``Property`` WHERE ``Property`` IN ('WIXUI_INSTALLDIR','DESKTOP_SHORTCUT','ALLUSERS','ProductName','ProductVersion','Manufacturer','ARPNOMODIFY')"
+$props = Get-MsiRows $db "SELECT ``Property``, ``Value`` FROM ``Property`` WHERE ``Property`` IN ('WIXUI_INSTALLDIR','DESKTOP_SHORTCUT','ALLUSERS','ProductName','ProductVersion','Manufacturer','ARPNOMODIFY')"
 $propMap = @{}
 foreach ($row in $props) {
     $parts = $row -split "`t", 2
@@ -141,12 +155,12 @@ if ($propMap.ContainsKey("ALLUSERS") -and $propMap["ALLUSERS"] -eq "1") { throw 
 if ($propMap["ProductVersion"] -ne $Version) { throw "Unexpected ProductVersion: $($propMap['ProductVersion'])" }
 if ($propMap["ProductName"] -ne "Microphone Utilities") { throw "Unexpected ProductName: $($propMap['ProductName'])" }
 
-$shortcuts = Query-MsiTable $db "SELECT ``Shortcut``, ``Directory_``, ``Name``, ``Target`` FROM ``Shortcut``"
+$shortcuts = Get-MsiRows $db "SELECT ``Shortcut``, ``Directory_``, ``Name``, ``Target`` FROM ``Shortcut``"
 $startShortcut = @($shortcuts | Where-Object { ($_ -split "`t")[1] -eq "ProgramMenuFolder" -and ($_ -split "`t")[2] -eq "Microphone Utilities" })
 $desktopShortcut = @($shortcuts | Where-Object { ($_ -split "`t")[1] -eq "DesktopFolder" -and ($_ -split "`t")[2] -eq "Microphone Utilities" })
 if ($startShortcut.Count -ne 1) { throw "Start Menu shortcut row is missing: $($shortcuts -join '; ')" }
 if ($desktopShortcut.Count -ne 1) { throw "Desktop shortcut row is missing: $($shortcuts -join '; ')" }
-$desktopComponents = Query-MsiTable $db "SELECT ``Component``, ``Condition`` FROM ``Component`` WHERE ``Component`` = 'DesktopShortcut'"
+$desktopComponents = Get-MsiRows $db "SELECT ``Component``, ``Condition`` FROM ``Component`` WHERE ``Component`` = 'DesktopShortcut'"
 if ($desktopComponents.Count -ne 1 -or $desktopComponents[0] -notmatch "DESKTOP_SHORTCUT") {
     throw "Desktop shortcut component is not conditional on DESKTOP_SHORTCUT: $($desktopComponents -join '; ')"
 }
