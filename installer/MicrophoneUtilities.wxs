@@ -56,14 +56,21 @@
 
   <Fragment>
     <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
+      <!-- Per-user components use HKCU registry values as key paths (ICE38). -->
       <Component Id="MainExecutable" Guid="caa7e1f5-7890-430e-9d8e-77f02d6825b3">
-        <File Id="AppExe" Source="$(var.AppExe)" KeyPath="yes" />
+        <File Id="AppExe" Source="$(var.AppExe)" />
+        <RegistryValue Root="HKCU" Key="Software\Microphone Utilities\Installer" Name="MainExecutable" Type="integer" Value="1" KeyPath="yes" />
+        <!-- Remove the per-user directories on uninstall if they are empty (ICE64). -->
+        <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+        <RemoveFolder Id="RemoveProgramsFolder" Directory="ProgramsFolder" On="uninstall" />
       </Component>
       <Component Id="ReadmeFile" Guid="e57b7a1f-3c78-429e-a892-01680054b9fc">
         <File Id="Readme" Source="$(var.ReadmeFile)" />
+        <RegistryValue Root="HKCU" Key="Software\Microphone Utilities\Installer" Name="ReadmeFile" Type="integer" Value="1" KeyPath="yes" />
       </Component>
       <Component Id="LicenseFile" Guid="11a9d1ac-a86d-4105-98cb-ceb21f844547">
         <File Id="License" Source="$(var.LicenseFile)" />
+        <RegistryValue Root="HKCU" Key="Software\Microphone Utilities\Installer" Name="LicenseFile" Type="integer" Value="1" KeyPath="yes" />
       </Component>
     </ComponentGroup>
   </Fragment>
