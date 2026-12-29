@@ -98,6 +98,14 @@ pub struct Cli {
     #[arg(long, global = true, hide = true)]
     pub autostarted: bool,
 
+    /// Internal: run the lightweight system tray helper (no window, no audio processing in this process).
+    #[arg(long, global = true, hide = true)]
+    pub tray_helper: bool,
+
+    /// With --install-autostart: use the tray helper (core plus tray icon) instead of headless core only.
+    #[arg(long, global = true, hide = true)]
+    pub autostart_tray: bool,
+
     /// Append daemon logs to this file (rotated at 5 MB); only applies to --daemon.
     #[arg(long, global = true, value_name = "PATH")]
     pub log_file: Option<PathBuf>,
@@ -638,9 +646,26 @@ fn main() -> Result<()> {
         let profile_path = config::resolve_profile_path(cli.profile.clone())?;
         let now = features::now_unix();
         features::require_installed(&profile_path, "autostart")?;
-        autostart::install()?;
+        let mode = if cli.autostart_tray {
+            autostart::StartupMode::Tray
+        } else {
+            autostart::StartupMode::Core
+        };
+        autostart::install_mode(mode)?;
         features::mark_features_used(&profile_path, &["autostart"], now)?;
         return Ok(());
+    }
+    if cli.tray_helper {
+        #[cfg(feature = "tray")]
+        {
+            let profile_path = config::resolve_profile_path(cli.profile.clone())?;
+            tray::run_tray_helper(profile_path, cli.autostarted, cli.log_file.clone())?;
+            return Ok(());
+        }
+        #[cfg(not(feature = "tray"))]
+        {
+            anyhow::bail!("the tray helper is only available in builds with the 'tray' feature");
+        }
     }
     if cli.daemon
         && matches!(cli.command, None | Some(Command::Run))
@@ -938,6 +963,9 @@ fn main() -> Result<()> {
         Command::Ui => {
             #[cfg(all(feature = "gui", windows))]
             {
+                if update::apply_pending_on_startup(&profile_path) {
+                    return Ok(());
+                }
                 gui::run(profile_path)?;
             }
             #[cfg(not(all(feature = "gui", windows)))]

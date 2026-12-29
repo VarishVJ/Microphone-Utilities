@@ -50,6 +50,10 @@ pub struct Config {
     pub input: Option<String>,
     /// Optional persistent output device substring.
     pub output: Option<String>,
+    /// Native app theme: "system" follows the Windows app theme, "light", or "dark".
+    pub theme: String,
+    /// Minimize the native app window to the system tray instead of exiting it.
+    pub close_to_tray: bool,
 }
 
 impl Default for Config {
@@ -76,6 +80,8 @@ impl Default for Config {
             update_mode: "next-launch".to_string(),
             input: None,
             output: None,
+            theme: "system".to_string(),
+            close_to_tray: true,
         }
     }
 }
@@ -115,6 +121,11 @@ impl Config {
         self.update_mode = match update_mode.as_str() {
             "immediate" | "background" | "on-exit" | "next-launch" => update_mode,
             _ => defaults.update_mode,
+        };
+        let theme = self.theme.trim().to_ascii_lowercase();
+        self.theme = match theme.as_str() {
+            "system" | "light" | "dark" => theme,
+            _ => defaults.theme,
         };
         const VALID_FFT: [usize; 5] = [256, 512, 1024, 2048, 4096];
         if !VALID_FFT.contains(&self.fft_len) {
@@ -350,6 +361,7 @@ mod tests {
             adaptive_noise_strength: 2.0,
             adaptive_noise_attack: 0.0,
             update_mode: "bogus".into(),
+            theme: "BOGUS".into(),
             input: Some("   ".into()),
             output: Some("CABLE Input".into()),
             ..Config::default()
@@ -368,6 +380,8 @@ mod tests {
         assert_eq!(cfg.adaptive_noise_strength, 1.0);
         assert_eq!(cfg.adaptive_noise_attack, 0.001);
         assert_eq!(cfg.update_mode, "next-launch");
+        assert_eq!(cfg.theme, "system");
+        assert!(cfg.close_to_tray);
         assert!(cfg.auto_update);
         assert_eq!(cfg.input, None);
         assert_eq!(cfg.output.as_deref(), Some("CABLE Input"));
@@ -391,6 +405,19 @@ mod tests {
         let mut cfg = Config { fft_len: 1024, hop: 1024, ..Config::default() };
         cfg.sanitize();
         assert_eq!(cfg.hop, 256);
+    }
+
+    #[test]
+    fn sanitize_accepts_only_known_themes() {
+        for theme in ["light", "dark", "system"] {
+            let mut cfg = Config { theme: theme.to_uppercase(), ..Config::default() };
+            cfg.sanitize();
+            assert_eq!(cfg.theme, theme);
+        }
+        // Older settings files without the new fields keep safe defaults.
+        let old: Config = toml::from_str("gain_db = 1.5\n").unwrap();
+        assert_eq!(old.theme, "system");
+        assert!(old.close_to_tray);
     }
 }
 

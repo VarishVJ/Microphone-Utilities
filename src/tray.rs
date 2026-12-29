@@ -1,10 +1,15 @@
+use crate::config;
 use crate::dsp::Processor;
 use crate::features;
+use crate::instance::{self, InstanceGuard};
+use crate::ipc::{self, LiveStatus};
+use crate::update;
 use crate::{ControlMsg, SharedState};
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use crossbeam_channel::Sender;
 use parking_lot::Mutex;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -458,4 +463,601 @@ fn make_icon() -> Result<Icon> {
         }
     }
     Ok(Icon::from_rgba(img.into_raw(), 32, 32)?)
+}
+
+// ---------------------------------------------------------------------------
+// Lightweight tray helper
+// ---------------------------------------------------------------------------
+//
+// The native GUI closes when the user minimizes/closes it to the tray. This
+// helper keeps only a tray icon + IPC status polling alive; the audio processor
+// runs in its own headless `--daemon` process. Closing the egui/OpenGL window
+// releases the UI memory (fonts, textures, GL buffers) while the core stays up.
+
+pub const TRAY_HELPER_MUTEX_NAME: &str = "Local\\Microphone Utilities tray helper";
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HelperFlags {
+    auto_level_installed: bool,
+    presence_installed: bool,
+    voice_installed: bool,
+    ipc_installed: bool,
+    update_installed: bool,
+    rec_enabled: bool,
+    rec_count: usize,
+}
+
+fn helper_flags(state: &features::FeatureState, now: u64) -> HelperFlags {
+    HelperFlags {
+        auto_level_installed: state.is_installed("auto-level"),
+        presence_installed: state.is_installed("stereo-presence"),
+        voice_installed: state.is_installed("voice-isolation"),
+        ipc_installed: state.is_installed("ipc-control"),
+        update_installed: state.is_installed("auto-update"),
+        rec_enabled: state.recommendations.enabled,
+        rec_count: state.recommendations(now).len(),
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct HelperSnapshot {
+    status_text: String,
+    start_text: &'static str,
+    start_enabled: bool,
+    controls_enabled: bool,
+    auto_level_enabled: bool,
+    presence_enabled: bool,
+    voice_enabled: bool,
+    bypass_checked: bool,
+    auto_level_checked: bool,
+    presence_checked: bool,
+    update_enabled: bool,
+    rec_toggle_enabled: bool,
+    rec_toggle_checked: bool,
+    rec_off_enabled: bool,
+    tooltip: String,
+}
+
+fn spawn_core_daemon(
+    profile_path: &Path,
+    autostarted: bool,
+    log_file: Option<&Path>,
+) -> Result<()> {
+    if instance::exists(instance::INSTANCE_MUTEX_NAME) {
+        return Ok(());
+    }
+    let exe = std::env::current_exe()
+        .map_err(|e| anyhow!("failed to locate the application executable: {}", e))?;
+    let default_log = profile_path
+        .parent()
+        .map(|p| p.join("daemon.log"))
+        .unwrap_or_else(|| PathBuf::from("daemon.log"));
+    let log_path = log_file.unwrap_or(&default_log);
+    let mut cmd = Command::new(&exe);
+    cmd.arg("--profile")
+        .arg(profile_path)
+        .arg("--daemon")
+        .arg("--log-file")
+        .arg(log_path);
+    if autostarted {
+        cmd.arg("--autostarted");
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = cmd
+        .output()
+        .map_err(|e| anyhow!("failed to start the background processor: {}", e))?;
+    if !output.status.success() {
+        let out = String::from_utf8_lossy(&output.stdout);
+        let err = String::from_utf8_lossy(&output.stderr);
+        let detail = if !err.trim().is_empty() {
+            err.trim().to_string()
+        } else {
+            out.trim().to_string()
+        };
+        return Err(anyhow!("could not start the background processor: {}", detail));
+    }
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline
+        && !instance::exists(instance::INSTANCE_MUTEX_NAME)
+    {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if instance::exists(instance::INSTANCE_MUTEX_NAME) {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "The processor did not start. Open the app to check your audio devices."
+        ))
+    }
+}
+
+fn open_gui(profile_path: &Path) {
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!(
+                "[Microphone Utilities] failed to locate executable for the native UI: {:#}",
+                e
+            );
+            return;
+        }
+    };
+    let mut cmd = Command::new(exe);
+    cmd.arg("--profile").arg(profile_path).arg("ui");
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    if let Err(e) = cmd.spawn() {
+        eprintln!(
+            "[Microphone Utilities] failed to open the native UI: {:#}",
+            e
+        );
+    }
+}
+
+struct TrayHelperApp {
+    profile_path: PathBuf,
+    flags: HelperFlags,
+    running: bool,
+    status: Option<LiveStatus>,
+    gain_db: f32,
+    status_item: MenuItem,
+    start_stop_item: MenuItem,
+    bypass_item: CheckMenuItem,
+    auto_level_item: CheckMenuItem,
+    presence_item: CheckMenuItem,
+    gain_up_item: MenuItem,
+    gain_down_item: MenuItem,
+    label_me_item: MenuItem,
+    label_not_me_item: MenuItem,
+    update_item: MenuItem,
+    rec_toggle_item: CheckMenuItem,
+    rec_off_item: MenuItem,
+    tray_icon: TrayIcon,
+    last_feature_refresh: Instant,
+    last_poll: Instant,
+    last_snapshot: Option<HelperSnapshot>,
+}
+
+impl TrayHelperApp {
+    fn refresh_flags(&mut self, force: bool) {
+        if !force && self.last_feature_refresh.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.last_feature_refresh = Instant::now();
+        let now = features::now_unix();
+        match features::FeatureState::load_or_default(&self.profile_path, now) {
+            Ok(state) => {
+                let flags = helper_flags(&state, now);
+                if force || flags != self.flags {
+                    self.flags = flags;
+                    self.last_snapshot = None;
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "[Microphone Utilities] tray helper could not read feature state: {:#}",
+                    e
+                );
+            }
+        }
+    }
+
+    fn poll_status(&mut self, force: bool) {
+        if !force && self.last_poll.elapsed() < Duration::from_millis(600) {
+            return;
+        }
+        self.last_poll = Instant::now();
+        let running = instance::exists(instance::INSTANCE_MUTEX_NAME);
+        self.running = running;
+        if !running {
+            self.status = None;
+            return;
+        }
+        if !self.flags.ipc_installed {
+            self.status = None;
+            return;
+        }
+        let token = config::ipc_token_path(&self.profile_path);
+        match ipc::request_command(&["status".to_string()], &token, None) {
+            Ok(line) => {
+                if let Some(st) = ipc::parse_status_line(&line) {
+                    self.gain_db = st.gain_db;
+                    self.status = Some(st);
+                } else {
+                    self.status = None;
+                }
+            }
+            Err(_) => {
+                // The processor may still be opening its IPC listener; try again next tick.
+                self.status = None;
+            }
+        }
+    }
+
+    fn snapshot(&self) -> HelperSnapshot {
+        let running = self.running;
+        let control = running && self.flags.ipc_installed && self.status.is_some();
+        let st = self.status.as_ref();
+        let status_text = if !running {
+            "Processor: stopped".to_string()
+        } else if !self.flags.ipc_installed {
+            "Processor: running (live control feature not installed)".to_string()
+        } else if st.is_none() {
+            "Processor: starting...".to_string()
+        } else {
+            "Processor: running".to_string()
+        };
+        let rec_count = self.flags.rec_count;
+        let tooltip = if self.flags.rec_enabled && rec_count > 0 {
+            format!(
+                "Microphone Utilities: {} unused feature{} - right-click to review or turn off recommendations",
+                rec_count,
+                if rec_count == 1 { "" } else { "s" }
+            )
+        } else if running {
+            "Microphone Utilities: processor running".to_string()
+        } else {
+            "Microphone Utilities: processor stopped".to_string()
+        };
+        HelperSnapshot {
+            status_text,
+            start_text: if running { "Stop processor" } else { "Start processor" },
+            start_enabled: !running || control,
+            controls_enabled: control,
+            auto_level_enabled: control && self.flags.auto_level_installed,
+            presence_enabled: control && self.flags.presence_installed,
+            voice_enabled: control && self.flags.voice_installed,
+            bypass_checked: st.map(|s| s.bypass).unwrap_or(false),
+            auto_level_checked: st.map(|s| s.auto_level).unwrap_or(false),
+            presence_checked: st.map(|s| s.presence).unwrap_or(false),
+            update_enabled: self.flags.update_installed,
+            rec_toggle_enabled: true,
+            rec_toggle_checked: self.flags.rec_enabled,
+            rec_off_enabled: self.flags.rec_enabled && rec_count > 0,
+            tooltip,
+        }
+    }
+
+    fn apply_snapshot(&mut self, force: bool) {
+        let snap = self.snapshot();
+        if !force && self.last_snapshot.as_ref() == Some(&snap) {
+            return;
+        }
+        self.status_item.set_text(snap.status_text.as_str());
+        self.start_stop_item.set_text(snap.start_text);
+        self.start_stop_item.set_enabled(snap.start_enabled);
+        self.bypass_item.set_enabled(snap.controls_enabled);
+        self.bypass_item.set_checked(snap.bypass_checked);
+        self.auto_level_item.set_enabled(snap.auto_level_enabled);
+        self.auto_level_item.set_checked(snap.auto_level_checked);
+        self.presence_item.set_enabled(snap.presence_enabled);
+        self.presence_item.set_checked(snap.presence_checked);
+        self.gain_up_item.set_enabled(snap.controls_enabled);
+        self.gain_down_item.set_enabled(snap.controls_enabled);
+        self.label_me_item.set_enabled(snap.voice_enabled);
+        self.label_not_me_item.set_enabled(snap.voice_enabled);
+        self.update_item.set_enabled(snap.update_enabled);
+        self.rec_toggle_item.set_enabled(snap.rec_toggle_enabled);
+        self.rec_toggle_item.set_checked(snap.rec_toggle_checked);
+        self.rec_off_item.set_enabled(snap.rec_off_enabled);
+        let _ = self.tray_icon.set_tooltip(Some(snap.tooltip.as_str()));
+        self.last_snapshot = Some(snap);
+    }
+
+    fn send_command(&mut self, args: &[&str]) {
+        if !self.flags.ipc_installed {
+            return;
+        }
+        let token = config::ipc_token_path(&self.profile_path);
+        let owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        if let Err(e) = ipc::request_command(&owned, &token, None) {
+            eprintln!("[Microphone Utilities] tray command failed: {:#}", e);
+        }
+        let _ = features::mark_features_used(
+            &self.profile_path,
+            &["tray-ui"],
+            features::now_unix(),
+        );
+        // Refresh the menu from the real status on the next tick.
+        self.last_poll = Instant::now() - Duration::from_secs(1);
+        self.last_snapshot = None;
+    }
+
+    fn stop_core_and_wait(&mut self) {
+        if !instance::exists(instance::INSTANCE_MUTEX_NAME) {
+            return;
+        }
+        if self.flags.ipc_installed {
+            let token = config::ipc_token_path(&self.profile_path);
+            let _ = ipc::request_command(&["quit".to_string()], &token, None);
+        }
+        let deadline = Instant::now() + Duration::from_millis(1800);
+        while Instant::now() < deadline
+            && instance::exists(instance::INSTANCE_MUTEX_NAME)
+        {
+            std::thread::sleep(Duration::from_millis(80));
+        }
+    }
+
+    fn open_app(&mut self) {
+        let _ = features::mark_features_used(
+            &self.profile_path,
+            &["tray-ui"],
+            features::now_unix(),
+        );
+        open_gui(&self.profile_path);
+    }
+
+    fn toggle_processor(&mut self) {
+        if self.running {
+            self.stop_core_and_wait();
+        } else {
+            if let Err(e) = spawn_core_daemon(&self.profile_path, false, None) {
+                eprintln!("[Microphone Utilities] tray helper could not start the processor: {:#}", e);
+            }
+        }
+        self.last_poll = Instant::now() - Duration::from_secs(1);
+        self.last_snapshot = None;
+    }
+
+    fn stop_and_exit(&mut self, event_loop: &ActiveEventLoop) {
+        self.stop_core_and_wait();
+        event_loop.exit();
+    }
+}
+
+impl ApplicationHandler<UserEvent> for TrayHelperApp {
+    fn resumed(&mut self, _event_loop: &ActiveEventLoop) {}
+
+    fn window_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        _event: WindowEvent,
+    ) {
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        event_loop.set_control_flow(ControlFlow::WaitUntil(
+            Instant::now() + Duration::from_millis(200),
+        ));
+        self.refresh_flags(false);
+        self.poll_status(false);
+        self.apply_snapshot(false);
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::MenuEvent(e) => {
+                let id = e.id.0.as_str();
+                match id {
+                    "helper_open" => self.open_app(),
+                    "helper_toggle" => self.toggle_processor(),
+                    "helper_quit" => {
+                        self.stop_and_exit(event_loop);
+                        return;
+                    }
+                    "helper_update" => {
+                        if self.flags.update_installed {
+                            match update::request_check(&self.profile_path) {
+                                Ok(msg) => eprintln!("[Microphone Utilities] {}", msg),
+                                Err(e) => eprintln!(
+                                    "[Microphone Utilities] update check failed: {:#}",
+                                    e
+                                ),
+                            }
+                        }
+                    }
+                    "helper_gain_up" | "helper_gain_down" => {
+                        let delta = if id == "helper_gain_up" { 3.0 } else { -3.0 };
+                        let next = (self.gain_db + delta).clamp(-120.0, 120.0);
+                        let value = format!("{:.2}", next);
+                        self.send_command(&["gain", value.as_str()]);
+                    }
+                    "helper_label_me" => self.send_command(&["me"]),
+                    "helper_label_not_me" => self.send_command(&["not-me"]),
+                    "helper_rec_toggle" => {
+                        let next = self.rec_toggle_item.is_checked();
+                        let now = features::now_unix();
+                        if let Err(e) = features::update_recommendation_settings(
+                            &self.profile_path,
+                            Some(next),
+                            None,
+                            None,
+                            false,
+                            now,
+                        ) {
+                            eprintln!(
+                                "[Microphone Utilities] failed to update recommendation settings: {:#}",
+                                e
+                            );
+                        }
+                        self.refresh_flags(true);
+                        self.last_snapshot = None;
+                        return;
+                    }
+                    "helper_rec_off" => {
+                        let now = features::now_unix();
+                        if let Err(e) = features::update_recommendation_settings(
+                            &self.profile_path,
+                            Some(false),
+                            None,
+                            None,
+                            false,
+                            now,
+                        ) {
+                            eprintln!(
+                                "[Microphone Utilities] failed to turn off recommendations: {:#}",
+                                e
+                            );
+                        }
+                        self.refresh_flags(true);
+                        self.last_snapshot = None;
+                        return;
+                    }
+                    _ => {
+                        if self.bypass_item.id().0.as_str() == id {
+                            self.send_command(&["bypass"]);
+                        } else if self.auto_level_item.id().0.as_str() == id {
+                            let next = self.auto_level_item.is_checked();
+                            self.send_command(&["auto-level", if next { "on" } else { "off" }]);
+                        } else if self.presence_item.id().0.as_str() == id {
+                            let next = self.presence_item.is_checked();
+                            self.send_command(&["presence", if next { "on" } else { "off" }]);
+                        }
+                    }
+                }
+                // Menu item checks are mirrored from live status on the next tick.
+                self.last_poll = Instant::now() - Duration::from_secs(1);
+                self.last_snapshot = None;
+            }
+            UserEvent::TrayIconEvent(e) => {
+                if matches!(e, TrayIconEvent::DoubleClick { .. }) {
+                    self.open_app();
+                }
+            }
+        }
+    }
+}
+
+pub fn run_tray_helper(
+    profile_path: PathBuf,
+    autostarted: bool,
+    log_file: Option<PathBuf>,
+) -> Result<()> {
+    let _guard: InstanceGuard = match instance::acquire(TRAY_HELPER_MUTEX_NAME)? {
+        Some(g) => g,
+        None => return Ok(()),
+    };
+    let now = features::now_unix();
+    let feature_state = features::FeatureState::load_or_default(&profile_path, now)
+        .unwrap_or_else(|e| {
+            eprintln!(
+                "[Microphone Utilities] tray helper could not read feature state: {:#}",
+                e
+            );
+            features::FeatureState::default_all(now)
+        });
+    if !feature_state.is_installed("tray-ui") {
+        // No tray feature: at logon still start the core so the chosen startup
+        // mode keeps processing audio; otherwise just exit.
+        if autostarted {
+            let _ = spawn_core_daemon(&profile_path, true, log_file.as_deref());
+        }
+        return Ok(());
+    }
+    let _ = features::mark_features_used(&profile_path, &["tray-ui"], now);
+    if autostarted {
+        if let Err(e) = spawn_core_daemon(&profile_path, true, log_file.as_deref()) {
+            eprintln!(
+                "[Microphone Utilities] tray helper could not start the processor: {:#}",
+                e
+            );
+        }
+    }
+
+    let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
+    let proxy = event_loop.create_proxy();
+    TrayIconEvent::set_event_handler(Some(move |e| {
+        let _ = proxy.send_event(UserEvent::TrayIconEvent(e));
+    }));
+    let proxy = event_loop.create_proxy();
+    MenuEvent::set_event_handler(Some(move |e| {
+        let _ = proxy.send_event(UserEvent::MenuEvent(e));
+    }));
+
+    let flags = helper_flags(&feature_state, now);
+    let open_item = MenuItem::with_id("helper_open", "Open Microphone Utilities…", true, None);
+    let status_item = MenuItem::with_id("helper_status", "Processor: stopped", false, None);
+    let start_stop_item = MenuItem::with_id("helper_toggle", "Start processor", true, None);
+    let bypass_item = CheckMenuItem::new("Bypass", false, false, None);
+    let auto_level_item = CheckMenuItem::new("Auto-level (AGC)", flags.auto_level_installed, true, None);
+    let presence_item = CheckMenuItem::new("Stereo presence", flags.presence_installed, true, None);
+    let gain_up_item = MenuItem::with_id("helper_gain_up", "Voice gain +3 dB", false, None);
+    let gain_down_item = MenuItem::with_id("helper_gain_down", "Voice gain -3 dB", false, None);
+    let label_me_item = MenuItem::with_id("helper_label_me", "Label last audio: ME", false, None);
+    let label_not_me_item = MenuItem::with_id("helper_label_not_me", "Label last audio: NOT ME", false, None);
+    let update_item = MenuItem::with_id("helper_update", "Check for updates", flags.update_installed, None);
+    let rec_toggle_item = CheckMenuItem::new(
+        "Recommend uninstalling unused features",
+        true,
+        flags.rec_enabled,
+        None,
+    );
+    let rec_off_item = MenuItem::with_id(
+        "helper_rec_off",
+        "Turn off these recommendations",
+        flags.rec_enabled && flags.rec_count > 0,
+        None,
+    );
+    let menu = Menu::with_items(&[
+        &open_item,
+        &status_item,
+        &PredefinedMenuItem::separator(),
+        &start_stop_item,
+        &bypass_item,
+        &auto_level_item,
+        &presence_item,
+        &gain_up_item,
+        &gain_down_item,
+        &label_me_item,
+        &label_not_me_item,
+        &PredefinedMenuItem::separator(),
+        &rec_toggle_item,
+        &rec_off_item,
+        &PredefinedMenuItem::separator(),
+        &update_item,
+        &PredefinedMenuItem::separator(),
+        &MenuItem::with_id("helper_quit", "Quit Microphone Utilities", true, None),
+    ])?;
+
+    let tray_icon = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_tooltip("Microphone Utilities")
+        .with_icon(make_icon()?)
+        .build()?;
+
+    let mut app = TrayHelperApp {
+        profile_path,
+        flags,
+        running: false,
+        status: None,
+        gain_db: 0.0,
+        status_item,
+        start_stop_item,
+        bypass_item,
+        auto_level_item,
+        presence_item,
+        gain_up_item,
+        gain_down_item,
+        label_me_item,
+        label_not_me_item,
+        update_item,
+        rec_toggle_item,
+        rec_off_item,
+        tray_icon,
+        last_feature_refresh: Instant::now(),
+        last_poll: Instant::now() - Duration::from_secs(1),
+        last_snapshot: None,
+    };
+    app.poll_status(true);
+    app.apply_snapshot(true);
+    event_loop.run_app(&mut app)?;
+    drop(_guard);
+    Ok(())
 }

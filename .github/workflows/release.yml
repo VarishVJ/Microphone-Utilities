@@ -191,7 +191,38 @@ jobs:
           Run-UninstallCmd -Dir $install4 -Switch "/S"
           Wait-ForRemoval $install4
 
-          Write-Host "Setup and uninstall smoke tests passed for v$env:VERSION."
+          # 5) Startup mode flags write the hidden Run entry/launcher for core-only and tray modes.
+          $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+          $runName = "Microphone Utilities"
+          $vbs = Join-Path $env:APPDATA "Microphone Utilities\Microphone Utilities\config\autostart-hidden.vbs"
+          $install5 = Join-Path $env:RUNNER_TEMP "mu-smoke-startup-modes"
+          Remove-Item -LiteralPath $install5 -Recurse -Force -ErrorAction SilentlyContinue
+          $startupCore = Invoke-GuiExe -FilePath $setup -ArgumentList @("/S", "/DIR=$install5", "/NOADDREMOVE", "/NOSTARTMENU", "/NODESKTOP", "/STARTUP=core")
+          if ($startupCore.ExitCode -ne 0) { throw "Setup /STARTUP=core failed: $($startupCore.Output)" }
+          $runValue = (Get-ItemProperty -Path $runKey -Name $runName -ErrorAction Stop).$runName
+          if ($runValue -notmatch "wscript\.exe" -or $runValue -notmatch "autostart-hidden\.vbs") {
+            throw "Unexpected Run value after /STARTUP=core: $runValue"
+          }
+          $vbsCore = Get-Content -LiteralPath $vbs -Raw
+          if (-not $vbsCore.Contains("--daemon --autostarted")) {
+            throw "Core-only startup launcher is missing --daemon --autostarted: $vbsCore"
+          }
+          $startupTray = Invoke-GuiExe -FilePath $setup -ArgumentList @("/S", "/DIR=$install5", "/NOADDREMOVE", "/NOSTARTMENU", "/NODESKTOP", "/STARTUP=tray")
+          if ($startupTray.ExitCode -ne 0) { throw "Setup /STARTUP=tray failed: $($startupTray.Output)" }
+          $vbsTray = Get-Content -LiteralPath $vbs -Raw
+          if (-not $vbsTray.Contains("--tray-helper --autostarted")) {
+            throw "Tray startup launcher is missing --tray-helper --autostarted: $vbsTray"
+          }
+          $installedExe5 = Join-Path $install5 "microphone-utilities.exe"
+          $remove5 = Invoke-GuiExe -FilePath $installedExe5 -ArgumentList @("--uninstall", "--remove-files")
+          if ($remove5.ExitCode -ne 0) { throw "Uninstall after startup-mode test failed: $($remove5.Output)" }
+          Wait-ForRemoval $install5
+          if (Get-ItemProperty -Path $runKey -Name $runName -ErrorAction SilentlyContinue) {
+            throw "Uninstall left the Startup Run value behind"
+          }
+          if (Test-Path -LiteralPath $vbs) { throw "Uninstall left the hidden startup launcher behind" }
+
+          Write-Host "Setup, startup-mode, and uninstall smoke tests passed for v$env:VERSION."
 
       - name: Publish GitHub release
         if: steps.existing.outputs.exists != 'true'

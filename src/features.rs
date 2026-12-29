@@ -77,14 +77,14 @@ pub fn catalog() -> Vec<FeatureDef> {
         FeatureDef {
             id: "tray-ui",
             name: "System tray controls",
-            description: "Optional system tray menu for quick controls. Only available in builds with `--features tray`.",
+            description: "Lightweight tray icon and quick controls. Keeps the app available with low memory when the window is closed to the tray. Only available in builds with `--features tray`.",
             core: false,
             available: cfg!(feature = "tray"),
         },
         FeatureDef {
             id: "autostart",
             name: "Logon auto-start",
-            description: "Per-user HKCU Run entry that launches the processor in the background at Windows logon.",
+            description: "Per-user HKCU Run entry that starts the background processor at Windows logon, with no app window. Choose headless core only or core with a tray icon in Settings.",
             core: false,
             available: cfg!(windows),
         },

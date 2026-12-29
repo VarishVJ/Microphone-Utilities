@@ -8,6 +8,44 @@ pub const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 pub const RUN_VALUE: &str = "Microphone Utilities";
 const HIDDEN_LAUNCHER_FILE: &str = "autostart-hidden.vbs";
 
+/// What the per-user logon entry starts. Both modes stay in the background and
+/// never open the app window; `Tray` also shows the lightweight tray helper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupMode {
+    /// Headless audio processor only (no window, no tray icon).
+    Core,
+    /// Lightweight tray helper; it starts the audio processor and shows a tray icon.
+    Tray,
+}
+
+impl StartupMode {
+    pub fn id(self) -> &'static str {
+        match self {
+            StartupMode::Core => "core",
+            StartupMode::Tray => "core-tray",
+        }
+    }
+
+    #[cfg_attr(not(all(windows, feature = "gui")), allow(dead_code))]
+    pub fn from_id(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" => None,
+            "core" | "core-only" | "background" => Some(StartupMode::Core),
+            "core-tray" | "tray" => Some(StartupMode::Tray),
+            _ => None,
+        }
+    }
+}
+
+/// Pick the startup mode from a generated launcher command or Run value.
+pub fn mode_from_command(command: &str) -> StartupMode {
+    if command.to_ascii_lowercase().contains("--tray-helper") {
+        StartupMode::Tray
+    } else {
+        StartupMode::Core
+    }
+}
+
 /// Path of the generated VBS wrapper that launches the daemon with a hidden
 /// window. Kept in the user's config directory (independent of `--profile`).
 pub fn hidden_launcher_path() -> Result<PathBuf> {
@@ -165,7 +203,11 @@ fn strip_launch_args(args: &[String], strip_autostart_flags: bool, strip_log_fil
         if strip_autostart_flags
             && matches!(
                 a.as_str(),
-                "--install-autostart" | "--uninstall-autostart" | "--autostarted"
+                "--install-autostart"
+                    | "--uninstall-autostart"
+                    | "--autostarted"
+                    | "--autostart-tray"
+                    | "--tray-helper"
             )
         {
             i += 1;
@@ -182,24 +224,26 @@ fn strip_launch_args(args: &[String], strip_autostart_flags: bool, strip_log_fil
 
 /// Executable plus forwarded arguments (excluding launch-control flags) used
 /// for the auto-start entry and display.
-fn launch_parts() -> Result<(PathBuf, String)> {
+fn launch_parts(mode: StartupMode) -> Result<(PathBuf, String)> {
     let exe = std::env::current_exe().context("failed to locate current executable")?;
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut args: Vec<String> = strip_launch_args(&raw, true, false)
         .iter()
         .map(|a| quote_arg(a))
         .collect();
-    // Always detach at logon so auto-start never leaves a console window or a
-    // foreground process attached to the user's desktop. `--autostarted` lets
-    // the launched process mark the auto-start feature as used.
-    args.push("--daemon".to_string());
+    // Logon starts never open a console window or the app window. `--autostarted`
+    // lets the launched process mark the auto-start feature as used.
+    match mode {
+        StartupMode::Core => args.push("--daemon".to_string()),
+        StartupMode::Tray => args.push("--tray-helper".to_string()),
+    }
     args.push("--autostarted".to_string());
     Ok((exe, args.join(" ")))
 }
 
-/// Build the command line used by the auto-start entry.
-pub fn launch_command() -> Result<String> {
-    let (exe, args) = launch_parts()?;
+/// Build the command line used by the auto-start entry for `mode`.
+pub fn launch_command_for(mode: StartupMode) -> Result<String> {
+    let (exe, args) = launch_parts(mode)?;
     if args.is_empty() {
         Ok(quote_arg(&exe.to_string_lossy()))
     } else {
@@ -493,10 +537,45 @@ fn run_value_exists() -> Result<bool> {
     Ok(query.status.success())
 }
 
+/// Current auto-start mode from HKCU Run plus the hidden launcher script, or
+/// `None` when no per-user entry exists.
+#[cfg(windows)]
+pub fn current_mode() -> Option<StartupMode> {
+    let query = Command::new("reg")
+        .args(["query", RUN_KEY, "/v", RUN_VALUE])
+        .output()
+        .ok()?;
+    if !query.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&query.stdout).to_lowercase();
+    if !stdout.contains(&RUN_VALUE.to_lowercase()) {
+        return None;
+    }
+    if stdout.contains("--tray-helper") { return Some(StartupMode::Tray); }
+    if stdout.contains("--daemon") { return Some(StartupMode::Core); }
+    // The Run value normally starts the hidden VBS wrapper, so inspect its command.
+    let script = hidden_launcher_path()
+        .ok()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_default();
+    if script.is_empty() {
+        None
+    } else {
+        Some(mode_from_command(&script))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn current_mode() -> Option<StartupMode> {
+    None
+}
+
 /// Self-heal the hidden launcher/registry entry when the executable has moved
 /// or the generated VBS was deleted/corrupted. Only acts when an auto-start
 /// entry already exists; never creates one for users who did not opt in.
 /// Returns `true` when anything was repaired.
+
 pub fn heal_if_installed() -> Result<bool> {
     #[cfg(windows)]
     {
@@ -507,7 +586,8 @@ pub fn heal_if_installed() -> Result<bool> {
             .context("failed to locate current executable for auto-start self-heal")?
             .to_string_lossy()
             .into_owned();
-        let direct_cmd = launch_command()?;
+        let mode = current_mode().unwrap_or(StartupMode::Core);
+        let direct_cmd = launch_command_for(mode)?;
         let expected = vbs_script(&direct_cmd);
         let path = hidden_launcher_path()?;
         let existing = std::fs::read_to_string(&path).unwrap_or_default();
@@ -540,10 +620,10 @@ pub fn heal_if_installed() -> Result<bool> {
     }
 }
 
-pub fn install() -> Result<()> {
+pub fn install_mode(mode: StartupMode) -> Result<()> {
     #[cfg(windows)]
     {
-        let direct_cmd = launch_command()?;
+        let direct_cmd = launch_command_for(mode)?;
         let (cmd, hidden_script) = match write_hidden_launcher(&direct_cmd) {
             Ok(path) => {
                 let run = format!("wscript.exe //B //Nologo {}", quote_arg(&path.to_string_lossy()));
@@ -558,19 +638,21 @@ pub fn install() -> Result<()> {
             }
         };
         set_run_value(&cmd)?;
-        println!("Installed per-user logon auto-start entry '{}'", RUN_VALUE);
+        println!("Installed per-user logon auto-start entry '{}' ({})", RUN_VALUE, mode.id());
         println!("  {}", cmd);
         if let Some(path) = hidden_script {
             println!("  hidden launcher script: {}", path.display());
         }
         println!("  launch command: {}", direct_cmd);
-        println!("It starts automatically at next logon; run `microphone-utilities --daemon` to start now.");
+        match mode {
+            StartupMode::Core => println!("It starts the audio processor in the background at next logon, with no app window and no tray icon."),
+            StartupMode::Tray => println!("It starts the audio processor with the lightweight tray helper at next logon, with no app window."),
+        }
         Ok(())
     }
     #[cfg(not(windows))]
     {
-        let _ = RUN_KEY;
-        let _ = RUN_VALUE;
+        let _ = (mode, RUN_KEY, RUN_VALUE);
         Err(anyhow!("--install-autostart is Windows-only (uses HKCU Run)"))
     }
 }
@@ -700,6 +782,7 @@ mod tests {
             "C:\\Temp\\mu.log",
             "--log-file=other.log",
             "--autostarted",
+            "--tray-helper",
             "--stats",
         ]
         .iter()
@@ -716,6 +799,7 @@ mod tests {
                 "--input",
                 "Steam Streaming Microphone",
                 "--autostarted",
+                "--tray-helper",
                 "--stats"
             ]
         );
@@ -734,5 +818,17 @@ mod tests {
                 "--stats"
             ]
         );
+    }
+
+    #[test]
+    fn startup_modes_map_to_commands_and_ids() {
+        assert_eq!(StartupMode::from_id("core"), Some(StartupMode::Core));
+        assert_eq!(StartupMode::from_id("core-tray"), Some(StartupMode::Tray));
+        assert_eq!(StartupMode::from_id("tray"), Some(StartupMode::Tray));
+        assert_eq!(StartupMode::from_id("off"), None);
+        assert_eq!(StartupMode::Core.id(), "core");
+        assert_eq!(StartupMode::Tray.id(), "core-tray");
+        assert_eq!(mode_from_command("\"mu.exe\" --tray-helper --autostarted"), StartupMode::Tray);
+        assert_eq!(mode_from_command("\"mu.exe\" --daemon --autostarted"), StartupMode::Core);
     }
 }

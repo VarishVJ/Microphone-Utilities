@@ -31,11 +31,37 @@ struct PayloadEntry {
     data: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupMode {
+    Off,
+    Core,
+    Tray,
+}
+
+impl StartupMode {
+    fn label(self) -> &'static str {
+        match self {
+            StartupMode::Off => "off",
+            StartupMode::Core => "core only (no tray icon)",
+            StartupMode::Tray => "core with tray icon",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_lowercase().replace('_', "-").as_str() {
+            "off" | "none" | "disabled" => Some(StartupMode::Off),
+            "core" | "core-only" | "background" => Some(StartupMode::Core),
+            "tray" | "core-tray" | "core-with-tray" => Some(StartupMode::Tray),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Default, PartialEq)]
 struct Options {
     silent: bool,
     dir: Option<PathBuf>,
-    autostart: Option<bool>,
+    startup: Option<StartupMode>,
     desktop: Option<bool>,
     start_menu: Option<bool>,
     no_add_remove: bool,
@@ -128,12 +154,14 @@ fn usage() -> &'static str {
     "Microphone Utilities Setup\n\
      \n\
      Usage: microphone-utilities-setup.exe [options]\n\
-     \n\
+     \n     \
      Options:\n\
        /S, --silent             Install without prompts (no auto-start/desktop shortcut)\n\
        /DIR=<path>, --dir <path> Install directory (default: %LOCALAPPDATA%\\Programs\\Microphone Utilities)\n\
        /NOUI, --no-ui           Use console prompts instead of the graphical setup window\n\
-       /AUTOSTART, --autostart  Enable per-user logon auto-start\n\
+       /AUTOSTART, --autostart  Start only the background core at logon (no window, no tray icon)\n\
+       /AUTOSTART_TRAY, --autostart-tray  Start the core with a tray icon at logon (no window)\n\
+       /STARTUP=<off|core|tray>, --startup <mode>  Choose the logon startup mode\n\
        /NOAUTOSTART             Do not enable auto-start (silent default)\n\
        /DESKTOP, --desktop      Create a Desktop shortcut\n\
        /NODESKTOP               Do not create a Desktop shortcut (silent default)\n\
@@ -158,8 +186,23 @@ fn parse_args(args: &[String]) -> Result<Options> {
         match lower.as_str() {
             "/s" | "-s" | "--silent" => o.silent = true,
             "/?" | "/help" | "-h" | "--help" => o.help = true,
-            "/autostart" | "--autostart" => o.autostart = Some(true),
-            "/noautostart" | "--no-autostart" => o.autostart = Some(false),
+            "/autostart" | "--autostart" => o.startup = Some(StartupMode::Core),
+            "/autostart_tray" | "--autostart-tray" | "/autostart-tray" | "--autostart_tray" => {
+                o.startup = Some(StartupMode::Tray)
+            }
+            "/noautostart" | "--no-autostart" => o.startup = Some(StartupMode::Off),
+            "/startup" | "--startup" => {
+                let v = take_next(&mut i, raw)?;
+                o.startup = Some(StartupMode::parse(&v).ok_or_else(|| {
+                    anyhow!("invalid startup mode '{}'; use off, core, or tray", v)
+                })?);
+            }
+            _ if lower.starts_with("/startup=") || lower.starts_with("--startup=") => {
+                let (_, v) = raw.split_once('=').unwrap();
+                o.startup = Some(StartupMode::parse(v).ok_or_else(|| {
+                    anyhow!("invalid startup mode '{}'; use off, core, or tray", v)
+                })?);
+            }
             "/desktop" | "--desktop" => o.desktop = Some(true),
             "/nodesktop" | "--no-desktop" => o.desktop = Some(false),
             "/startmenu" | "--start-menu" => o.start_menu = Some(true),
@@ -361,7 +404,7 @@ fn batch_escape_path(path: &Path) -> String {
 struct WizardResult {
     cancelled: bool,
     dir: Option<PathBuf>,
-    autostart: bool,
+    startup: StartupMode,
     desktop: bool,
     start_menu: bool,
 }
@@ -369,7 +412,7 @@ struct WizardResult {
 fn wizard_script(
     default_dir: &Path,
     initial_dir: &Path,
-    autostart: bool,
+    startup: StartupMode,
     desktop: bool,
     start_menu: bool,
 ) -> String {
@@ -379,36 +422,64 @@ Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 $default_install = __DEFAULT_DIR__
 $script:result = $null
+$bodyColor = [System.Drawing.Color]::FromArgb(244, 246, 251)
+$cardColor = [System.Drawing.Color]::White
+$inkColor = [System.Drawing.Color]::FromArgb(27, 34, 51)
+$mutedColor = [System.Drawing.Color]::FromArgb(102, 113, 134)
+$accentColor = [System.Drawing.Color]::FromArgb(79, 70, 229)
+$borderColor = [System.Drawing.Color]::FromArgb(216, 222, 234)
+
+function Initialize-FlatButton($button, [bool]$primary) {
+  $button.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+  $button.FlatAppearance.BorderSize = 1
+  $button.Cursor = [System.Windows.Forms.Cursors]::Hand
+  if ($primary) {
+    $button.BackColor = $accentColor
+    $button.ForeColor = [System.Drawing.Color]::White
+    $button.FlatAppearance.BorderColor = $accentColor
+    $button.Font = New-Object System.Drawing.Font('Segoe UI', 10, [System.Drawing.FontStyle]::Bold)
+  } else {
+    $button.BackColor = [System.Drawing.Color]::White
+    $button.ForeColor = $inkColor
+    $button.FlatAppearance.BorderColor = $borderColor
+    $button.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
+  }
+}
 
 function Show-NewFolderDialog([string]$base) {
   $dlg = New-Object System.Windows.Forms.Form
   $dlg.Text = 'New folder'
   $dlg.StartPosition = 'CenterParent'
-  $dlg.Size = New-Object System.Drawing.Size(430, 170)
+  $dlg.ClientSize = New-Object System.Drawing.Size(420, 158)
   $dlg.FormBorderStyle = 'FixedDialog'
   $dlg.MaximizeBox = $false
   $dlg.MinimizeBox = $false
+  $dlg.BackColor = $bodyColor
   $dlg.Font = New-Object System.Drawing.Font('Segoe UI', 10)
   $label = New-Object System.Windows.Forms.Label
   $label.Text = 'Folder name (created inside the selected folder):'
-  $label.Location = New-Object System.Drawing.Point(16, 16)
+  $label.ForeColor = $inkColor
+  $label.Location = New-Object System.Drawing.Point(20, 18)
   $label.AutoSize = $true
   $dlg.Controls.Add($label)
   $box = New-Object System.Windows.Forms.TextBox
-  $box.Location = New-Object System.Drawing.Point(16, 46)
-  $box.Size = New-Object System.Drawing.Size(380, 26)
+  $box.Location = New-Object System.Drawing.Point(20, 48)
+  $box.Size = New-Object System.Drawing.Size(380, 27)
+  $box.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
   $dlg.Controls.Add($box)
   $ok = New-Object System.Windows.Forms.Button
   $ok.Text = 'Create'
-  $ok.Location = New-Object System.Drawing.Point(224, 88)
-  $ok.Size = New-Object System.Drawing.Size(82, 30)
+  $ok.Location = New-Object System.Drawing.Point(226, 98)
+  $ok.Size = New-Object System.Drawing.Size(88, 34)
   $ok.DialogResult = [System.Windows.Forms.DialogResult]::OK
+  Initialize-FlatButton $ok $true
   $dlg.Controls.Add($ok)
   $cancel = New-Object System.Windows.Forms.Button
   $cancel.Text = 'Cancel'
-  $cancel.Location = New-Object System.Drawing.Point(314, 88)
-  $cancel.Size = New-Object System.Drawing.Size(82, 30)
+  $cancel.Location = New-Object System.Drawing.Point(322, 98)
+  $cancel.Size = New-Object System.Drawing.Size(78, 34)
   $cancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+  Initialize-FlatButton $cancel $false
   $dlg.Controls.Add($cancel)
   $dlg.AcceptButton = $ok
   $dlg.CancelButton = $cancel
@@ -421,88 +492,210 @@ function Show-NewFolderDialog([string]$base) {
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'Microphone Utilities v__VERSION__ Setup'
 $form.StartPosition = 'CenterScreen'
-$form.ClientSize = New-Object System.Drawing.Size(620, 420)
+$form.ClientSize = New-Object System.Drawing.Size(684, 608)
 $form.FormBorderStyle = 'FixedDialog'
 $form.MaximizeBox = $false
+$form.MinimizeBox = $false
+$form.BackColor = $bodyColor
 $form.Font = New-Object System.Drawing.Font('Segoe UI', 10)
 
-$title = New-Object System.Windows.Forms.Label
-$title.Text = 'Microphone Utilities v__VERSION__ Setup'
-$title.Font = New-Object System.Drawing.Font('Segoe UI', 16, [System.Drawing.FontStyle]::Bold)
-$title.Location = New-Object System.Drawing.Point(24, 20)
-$title.AutoSize = $true
-$form.Controls.Add($title)
+$header = New-Object System.Windows.Forms.Panel
+$header.Location = New-Object System.Drawing.Point(0, 0)
+$header.Size = New-Object System.Drawing.Size(684, 96)
+$header.BackColor = [System.Drawing.Color]::FromArgb(28, 33, 55)
+$form.Controls.Add($header)
 
-$desc = New-Object System.Windows.Forms.Label
-$desc.Text = 'Choose the folder where Microphone Utilities will be installed. Browse with Explorer, or create a new folder here and select it.'
-$desc.Location = New-Object System.Drawing.Point(24, 60)
-$desc.Size = New-Object System.Drawing.Size(572, 42)
-$form.Controls.Add($desc)
+$accentBar = New-Object System.Windows.Forms.Panel
+$accentBar.Location = New-Object System.Drawing.Point(28, 24)
+$accentBar.Size = New-Object System.Drawing.Size(5, 48)
+$accentBar.BackColor = [System.Drawing.Color]::FromArgb(124, 137, 255)
+$header.Controls.Add($accentBar)
+
+$title = New-Object System.Windows.Forms.Label
+$title.Text = 'Microphone Utilities'
+$title.Font = New-Object System.Drawing.Font('Segoe UI', 19, [System.Drawing.FontStyle]::Bold)
+$title.ForeColor = [System.Drawing.Color]::White
+$title.Location = New-Object System.Drawing.Point(46, 18)
+$title.AutoSize = $true
+$header.Controls.Add($title)
+
+$subtitle = New-Object System.Windows.Forms.Label
+$subtitle.Text = 'Setup  |  Version __VERSION__'
+$subtitle.Font = New-Object System.Drawing.Font('Segoe UI', 10)
+$subtitle.ForeColor = [System.Drawing.Color]::FromArgb(180, 189, 214)
+$subtitle.Location = New-Object System.Drawing.Point(48, 55)
+$subtitle.AutoSize = $true
+$header.Controls.Add($subtitle)
+
+$badge = New-Object System.Windows.Forms.Label
+$badge.Text = 'Per-user install  -  no admin needed'
+$badge.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+$badge.ForeColor = [System.Drawing.Color]::FromArgb(180, 189, 214)
+$badge.Location = New-Object System.Drawing.Point(430, 38)
+$badge.AutoSize = $true
+$header.Controls.Add($badge)
+
+$installCard = New-Object System.Windows.Forms.Panel
+$installCard.Location = New-Object System.Drawing.Point(24, 112)
+$installCard.Size = New-Object System.Drawing.Size(636, 160)
+$installCard.BackColor = $cardColor
+$form.Controls.Add($installCard)
 
 $pathLabel = New-Object System.Windows.Forms.Label
-$pathLabel.Text = 'Install folder:'
-$pathLabel.Location = New-Object System.Drawing.Point(24, 112)
+$pathLabel.Text = 'Install location'
+$pathLabel.Font = New-Object System.Drawing.Font('Segoe UI', 11, [System.Drawing.FontStyle]::Bold)
+$pathLabel.ForeColor = $inkColor
+$pathLabel.Location = New-Object System.Drawing.Point(20, 14)
 $pathLabel.AutoSize = $true
-$form.Controls.Add($pathLabel)
+$installCard.Controls.Add($pathLabel)
+
+$desc = New-Object System.Windows.Forms.Label
+$desc.Text = 'Choose where the app files go. Browse with Explorer, or create a new folder here.'
+$desc.ForeColor = $mutedColor
+$desc.Location = New-Object System.Drawing.Point(20, 38)
+$desc.AutoSize = $true
+$installCard.Controls.Add($desc)
 
 $pathBox = New-Object System.Windows.Forms.TextBox
-$pathBox.Location = New-Object System.Drawing.Point(24, 138)
-$pathBox.Size = New-Object System.Drawing.Size(440, 26)
+$pathBox.Location = New-Object System.Drawing.Point(20, 66)
+$pathBox.Size = New-Object System.Drawing.Size(440, 28)
 $pathBox.Text = __INITIAL_DIR__
-$form.Controls.Add($pathBox)
+$pathBox.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+$installCard.Controls.Add($pathBox)
 
 $browse = New-Object System.Windows.Forms.Button
 $browse.Text = 'Browse...'
-$browse.Location = New-Object System.Drawing.Point(474, 136)
-$browse.Size = New-Object System.Drawing.Size(122, 30)
-$form.Controls.Add($browse)
+$browse.Location = New-Object System.Drawing.Point(474, 64)
+$browse.Size = New-Object System.Drawing.Size(142, 32)
+$browse.BackColor = $bodyColor
+$browse.ForeColor = $inkColor
+$browse.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$browse.FlatAppearance.BorderColor = $borderColor
+$browse.Cursor = [System.Windows.Forms.Cursors]::Hand
+$installCard.Controls.Add($browse)
 
 $newFolder = New-Object System.Windows.Forms.Button
 $newFolder.Text = 'New folder...'
-$newFolder.Location = New-Object System.Drawing.Point(474, 174)
-$newFolder.Size = New-Object System.Drawing.Size(122, 30)
-$form.Controls.Add($newFolder)
+$newFolder.Location = New-Object System.Drawing.Point(474, 102)
+$newFolder.Size = New-Object System.Drawing.Size(142, 30)
+$newFolder.BackColor = $bodyColor
+$newFolder.ForeColor = $inkColor
+$newFolder.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$newFolder.FlatAppearance.BorderColor = $borderColor
+$newFolder.Cursor = [System.Windows.Forms.Cursors]::Hand
+$installCard.Controls.Add($newFolder)
 
 $hint = New-Object System.Windows.Forms.Label
-$hint.Text = 'Browse opens the Windows folder picker with Explorer and a New Folder button. New folder... creates a folder inside the selected path and selects it.'
-$hint.Location = New-Object System.Drawing.Point(24, 212)
-$hint.Size = New-Object System.Drawing.Size(572, 36)
-$hint.ForeColor = [System.Drawing.Color]::DimGray
-$form.Controls.Add($hint)
+$hint.Text = 'Browse opens the folder picker. New folder... creates a subfolder here and selects it.'
+$hint.ForeColor = $mutedColor
+$hint.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+$hint.Location = New-Object System.Drawing.Point(20, 112)
+$hint.Size = New-Object System.Drawing.Size(430, 32)
+$installCard.Controls.Add($hint)
 
-$autoBox = New-Object System.Windows.Forms.CheckBox
-$autoBox.Text = 'Start automatically when I sign in to Windows'
-$autoBox.Location = New-Object System.Drawing.Point(24, 260)
-$autoBox.AutoSize = $true
-$autoBox.Checked = __AUTOSTART__
-$form.Controls.Add($autoBox)
+$optionsCard = New-Object System.Windows.Forms.Panel
+$optionsCard.Location = New-Object System.Drawing.Point(24, 284)
+$optionsCard.Size = New-Object System.Drawing.Size(636, 74)
+$optionsCard.BackColor = $cardColor
+$form.Controls.Add($optionsCard)
+
+$optionsLabel = New-Object System.Windows.Forms.Label
+$optionsLabel.Text = 'Shortcuts'
+$optionsLabel.Font = New-Object System.Drawing.Font('Segoe UI', 11, [System.Drawing.FontStyle]::Bold)
+$optionsLabel.ForeColor = $inkColor
+$optionsLabel.Location = New-Object System.Drawing.Point(20, 10)
+$optionsLabel.AutoSize = $true
+$optionsCard.Controls.Add($optionsLabel)
 
 $deskBox = New-Object System.Windows.Forms.CheckBox
-$deskBox.Text = 'Create a Desktop shortcut'
-$deskBox.Location = New-Object System.Drawing.Point(24, 290)
+$deskBox.Text = 'Desktop shortcut'
+$deskBox.Location = New-Object System.Drawing.Point(20, 38)
 $deskBox.AutoSize = $true
+$deskBox.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$deskBox.ForeColor = $inkColor
 $deskBox.Checked = __DESKTOP__
-$form.Controls.Add($deskBox)
+$optionsCard.Controls.Add($deskBox)
 
 $startBox = New-Object System.Windows.Forms.CheckBox
-$startBox.Text = 'Create a Start Menu shortcut'
-$startBox.Location = New-Object System.Drawing.Point(24, 320)
+$startBox.Text = 'Start Menu shortcut'
+$startBox.Location = New-Object System.Drawing.Point(240, 38)
 $startBox.AutoSize = $true
+$startBox.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$startBox.ForeColor = $inkColor
 $startBox.Checked = __STARTMENU__
-$form.Controls.Add($startBox)
+$optionsCard.Controls.Add($startBox)
 
-$installBtn = New-Object System.Windows.Forms.Button
-$installBtn.Text = 'Install'
-$installBtn.Location = New-Object System.Drawing.Point(414, 366)
-$installBtn.Size = New-Object System.Drawing.Size(90, 32)
-$form.Controls.Add($installBtn)
+$startupCard = New-Object System.Windows.Forms.Panel
+$startupCard.Location = New-Object System.Drawing.Point(24, 370)
+$startupCard.Size = New-Object System.Drawing.Size(636, 156)
+$startupCard.BackColor = $cardColor
+$form.Controls.Add($startupCard)
+
+$startupLabel = New-Object System.Windows.Forms.Label
+$startupLabel.Text = 'Start with Windows'
+$startupLabel.Font = New-Object System.Drawing.Font('Segoe UI', 11, [System.Drawing.FontStyle]::Bold)
+$startupLabel.ForeColor = $inkColor
+$startupLabel.Location = New-Object System.Drawing.Point(20, 12)
+$startupLabel.AutoSize = $true
+$startupCard.Controls.Add($startupLabel)
+
+$startupHint = New-Object System.Windows.Forms.Label
+$startupHint.Text = 'Runs in the background when you sign in. No app window opens.'
+$startupHint.ForeColor = $mutedColor
+$startupHint.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+$startupHint.Location = New-Object System.Drawing.Point(20, 36)
+$startupHint.AutoSize = $true
+$startupCard.Controls.Add($startupHint)
+
+$startOff = New-Object System.Windows.Forms.RadioButton
+$startOff.Text = 'Off - do not start at sign-in'
+$startOff.Location = New-Object System.Drawing.Point(20, 62)
+$startOff.AutoSize = $true
+$startOff.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$startOff.ForeColor = $inkColor
+$startOff.Checked = __START_OFF__
+$startupCard.Controls.Add($startOff)
+
+$startCore = New-Object System.Windows.Forms.RadioButton
+$startCore.Text = 'Core only - background, no tray icon'
+$startCore.Location = New-Object System.Drawing.Point(20, 88)
+$startCore.AutoSize = $true
+$startCore.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$startCore.ForeColor = $inkColor
+$startCore.Checked = __START_CORE__
+$startupCard.Controls.Add($startCore)
+
+$startTray = New-Object System.Windows.Forms.RadioButton
+$startTray.Text = 'Core with tray icon - background, quick tray controls'
+$startTray.Location = New-Object System.Drawing.Point(20, 114)
+$startTray.AutoSize = $true
+$startTray.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$startTray.ForeColor = $inkColor
+$startTray.Checked = __START_TRAY__
+$startupCard.Controls.Add($startTray)
+
+$footerNote = New-Object System.Windows.Forms.Label
+$footerNote.Text = 'Your voice profile and settings are kept separately when you uninstall.'
+$footerNote.ForeColor = $mutedColor
+$footerNote.Font = New-Object System.Drawing.Font('Segoe UI', 8.75)
+$footerNote.Location = New-Object System.Drawing.Point(26, 560)
+$footerNote.AutoSize = $true
+$form.Controls.Add($footerNote)
 
 $cancelBtn = New-Object System.Windows.Forms.Button
 $cancelBtn.Text = 'Cancel'
-$cancelBtn.Location = New-Object System.Drawing.Point(512, 366)
-$cancelBtn.Size = New-Object System.Drawing.Size(84, 32)
+$cancelBtn.Location = New-Object System.Drawing.Point(438, 552)
+$cancelBtn.Size = New-Object System.Drawing.Size(96, 38)
 $cancelBtn.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+Initialize-FlatButton $cancelBtn $false
 $form.Controls.Add($cancelBtn)
+
+$installBtn = New-Object System.Windows.Forms.Button
+$installBtn.Text = 'Install'
+$installBtn.Location = New-Object System.Drawing.Point(544, 552)
+$installBtn.Size = New-Object System.Drawing.Size(114, 38)
+Initialize-FlatButton $installBtn $true
+$form.Controls.Add($installBtn)
 $form.AcceptButton = $installBtn
 $form.CancelButton = $cancelBtn
 
@@ -564,10 +757,13 @@ $installBtn.Add_Click({
     [System.Windows.Forms.MessageBox]::Show('The selected path is a file, not a folder.', 'Microphone Utilities Setup') | Out-Null
     return
   }
+  $startupChoice = 'off'
+  if ($startCore.Checked) { $startupChoice = 'core' }
+  if ($startTray.Checked) { $startupChoice = 'tray' }
   $script:result = @{
     cancelled = $false
     dir = $full
-    autostart = $autoBox.Checked
+    startup = $startupChoice
     desktop = $deskBox.Checked
     startmenu = $startBox.Checked
   }
@@ -584,7 +780,7 @@ if ($script:result.cancelled) {
   Write-Output 'CANCELLED=1'
 } else {
   Write-Output "DIR=$($script:result.dir)"
-  Write-Output "AUTOSTART=$(if ($script:result.autostart) { '1' } else { '0' })"
+  Write-Output "STARTUP=$($script:result.startup)"
   Write-Output "DESKTOP=$(if ($script:result.desktop) { '1' } else { '0' })"
   Write-Output "STARTMENU=$(if ($script:result.startmenu) { '1' } else { '0' })"
 }
@@ -595,7 +791,9 @@ if ($script:result.cancelled) {
         .replace("__VERSION__", env!("CARGO_PKG_VERSION"))
         .replace("__DEFAULT_DIR__", &ps_lit(default_dir))
         .replace("__INITIAL_DIR__", &ps_lit(initial_dir))
-        .replace("__AUTOSTART__", ps_bool(autostart))
+        .replace("__START_OFF__", ps_bool(startup == StartupMode::Off))
+        .replace("__START_CORE__", ps_bool(startup == StartupMode::Core))
+        .replace("__START_TRAY__", ps_bool(startup == StartupMode::Tray))
         .replace("__DESKTOP__", ps_bool(desktop))
         .replace("__STARTMENU__", ps_bool(start_menu))
 }
@@ -603,7 +801,7 @@ if ($script:result.cancelled) {
 fn parse_wizard_output(output: &str) -> Option<WizardResult> {
     let mut cancelled = false;
     let mut dir = None;
-    let mut autostart = false;
+    let mut startup = StartupMode::Off;
     let mut desktop = false;
     let mut start_menu = false;
     let mut saw_any = false;
@@ -618,8 +816,11 @@ fn parse_wizard_output(output: &str) -> Option<WizardResult> {
                 dir = Some(PathBuf::from(v));
                 saw_any = true;
             }
+        } else if let Some(v) = line.strip_prefix("STARTUP=") {
+            startup = StartupMode::parse(v).unwrap_or(StartupMode::Off);
         } else if let Some(v) = line.strip_prefix("AUTOSTART=") {
-            autostart = v.trim() == "1";
+            // Backwards compatibility with older script output.
+            startup = if v.trim() == "1" { StartupMode::Core } else { StartupMode::Off };
         } else if let Some(v) = line.strip_prefix("DESKTOP=") {
             desktop = v.trim() == "1";
         } else if let Some(v) = line.strip_prefix("STARTMENU=") {
@@ -632,7 +833,7 @@ fn parse_wizard_output(output: &str) -> Option<WizardResult> {
     Some(WizardResult {
         cancelled,
         dir,
-        autostart,
+        startup,
         desktop,
         start_menu,
     })
@@ -642,12 +843,12 @@ fn parse_wizard_output(output: &str) -> Option<WizardResult> {
 fn run_setup_wizard(
     default_dir: &Path,
     initial_dir: &Path,
-    autostart: bool,
+    startup: StartupMode,
     desktop: bool,
     start_menu: bool,
 ) -> Result<Option<WizardResult>> {
     use std::os::windows::process::CommandExt;
-    let script = wizard_script(default_dir, initial_dir, autostart, desktop, start_menu);
+    let script = wizard_script(default_dir, initial_dir, startup, desktop, start_menu);
     let temp = std::env::temp_dir();
     let path = temp.join(format!("microphone-utilities-setup-{}.ps1", std::process::id()));
     let mut contents = String::from("\u{feff}");
@@ -764,14 +965,21 @@ fn install_date_string() -> String {
     format!("{:04}{:02}{:02}", y, m, d)
 }
 
-fn enable_autostart(exe: &Path) -> Result<()> {
+fn enable_autostart(exe: &Path, mode: StartupMode) -> Result<()> {
+    if mode == StartupMode::Off {
+        return Ok(());
+    }
     // Ensure the feature segment is installed, then create the hidden VBS/Run entry.
     let _ = hidden_command(&exe.to_string_lossy())
         .args(["features", "install", "autostart"])
         .output()
         .with_context(|| format!("failed to run {}", exe.display()))?;
-    let out = hidden_command(&exe.to_string_lossy())
-        .arg("--install-autostart")
+    let mut cmd = hidden_command(&exe.to_string_lossy());
+    cmd.arg("--install-autostart");
+    if mode == StartupMode::Tray {
+        cmd.arg("--autostart-tray");
+    }
+    let out = cmd
         .output()
         .with_context(|| format!("failed to run {}", exe.display()))?;
     if !out.status.success() {
@@ -801,7 +1009,7 @@ fn install(opts: &Options, entries: Vec<PayloadEntry>) -> Result<()> {
         wizard = run_setup_wizard(
             &default_dir,
             opts.dir.as_deref().unwrap_or(&default_dir),
-            opts.autostart.unwrap_or(false),
+            opts.startup.unwrap_or(StartupMode::Off),
             opts.desktop.unwrap_or(false),
             opts.start_menu.unwrap_or(true),
         )?;
@@ -838,10 +1046,21 @@ fn install(opts: &Options, entries: Vec<PayloadEntry>) -> Result<()> {
         }
     }
 
-    let autostart = opts
-        .autostart
-        .or_else(|| wizard.as_ref().map(|w| w.autostart))
-        .unwrap_or_else(|| console_interactive && prompt_yes_no("Start automatically at Windows logon?", false));
+    let startup = opts
+        .startup
+        .or_else(|| wizard.as_ref().map(|w| w.startup))
+        .unwrap_or_else(|| {
+            if console_interactive && prompt_yes_no("Start automatically at Windows logon?", false) {
+                if prompt_yes_no("Show a tray icon at logon (instead of core only)?", false) {
+                    StartupMode::Tray
+                } else {
+                    StartupMode::Core
+                }
+            } else {
+                StartupMode::Off
+            }
+        });
+    let autostart = startup != StartupMode::Off;
     let desktop = opts
         .desktop
         .or_else(|| wizard.as_ref().map(|w| w.desktop))
@@ -920,7 +1139,7 @@ fn install(opts: &Options, entries: Vec<PayloadEntry>) -> Result<()> {
     }
 
     if autostart {
-        if let Err(e) = enable_autostart(&exe_path) {
+        if let Err(e) = enable_autostart(&exe_path, startup) {
             eprintln!(
                 "Warning: Microphone Utilities was installed at {}, but enabling logon auto-start failed: {:#}",
                 install_dir.display(),
@@ -946,7 +1165,11 @@ fn install(opts: &Options, entries: Vec<PayloadEntry>) -> Result<()> {
     );
     println!(
         "  logon auto-start: {}",
-        if autostart { "enabled" } else { "not enabled" }
+        if autostart {
+            format!("enabled ({})", startup.label())
+        } else {
+            "not enabled".to_string()
+        }
     );
     if !opts.no_add_remove {
         println!("  Uninstall: Windows Settings > Apps > Installed apps, or run {}", uninstall_path.display());
@@ -963,7 +1186,7 @@ fn install(opts: &Options, entries: Vec<PayloadEntry>) -> Result<()> {
                 install_dir.display(),
                 if start_menu { "yes" } else { "no" },
                 if desktop { "yes" } else { "no" },
-                if autostart { "yes" } else { "no" }
+                startup.label()
             ),
             false,
         );
@@ -1053,6 +1276,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(windows)]
     setup_windows_stdio(!args.is_empty());
+    #[cfg_attr(not(windows), allow(unused_variables))]
     let silent_or_console = args.iter().any(|arg| {
         matches!(
             arg.to_lowercase().as_str(),
@@ -1142,7 +1366,7 @@ mod tests {
         .unwrap();
         assert!(opts.silent);
         assert_eq!(opts.dir, Some(PathBuf::from(r"C:\Temp\MU Test")));
-        assert_eq!(opts.autostart, Some(true));
+        assert_eq!(opts.startup, Some(StartupMode::Core));
         assert_eq!(opts.start_menu, Some(false));
         assert_eq!(opts.desktop, None);
         assert!(!opts.no_ui);
@@ -1151,15 +1375,24 @@ mod tests {
         assert_eq!(opts.dir, Some(PathBuf::from(r"C:\MU")));
         assert_eq!(opts.desktop, Some(false));
         assert!(opts.no_ui);
+        let opts = parse_args(&["/STARTUP=tray".into()]).unwrap();
+        assert_eq!(opts.startup, Some(StartupMode::Tray));
+        let opts = parse_args(&["--startup".into(), "core".into()]).unwrap();
+        assert_eq!(opts.startup, Some(StartupMode::Core));
+        let opts = parse_args(&["/AUTOSTART_TRAY".into()]).unwrap();
+        assert_eq!(opts.startup, Some(StartupMode::Tray));
+        let opts = parse_args(&["/NOAUTOSTART".into()]).unwrap();
+        assert_eq!(opts.startup, Some(StartupMode::Off));
+        assert!(parse_args(&["/STARTUP=bogus".into()]).is_err());
         assert!(parse_args(&["/bogus".into()]).is_err());
     }
 
     #[test]
-    fn wizard_script_has_folder_browser_and_new_folder() {
+    fn wizard_script_has_polished_layout_and_startup_modes() {
         let script = wizard_script(
             Path::new(r"C:\Users\Test User\AppData\Local\Programs\Microphone Utilities"),
             Path::new(r"C:\Custom O'Brien"),
-            true,
+            StartupMode::Tray,
             false,
             true,
         );
@@ -1168,27 +1401,35 @@ mod tests {
         assert!(script.contains("New folder..."));
         assert!(script.contains("CreateDirectory($target)"));
         assert!(script.contains(r"C:\Custom O''Brien"));
-        assert!(script.contains("$autoBox.Checked = $true"));
+        assert!(script.contains("$startOff.Checked = $false"));
+        assert!(script.contains("$startCore.Checked = $false"));
+        assert!(script.contains("$startTray.Checked = $true"));
         assert!(script.contains("$deskBox.Checked = $false"));
         assert!(script.contains("$startBox.Checked = $true"));
-        assert!(script.contains(&format!(
-            "Microphone Utilities v{} Setup",
-            env!("CARGO_PKG_VERSION")
-        )));
+        assert!(script.contains("Initialize-FlatButton"));
+        assert!(script.contains("Microphone Utilities"));
+        assert!(script.contains("Start with Windows"));
+        assert!(script.contains("STARTUP="));
+        assert!(script.contains(&format!("Version {}", env!("CARGO_PKG_VERSION"))));
         assert!(!script.contains("__VERSION__"));
         assert!(!script.contains("__DEFAULT_DIR__"));
         assert!(!script.contains("__INITIAL_DIR__"));
+        assert!(!script.contains("__START_TRAY__"));
+        assert!(!script.contains("__START_CORE__"));
+        assert!(!script.contains("__START_OFF__"));
     }
 
     #[test]
     fn parses_wizard_output() {
-        let out = "noise\r\nDIR=C:\\Users\\Test User\\New App\r\nAUTOSTART=1\r\nDESKTOP=0\r\nSTARTMENU=1\r\n";
+        let out = "noise\r\nDIR=C:\\Users\\Test User\\New App\r\nSTARTUP=tray\r\nDESKTOP=0\r\nSTARTMENU=1\r\n";
         let r = parse_wizard_output(out).unwrap();
         assert!(!r.cancelled);
         assert_eq!(r.dir, Some(PathBuf::from(r"C:\Users\Test User\New App")));
-        assert!(r.autostart);
+        assert_eq!(r.startup, StartupMode::Tray);
         assert!(!r.desktop);
         assert!(r.start_menu);
+        let legacy = parse_wizard_output("DIR=C:\\Legacy\r\nAUTOSTART=1\r\n").unwrap();
+        assert_eq!(legacy.startup, StartupMode::Core);
         let c = parse_wizard_output("CANCELLED=1\r\n").unwrap();
         assert!(c.cancelled);
         assert!(parse_wizard_output("").is_none());
