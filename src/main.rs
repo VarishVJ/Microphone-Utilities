@@ -16,10 +16,13 @@ mod config;
 mod dsp;
 mod feature_ui;
 mod features;
+#[cfg(all(feature = "gui", windows))]
+mod gui;
 mod instance;
 mod ipc;
 mod noise_profile;
 mod profile;
+mod uninstall;
 mod update;
 #[cfg(feature = "tray")]
 mod tray;
@@ -104,6 +107,12 @@ pub struct Cli {
     /// Remove the per-user Windows auto-start entry and exit.
     #[arg(long, global = true)]
     pub uninstall_autostart: bool,
+
+    /// Uninstall Microphone Utilities: stop the running app, remove shortcuts,
+    /// Apps & Features registration, and auto-start, then delete the program folder.
+    /// Your profile, settings, and feature state are kept.
+    #[arg(long, global = true)]
+    pub uninstall: bool,
 
     /// Output peak ceiling in dBFS for the brickwall limiter (default -0.5).
     #[arg(long, global = true, allow_hyphen_values = true)]
@@ -299,6 +308,8 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<UpdateAction>,
     },
+    /// Open the native settings window (updates, features, recommendations).
+    Ui,
     /// Run the live processor (default if no subcommand given).
     Run,
 }
@@ -478,6 +489,11 @@ fn resolve_config(cli: &Cli) -> Result<(PathBuf, PathBuf, Config)> {
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
+    if cli.uninstall {
+        let profile_path = config::resolve_profile_path(cli.profile.clone())?;
+        uninstall::run(&profile_path)?;
+        return Ok(());
+    }
     if cli.uninstall_autostart {
         autostart::uninstall()?;
         return Ok(());
@@ -782,6 +798,19 @@ fn main() -> Result<()> {
                 }
             }
             features::mark_features_used(&profile_path, &["auto-update"], now)?;
+        }
+        Command::Ui => {
+            #[cfg(all(feature = "gui", windows))]
+            {
+                gui::run(profile_path)?;
+            }
+            #[cfg(not(all(feature = "gui", windows)))]
+            {
+                let _ = profile_path;
+                anyhow::bail!(
+                    "the native UI is available in the Windows build with the 'gui' feature enabled"
+                );
+            }
         }
         Command::Run => {
             let (_, settings_path, mut cfg) = resolve_config(&cli)?;

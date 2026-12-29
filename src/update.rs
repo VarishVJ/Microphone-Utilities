@@ -1175,6 +1175,86 @@ pub fn state_json(profile_path: &Path) -> String {
     out
 }
 
+/// Save update preferences (used by the native UI).
+#[cfg(all(feature = "gui", windows))]
+pub fn save_preferences(
+    profile_path: &Path,
+    auto_update: Option<bool>,
+    update_mode: Option<&str>,
+) -> Result<String> {
+    let mode = match update_mode {
+        Some(value) => Some(UpdateMode::parse(value).ok_or_else(|| {
+            anyhow!("update_mode must be immediate, background, on-exit, or next-launch")
+        })?),
+        None => None,
+    };
+    let settings = config::settings_path(profile_path);
+    let mut cfg = Config::load(&settings)?;
+    if let Some(auto) = auto_update {
+        cfg.auto_update = auto;
+    }
+    if let Some(mode) = mode {
+        cfg.update_mode = mode.as_str().to_string();
+    }
+    cfg.sanitize();
+    cfg.save(&settings)?;
+    Ok(format!(
+        "Update settings saved: automatic checks {}; install timing '{}'",
+        if cfg.auto_update { "on" } else { "off" },
+        cfg.update_mode
+    ))
+}
+
+/// Snapshot for the native GUI.
+#[cfg(all(feature = "gui", windows))]
+#[derive(Clone, Debug)]
+pub struct UpdateView {
+    pub current_version: String,
+    pub state: String,
+    pub message: String,
+    pub latest_version: Option<String>,
+    pub pending_version: Option<String>,
+    pub last_checked: Option<u64>,
+    pub auto_update: bool,
+    pub update_mode: String,
+    pub modes: Vec<(String, String, String)>,
+}
+
+#[cfg(all(feature = "gui", windows))]
+impl UpdateView {
+    pub fn busy(&self) -> bool {
+        self.state == "checking" || self.state == "downloading"
+    }
+}
+
+#[cfg(all(feature = "gui", windows))]
+pub fn view(profile_path: &Path) -> UpdateView {
+    let cfg = Config::load(&config::settings_path(profile_path)).unwrap_or_default();
+    let mode = UpdateMode::from_config(&cfg);
+    let pending = staged_update(profile_path).filter(|s| is_newer(&s.version, CURRENT_VERSION));
+    let s = status_snapshot();
+    let modes = [
+        UpdateMode::Immediate,
+        UpdateMode::Background,
+        UpdateMode::OnExit,
+        UpdateMode::NextLaunch,
+    ]
+    .iter()
+    .map(|m| (m.as_str().to_string(), m.label().to_string(), m.description().to_string()))
+    .collect();
+    UpdateView {
+        current_version: CURRENT_VERSION.to_string(),
+        state: s.state,
+        message: s.message,
+        latest_version: s.latest_version,
+        pending_version: pending.map(|p| p.version),
+        last_checked: s.last_checked,
+        auto_update: cfg.auto_update,
+        update_mode: mode.as_str().to_string(),
+        modes,
+    }
+}
+
 pub fn format_status(profile_path: &Path) -> String {
     let cfg = Config::load(&config::settings_path(profile_path)).unwrap_or_default();
     let mode = UpdateMode::from_config(&cfg);

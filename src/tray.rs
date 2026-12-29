@@ -1,5 +1,4 @@
 use crate::dsp::Processor;
-use crate::feature_ui::FeatureUiServer;
 use crate::features;
 use crate::{ControlMsg, SharedState};
 use anyhow::Result;
@@ -77,7 +76,6 @@ struct TrayApp {
     rec_toggle_item: CheckMenuItem,
     rec_off_item: MenuItem,
     tray_icon: TrayIcon,
-    ui_server: Option<FeatureUiServer>,
     last_feature_refresh: Instant,
     last_feature_flags: FeatureUiFlags,
     last_tooltip: String,
@@ -89,33 +87,30 @@ struct TrayApp {
 }
 
 impl TrayApp {
-    fn open_feature_manager(&mut self) {
-        if self.ui_server.is_none() {
-            match FeatureUiServer::start(self.profile_path.clone(), "manage") {
-                Ok(server) => {
-                    if !server.open_browser() {
-                        eprintln!(
-                            "[Microphone Utilities] Feature Manager running at {}",
-                            server.url()
-                        );
-                    }
-                    self.ui_server = Some(server);
-                }
-                Err(e) => {
-                    eprintln!(
-                        "[Microphone Utilities] failed to start Feature Manager UI: {:#}",
-                        e
-                    );
-                    return;
-                }
-            }
-        } else if let Some(server) = &self.ui_server {
-            if !server.open_browser() {
+    fn open_native_ui(&mut self) {
+        let exe = match std::env::current_exe() {
+            Ok(e) => e,
+            Err(e) => {
                 eprintln!(
-                    "[Microphone Utilities] Feature Manager running at {}",
-                    server.url()
+                    "[Microphone Utilities] failed to locate executable for the native UI: {:#}",
+                    e
                 );
+                return;
             }
+        };
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("--profile").arg(&self.profile_path).arg("ui");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        if let Err(e) = cmd.spawn() {
+            eprintln!(
+                "[Microphone Utilities] failed to open the native UI: {:#}",
+                e
+            );
         }
         self.refresh_feature_ui(true);
     }
@@ -227,7 +222,7 @@ impl ApplicationHandler<UserEvent> for TrayApp {
                     }
                     "label_me" => control = Some(ControlMsg::LabelMe),
                     "label_not_me" => control = Some(ControlMsg::LabelNotMe),
-                    "features_manage" => self.open_feature_manager(),
+                    "features_manage" => self.open_native_ui(),
                     "update_check" => {
                         let installed = features::FeatureState::load_or_default(
                             &self.profile_path,
@@ -421,7 +416,6 @@ pub fn run_tray(
         rec_toggle_item,
         rec_off_item,
         tray_icon,
-        ui_server: None,
         last_feature_refresh: Instant::now(),
         last_feature_flags: flags,
         last_tooltip: initial_tooltip,

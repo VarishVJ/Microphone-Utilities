@@ -6,7 +6,7 @@ The goal: **only your voice gets through** — even when parents, roommates, or 
 
 Choose between a **plain background process** (lowest overhead, no UI) or an optional **system-tray mode** with a menu for quick controls. A Windows setup EXE, terminal calibration HUD, daemon detach, and per-user logon auto-start are included. Features are modular: pick just the voice-isolation segment at install time, add or remove features later, and optionally get recommendations for uninstalling features you have not used for a long time.
 
-> **Honest expectations:** This is v0.6.0 built with lightweight DSP + an enrolled acoustic profile, **not** a neural source-separation model. It can strongly suppress voices that don't match your enrolled pitch/spectral signature and environmental noise, but a single mic physically capturing overlapping speech cannot be separated perfectly. See [TODO.md](TODO.md) for the roadmap and [AGENTS.md](AGENTS.md) for architecture and maintainer notes.
+> **Honest expectations:** This is v0.7.0 built with lightweight DSP + an enrolled acoustic profile, **not** a neural source-separation model. It can strongly suppress voices that don't match your enrolled pitch/spectral signature and environmental noise, but a single mic physically capturing overlapping speech cannot be separated perfectly. See [TODO.md](TODO.md) for the roadmap and [AGENTS.md](AGENTS.md) for architecture and maintainer notes.
 
 ## Features
 
@@ -26,13 +26,15 @@ Choose between a **plain background process** (lowest overhead, no UI) or an opt
 - **Authenticated localhost IPC** — `send` commands are gated by a per-run random token stored beside the profile (`ipc.token`); override with `--token` or `MU_IPC_TOKEN`.
 - **Background friendly** — `--daemon` detaches cleanly (`CreateProcessW` with an explicit handle list, so shells/pipes don't hang), `--log-file <PATH>` captures daemon stdout/stderr with 5 MB rotation to `<path>.old`, and `--install-autostart` / `--uninstall-autostart` manage a per-user HKCU Run entry with no admin rights. The Run value launches a generated hidden VBScript wrapper (`autostart-hidden.vbs`, run via `wscript.exe //B //Nologo`) so logon has no console flash; uninstall removes both the registry value and wrapper script. If the executable moves while auto-start is installed, the next live run self-heals a missing/stale wrapper and registry pointer for the current executable (without creating an entry if you never opted in). A single-instance guard prevents two live processors from competing for the mic, and profile-editing commands refuse to overwrite a running instance's profile.
 - **Offline WAV processing** — `process in.wav out.wav` runs the exact same DSP pipeline without audio hardware, zero-pads the final partial frame, flushes the resampler tail on both resampling passes, and preserves the exact input length. Batch mode accepts a directory of top-level `.wav` files and an output directory, prints per-file progress, continues past individual failures, and never overwrites existing output files (`name.processed.wav`, `name.processed.2.wav`, ...).
-- **Windows setup & portable builds** — the release ships a self-extracting setup EXE with an interactive or silent per-user installer, Start Menu/Desktop shortcuts, optional logon auto-start, an Apps & Features uninstaller, and embedded `README.md`/`LICENSE`, plus portable tray and lean zip builds with SHA-256 checksums.
-- **Automatic updates** — checks GitHub Releases automatically (at startup and every 24 hours) and offers a **Check for updates** button in the Feature Manager UI and tray menu. Choose when updates install: **immediately**, **in the background**, **when the app is closed**, or **on the next launch**. Downloads use `curl.exe`, are verified against the release's `SHA256SUMS.txt`, staged beside your profile, and swapped in by a small hidden PowerShell helper that waits for the app to exit (and optionally restarts it). Disable automatic checks or change the timing in the UI, `settings.toml`, or with `microphone-utilities update ...`.
+- **Windows setup & portable builds** — the release ships a self-extracting setup EXE with a Windows graphical wizard: choose the install folder with the Explorer folder picker (`Browse...`) or create a new folder in the same window (`New folder...`), pick shortcuts/auto-start, then install. Silent/scripted flags still work. It also has Start Menu/Desktop shortcuts, optional logon auto-start, an Apps & Features uninstaller, and embedded `README.md`/`LICENSE`, plus portable tray and lean zip builds with SHA-256 checksums.
+- **Native Rust UI** — `microphone-utilities ui` opens a clean, fast native Windows settings window built with Rust (egui/eframe, no browser) for updates, feature modules, and usage recommendations. The tray menu's **Features and recommendations…** item opens it; the local browser Feature Manager remains available via `features manage`.
+- **Automatic updates** — checks GitHub Releases automatically (at startup and every 24 hours) and offers a **Check for updates** button in the native UI, the browser Feature Manager, and the tray menu. Choose when updates install: **immediately**, **in the background**, **when the app is closed**, or **on the next launch**. Downloads use `curl.exe`, are verified against the release's `SHA256SUMS.txt`, staged beside your profile, and swapped in by a small hidden PowerShell helper that waits for the app to exit (and optionally restarts it). Disable automatic checks or change the timing in the UI, `settings.toml`, or with `microphone-utilities update ...`.
 - **Two run modes** — `--mode background` (default, no GUI, smallest footprint) and `--mode tray` (requires `--features tray`).
 - **Low CPU** — optimized Rust release build, default 1024-point real FFT per 256-sample hop with 4x pitch decimation, preallocated allocation-free pitch scratch buffers, and zero audio-thread allocations. DSP costs roughly 20–50 µs per frame at normal latency on typical hardware (~0.5–1% of one core); choose `--latency-ms ultra` only when the extra CPU is acceptable. No Python runtime, no model inference.
-- **Modular features + Feature Manager** — install/uninstall feature segments during setup or later (CLI or the local browser UI), track feature usage, and surface uninstall recommendations for features unused for a long time (with a one-click off switch and a settings gear right on the recommendation).
+- **Modular features + native UI** — install/uninstall feature segments during setup or later (CLI, native Rust UI, or the local browser UI), track feature usage, and surface uninstall recommendations for features unused for a long time (with a one-click off switch in the UI).
+- **Reliable self-uninstall** — uninstall from **Settings → Apps → Installed apps**, `uninstall.cmd`, or `microphone-utilities --uninstall`. The app stops the live processor, removes shortcuts, auto-start, Apps & Features registration, and staged updates, then deletes its install folder from a helper running in `%TEMP%` (so the install directory is never locked by the current working directory). Your profile, settings, and feature state are kept. If you copy the commands out of `uninstall.cmd`, run them in **Command Prompt**, not PowerShell.
 
-## Modular features & Feature Manager
+## Modular features & native UI
 
 The app ships as one binary; **installing a feature** enables its segment in `features.toml` (stored beside `profile.toml`/`settings.toml`) and **uninstalling** disables it, turns off related settings, and removes related side effects.
 
@@ -74,12 +76,13 @@ The app ships as one binary; **installing a feature** enables its segment in `fe
   microphone-utilities features recommend --clear-never
   microphone-utilities features recommend --reset-usage         # reset all usage timestamps to now
   ```
-- **Feature Manager UI:** `features manage` (or `manage`, or the tray menu's "Features and recommendations…") starts a small token-protected localhost server and opens your browser. The random per-session token protects actions from other local pages; press Ctrl+C in the terminal to stop the server. Each recommendation card has a **cancel icon** (hover: *"Turn off these recommendations"*) that turns recommendations off everywhere, and a **gear icon** that opens detailed settings (master toggle, inactivity threshold in days, per-feature never-recommend, reset usage). The header gear opens the same settings dialog at any time. Installer mode (`install --ui --no-open` prints the URL without launching a browser) shows the feature picker and presets.
+- **Native Rust UI:** on Windows, `microphone-utilities ui` (also with `--features gui`; included in the tray build) opens a native egui/eframe window with three sections: **Updates** (status, Check for updates, auto-check toggle, install timing), **Features** (install/uninstall with descriptions and last-used age), and **Uninstall recommendations** (suggested items, threshold, never-recommend list, save/turn off). The tray menu's "Features and recommendations…" item launches this window without opening a browser.
+- **Browser Feature Manager (fallback):** `features manage` (or `manage`) starts a small token-protected localhost server and opens your browser. The random per-session token protects actions from other local pages; press Ctrl+C in the terminal to stop the server. Each recommendation card has a **cancel icon** (hover: *"Turn off these recommendations"*) that turns recommendations off everywhere, and a **gear icon** that opens detailed settings (master toggle, inactivity threshold in days, per-feature never-recommend, reset usage). The header gear opens the same settings dialog at any time. Installer mode (`install --ui --no-open` prints the URL without launching a browser) shows the feature picker and presets.
 - **Auto-start usage:** the HKCU Run entry launches the app with `--daemon --autostarted`; the hidden `--autostarted` flag marks the `autostart` feature as used so it is not recommended for removal.
 
 ## Automatic updates
 
-When the `auto-update` feature is installed (Windows), the app checks the latest [GitHub Release](https://github.com/VarishVJ/Microphone-Utilities/releases/latest) at startup and every 24 hours while running. The **Feature Manager UI** has an **Updates** panel with a **Check for updates** button, an automatic-checks toggle, and the install timing selector; the tray menu also has **Check for updates**. `microphone-utilities update check|install|status|mode <MODE>` works from the CLI.
+When the `auto-update` feature is installed (Windows), the app checks the latest [GitHub Release](https://github.com/VarishVJ/Microphone-Utilities/releases/latest) at startup and every 24 hours while running. The **native UI** (`microphone-utilities ui`) and browser **Feature Manager** have an **Updates** panel with a **Check for updates** button, an automatic-checks toggle, and the install timing selector; the tray menu also has **Check for updates**. `microphone-utilities update check|install|status|mode <MODE>` works from the CLI.
 
 | Timing (`update_mode`) | Behavior |
 | --- | --- |
@@ -123,17 +126,17 @@ microphone-utilities --mode tray --output "CABLE Input"
 
 #### Install from the Windows setup EXE (recommended)
 
-Download `microphone-utilities-v0.6.0-windows-x64-setup.exe` from [GitHub Releases](https://github.com/VarishVJ/Microphone-Utilities/releases). Double-click to install for the current user (no admin rights needed). It installs the tray-enabled build to `%LOCALAPPDATA%\Programs\Microphone Utilities`, creates a Start Menu shortcut that launches `--mode tray`, optionally creates a Desktop shortcut and enables logon auto-start, and registers an uninstaller under **Settings → Apps → Installed apps** (or run `uninstall.cmd` in the install folder). Uninstalling removes the app files, shortcuts, auto-start entry, and install directory while keeping your voice profile, settings, and feature state.
+Download `microphone-utilities-v0.7.0-windows-x64-setup.exe` from [GitHub Releases](https://github.com/VarishVJ/Microphone-Utilities/releases). Double-click to install for the current user (no admin rights needed). The Windows setup window lets you choose the install folder: type a path, click **Browse...** to pick a folder in Explorer (the picker also has **New Folder**), or click **New folder...** to create a folder inside the selected path and select it. Tick Start Menu/Desktop shortcuts and logon auto-start on the same screen, then click **Install**. The tray-enabled build installs to `%LOCALAPPDATA%\Programs\Microphone Utilities` by default, creates a Start Menu shortcut that launches `--mode tray`, and registers an uninstaller under **Settings → Apps → Installed apps** (or run `uninstall.cmd` in the install folder, or `microphone-utilities --uninstall`). Uninstalling removes the app files, shortcuts, auto-start entry, and install directory while keeping your voice profile, settings, and feature state.
 
 Silent/scripted install examples:
 
 ```powershell
-.\microphone-utilities-v0.6.0-windows-x64-setup.exe /S
-.\microphone-utilities-v0.6.0-windows-x64-setup.exe /S /DIR="D:\Apps\Microphone Utilities" /AUTOSTART /DESKTOP /STARTMENU
-.\microphone-utilities-v0.6.0-windows-x64-setup.exe /S /NOADDREMOVE /NOSTARTMENU /NODESKTOP
+.\microphone-utilities-v0.7.0-windows-x64-setup.exe /S
+.\microphone-utilities-v0.7.0-windows-x64-setup.exe /S /DIR="D:\Apps\Microphone Utilities" /AUTOSTART /DESKTOP /STARTMENU
+.\microphone-utilities-v0.7.0-windows-x64-setup.exe /S /NOADDREMOVE /NOSTARTMENU /NODESKTOP
 ```
 
-Run the setup with `--help` for all options (`/S` or `--silent`, `/DIR=<path>` or `--dir <path>`, `/AUTOSTART`, `/NOAUTOSTART`, `/DESKTOP`, `/NODESKTOP`, `/STARTMENU`, `/NOSTARTMENU`, `/NOADDREMOVE`). Silent install defaults to no auto-start and no Desktop shortcut, with a Start Menu shortcut. Prefer a portable copy? The release also includes `...-windows-x64-tray.zip` and `...-windows-x64-lean.zip` (no tray), plus `SHA256SUMS.txt` and per-asset `.sha256` files.
+Run the setup with `--help` for all options (`/S` or `--silent`, `/DIR=<path>` or `--dir <path>`, `/NOUI` or `--no-ui` for console prompts instead of the graphical wizard, `/AUTOSTART`, `/NOAUTOSTART`, `/DESKTOP`, `/NODESKTOP`, `/STARTMENU`, `/NOSTARTMENU`, `/NOADDREMOVE`). Silent install defaults to no auto-start and no Desktop shortcut, with a Start Menu shortcut. Prefer a portable copy? The release also includes `...-windows-x64-tray.zip` and `...-windows-x64-lean.zip` (no tray), plus `SHA256SUMS.txt` and per-asset `.sha256` files.
 
 #### Build from source
 
@@ -284,6 +287,7 @@ Global options may appear before or after the subcommand.
 | `--daemon` | Detach into a clean background process and return immediately (Windows) |
 | `--log-file <path>` | Append daemon stdout/stderr to this file with 5 MB rotation to `<path>.old` (only with `--daemon`; ignored in foreground) |
 | `--install-autostart` / `--uninstall-autostart` | Add/remove the per-user HKCU Run logon entry |
+| `--uninstall` | Self-uninstall: stop the app, remove shortcuts/auto-start/registry/staged updates, delete the install folder (keeps profile/settings) |
 | `--token <token>` | IPC auth token override for `send` (else `MU_IPC_TOKEN`, else `ipc.token`) |
 | `--profile <path>` | Custom profile TOML path (settings/token live in the same folder) |
 | `list-devices` | List input/output devices |
@@ -301,7 +305,8 @@ Global options may appear before or after the subcommand.
 | `features [list]` | Show installed/available features, usage, and uninstall recommendations |
 | `features install FEATURE,...` / `features uninstall FEATURE,...` | Add/remove feature segments; uninstall applies related side effects |
 | `features recommend [--days N] [--off\|--on] [--never FEATURE,...] [--clear-never] [--reset-usage]` | View/preview or configure unused-feature uninstall recommendations |
-| `features manage [--no-open]` / `manage [--no-open]` | Start the local Feature Manager UI (print URL with `--no-open`) |
+| `features manage [--no-open]` / `manage [--no-open]` | Start the local browser Feature Manager (print URL with `--no-open`) |
+| `ui` | Open the native Rust settings window on Windows (updates, features, recommendations) |
 | `update [status]` | Show update status, current/staged versions, and settings |
 | `update check` | Check GitHub Releases now (downloads and verifies a newer release, then stages it) |
 | `update install` | Stage/check and install the update now, then restart the app |
@@ -404,7 +409,14 @@ See [TODO.md](TODO.md) for the full tracking board and [AGENTS.md](AGENTS.md) fo
 - [ ] **Controls & packaging:** GUI calibration wizard (`egui`), multi-profile switching, diagnostics recorder, MSI/winget/Scoop packaging and Windows Service option, macOS/Linux verification, localization/accessibility.
 - [ ] **Security, reliability & benchmarks:** Windows named-pipe IPC with user DACL, speech-fixture benchmark harness (SI-SDR / PESQ / STOI).
 
-### Completed (v0.6.0)
+### Completed (v0.7.0)
+
+- [x] **Native Rust UI:** new egui/eframe window (`microphone-utilities ui`, Cargo feature `gui`, included in `tray`) with Updates (status, Check for updates, auto-check, install timing), Features (install/uninstall with descriptions and last-used age), and Uninstall recommendations (suggested items, threshold, never-recommend list, save/turn off). The tray menu opens this window in a subprocess instead of launching a browser; the browser Feature Manager stays available via `features manage`.
+- [x] **Working self-uninstall:** new `microphone-utilities --uninstall` (used by `uninstall.cmd` and Apps & Features) runs from the app itself: stops the live processor via IPC, waits for the instance mutex, removes HKCU Run/VBS, HKCU Uninstall key, shortcuts, and staged updates, then launches a hidden PowerShell cleanup script from `%TEMP%` that waits for the uninstaller PID and deletes the install folder with retries. `uninstall.cmd` changes to `%TEMP%` before launching the app so the install directory is never the current working directory, and keeps a batch fallback if the app executable is missing.
+- [x] **Windows setup wizard:** interactive `setup.exe` now shows a WinForms wizard where you choose the install folder via **Browse...** (`FolderBrowserDialog` with Explorer and `ShowNewFolderButton`), or create a new folder in the same window with **New folder...**, alongside auto-start/Desktop/Start Menu checkboxes and Install/Cancel. Silent and CLI flags are unchanged; `/NOUI` (or `--no-ui`) keeps console prompts, and console fallback runs if PowerShell/WinForms is unavailable.
+- [x] **Tests:** 67 total (62 main + 5 `mu-setup`): adds uninstall marker/cleanup-script tests and setup wizard script/output parsing tests.
+
+### v0.6.0 updates & performance
 
 - [x] **Automatic updates + Check for updates button:** GitHub Releases checks on startup and every 24 hours while the live processor runs; Feature Manager **Updates** panel with a **Check for updates** button, automatic-checks toggle, and timing selector; tray **Check for updates** item; `update check|install|status|mode` CLI commands and `--auto-update`/`--no-auto-update`/`--update-mode` flags; `auto-update` feature gate.
 - [x] **Selectable install timing:** `update_mode` in `settings.toml` supports `immediate`, `background`, `on-exit`, and `next-launch`; updates are downloaded with `curl.exe`, verified against the release `SHA256SUMS.txt` hash, extracted, and staged under `updates/` beside the profile; a hidden PowerShell helper swaps the executable after exit and restarts when requested; staged updates apply on startup; removal of the `auto-update` feature discards staged files.

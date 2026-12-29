@@ -4,7 +4,7 @@ Tracking board for **Microphone Utilities**. See [README.md](README.md) for usag
 
 ## Path to v1.0.0-beta.1
 
-The 0.5.0 milestone is halfway by version number, not a claim that the product is halfway through validation. v0.6.0 adds verified automatic updates as an interim feature release. The beta gate is based on measurable reliability and user-facing readiness:
+The 0.5.0 milestone is halfway by version number, not a claim that the product is halfway through validation. v0.7.0 adds the native Rust UI, setup wizard, and a working self-uninstall. The beta gate is based on measurable reliability and user-facing readiness:
 
 - [x] **v0.5.0 — CI baseline:** configure the automated test suite for Windows, Linux, and macOS plus the optional Windows tray build.
 - [x] **v0.6.0 — Automatic updates:** add verified GitHub Releases auto-updates, a Feature Manager Updates panel with a Check for updates button, and selectable install timing (immediate, background, on exit, next launch).
@@ -35,6 +35,12 @@ The 0.5.0 milestone is halfway by version number, not a claim that the product i
 - [ ] **Windows named-pipe IPC with user DACL:** replace localhost TCP + token file with a per-user pipe, avoiding the fixed port entirely.
 
 ## Completed (implemented on top of the v0.1 baseline)
+
+### v0.7 native UI, setup wizard & uninstall
+- [x] **Native Rust UI:** egui/eframe window (`microphone-utilities ui`, feature `gui`, included by `tray`) with Updates, Features, and Uninstall recommendations sections; tray opens the native window instead of a browser (browser Feature Manager remains as fallback).
+- [x] **Reliable self-uninstall:** `microphone-utilities --uninstall` stops the live processor, clears auto-start, Apps & Features, shortcuts, and staged updates, then removes the install folder from a `%TEMP%` PowerShell helper after the process exits; `uninstall.cmd` runs from `%TEMP%` and calls it with a batch fallback.
+- [x] **Windows setup wizard:** WinForms folder-selection wizard with Explorer folder browsing, same-window new-folder creation, shortcut/auto-start checkboxes, silent/CLI flags preserved, and `/NOUI` console fallback.
+- [x] **Tests:** 67 total (62 main + 5 setup stub).
 
 ### v0.6 features, updates & performance
 - [x] **Automatic updates:** new `auto-update` feature checks GitHub Releases at startup and every 24 hours while running, downloads the matching tray/lean Windows zip plus `SHA256SUMS.txt` with `curl.exe`, verifies the SHA-256 checksum, extracts `microphone-utilities.exe`, and stages it under `updates/` beside the profile.

@@ -1,6 +1,6 @@
 ﻿[package]
 name = "microphone-utilities"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 description = "Microphone Utilities: background voice isolation, auto-leveling, and stereo presence."
 license = "GPL-3.0-or-later"
@@ -8,8 +8,10 @@ readme = "README.md"
 
 [features]
 default = []
+# Enables a native Rust GUI window (Windows).
+gui = ["dep:eframe"]
 # Enables a system-tray UI (Windows). Adds a few GUI deps.
-tray = ["dep:tray-icon", "dep:winit", "dep:image"]
+tray = ["dep:tray-icon", "dep:winit", "dep:image", "gui"]
 
 [dependencies]
 anyhow = "1"
@@ -37,6 +39,8 @@ image = { version = "0.25", default-features = false, features = ["png"], option
 # Used only by the `--daemon` detach path to launch with an explicit inherited
 # handle list (so the child never holds the caller's stdout/stderr pipes open).
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+# Native Rust GUI (egui/eframe) for the settings/updates/features window.
+eframe = { version = "0.31", optional = true, default-features = false, features = ["glow", "default_fonts"] }
 
 [profile.release]
 opt-level = 3
