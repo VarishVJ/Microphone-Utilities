@@ -33,63 +33,19 @@ use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Small programmatic app icon (indigo tile with a white microphone) so the
-/// native window does not show a generic placeholder in the taskbar.
+/// App icon pixels shared with the Windows icon resource (assets/icon.ico):
+/// an indigo rounded tile with a white microphone. Keeping the same 64 px
+/// RGBA data means the taskbar/window icon matches the EXE and shortcut icon.
+const APP_ICON_RGBA: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/assets/icon_64.rgba"
+));
+
 fn app_icon() -> egui::IconData {
-    let size = 64u32;
-    let mut rgba = vec![0u8; (size * size * 4) as usize];
-    let half = size as f32 / 2.0;
-    for y in 0..size {
-        for x in 0..size {
-            let fx = x as f32 + 0.5;
-            let fy = y as f32 + 0.5;
-            let dx = (fx - half).abs();
-            let dy = (fy - half).abs();
-            let corner = 14.0;
-            let inside = if dx > half - corner && dy > half - corner {
-                let cx = dx - (half - corner);
-                let cy = dy - (half - corner);
-                cx * cx + cy * cy <= corner * corner
-            } else {
-                true
-            };
-            let mut color = [0u8, 0, 0, 0];
-            if inside {
-                let t = fy / size as f32;
-                color = [
-                    (64.0 + 64.0 * t) as u8,
-                    (52.0 + 38.0 * t) as u8,
-                    (192.0 + 30.0 * t) as u8,
-                    255,
-                ];
-                let white = [245u8, 247, 255, 255];
-                // Microphone capsule.
-                let capsule = ((fx - 32.0).abs() <= 8.0 && (fy - 25.0).abs() <= 13.0)
-                    || ((((fx - 32.0) / 8.0).powi(2) + ((fy - 25.0) / 13.0).powi(2)) <= 1.0);
-                if capsule && fy <= 39.0 {
-                    color = white;
-                }
-                // Cradle arc under the capsule.
-                let dist = ((fx - 32.0).powi(2) + (fy - 38.0).powi(2)).sqrt();
-                if (12.0..=15.0).contains(&dist) && fy >= 38.0 {
-                    color = white;
-                }
-                // Stem and base.
-                if (fx - 32.0).abs() <= 2.2 && (39.0..=58.0).contains(&fy) {
-                    color = white;
-                }
-                if (fx - 32.0).abs() <= 9.0 && (56.0..=59.0).contains(&fy) {
-                    color = white;
-                }
-            }
-            let idx = ((y * size + x) * 4) as usize;
-            rgba[idx..idx + 4].copy_from_slice(&color);
-        }
-    }
     egui::IconData {
-        rgba,
-        width: size,
-        height: size,
+        rgba: APP_ICON_RGBA.to_vec(),
+        width: 64,
+        height: 64,
     }
 }
 
@@ -253,7 +209,7 @@ impl Palette {
             accent_soft: egui::Color32::from_rgba_unmultiplied(108, 124, 255, 36),
             on_accent: egui::Color32::from_rgb(247, 248, 255),
             text: egui::Color32::from_rgb(231, 234, 243),
-            muted: egui::Color32::from_rgb(151, 162, 184),
+            muted: egui::Color32::from_rgb(160, 171, 193),
             input: egui::Color32::from_rgb(28, 35, 50),
             hover: egui::Color32::from_rgb(36, 46, 66),
             active: egui::Color32::from_rgb(47, 59, 85),
@@ -281,7 +237,7 @@ impl Palette {
             accent_soft: egui::Color32::from_rgba_unmultiplied(79, 91, 213, 24),
             on_accent: egui::Color32::WHITE,
             text: egui::Color32::from_rgb(27, 34, 51),
-            muted: egui::Color32::from_rgb(100, 111, 134),
+            muted: egui::Color32::from_rgb(84, 95, 118),
             input: egui::Color32::from_rgb(246, 248, 252),
             hover: egui::Color32::from_rgb(236, 240, 248),
             active: egui::Color32::from_rgb(226, 232, 244),
@@ -387,11 +343,11 @@ fn configure_egui(ctx: &egui::Context) {
             );
             style.text_styles.insert(
                 egui::TextStyle::Button,
-                egui::FontId::new(14.5, egui::FontFamily::Proportional),
+                egui::FontId::new(15.0, egui::FontFamily::Proportional),
             );
             style.text_styles.insert(
                 egui::TextStyle::Small,
-                egui::FontId::new(12.5, egui::FontFamily::Proportional),
+                egui::FontId::new(13.0, egui::FontFamily::Proportional),
             );
             style.text_styles.insert(
                 egui::TextStyle::Monospace,
@@ -401,16 +357,29 @@ fn configure_egui(ctx: &egui::Context) {
             style.spacing.button_padding = egui::vec2(14.0, 7.0);
             style.spacing.interact_size = egui::vec2(40.0, 32.0);
             style.spacing.combo_width = 220.0;
-            style.spacing.scroll.bar_width = 8.0;
+            // Always-visible thin scrollbar on the right edge. It expands to
+            // 14 px when the pointer moves over it, and stays draggable.
             style.spacing.scroll.floating = true;
-            style.spacing.scroll.foreground_color = false;
-            style.spacing.scroll.dormant_handle_opacity = 0.0;
-            style.spacing.scroll.active_handle_opacity = 0.45;
-            style.spacing.scroll.interact_handle_opacity = 0.85;
+            style.spacing.scroll.bar_width = 14.0;
+            style.spacing.scroll.floating_width = 5.0;
+            style.spacing.scroll.floating_allocated_width = 12.0;
+            style.spacing.scroll.foreground_color = true;
+            style.spacing.scroll.bar_inner_margin = 4.0;
+            style.spacing.scroll.bar_outer_margin = 2.0;
+            style.spacing.scroll.dormant_handle_opacity = 0.5;
+            style.spacing.scroll.active_handle_opacity = 0.65;
+            style.spacing.scroll.interact_handle_opacity = 0.95;
+            style.spacing.scroll.dormant_background_opacity = 0.0;
+            style.spacing.scroll.active_background_opacity = 0.12;
+            style.spacing.scroll.interact_background_opacity = 0.22;
             style.spacing.window_margin = egui::Margin::same(14);
             style.spacing.menu_margin = egui::Margin::same(8);
         });
     }
+    // Keep glyphs on whole physical pixels so text stays crisp.
+    ctx.options_mut(|options| {
+        options.tessellation_options.round_text_to_pixels = true;
+    });
 }
 
 fn apply_theme_pref(ctx: &egui::Context, theme: &str) {
@@ -1254,7 +1223,7 @@ impl GuiApp {
                             ui.add_space(2.0);
                             let vtext = format!("v{}", self.update.current_version);
                             let font = egui::FontId::new(
-                                11.5,
+                                12.0,
                                 egui::FontFamily::Proportional,
                             );
                             let galley =
@@ -1344,7 +1313,7 @@ impl GuiApp {
             .show(ctx, |ui| {
                 ui.label(
                     egui::RichText::new("WORKSPACE")
-                        .size(10.5)
+                        .size(11.0)
                         .color(p.muted),
                 );
                 ui.add_space(6.0);
@@ -1362,7 +1331,7 @@ impl GuiApp {
                 ui.add_space(10.0);
                 ui.label(
                     egui::RichText::new("SYSTEM")
-                        .size(10.5)
+                        .size(11.0)
                         .color(p.muted),
                 );
                 ui.add_space(6.0);
@@ -1384,7 +1353,7 @@ impl GuiApp {
                         .unwrap_or_default();
                     ui.label(
                         egui::RichText::new(format!("Profile: {}", file_name))
-                            .size(11.5)
+                            .size(12.0)
                             .color(p.muted),
                     )
                     .on_hover_text(format!("Profile and settings folder:\n{}", folder));
@@ -1416,7 +1385,7 @@ impl GuiApp {
                                     } else {
                                         "Processor stopped"
                                     })
-                                    .size(12.5)
+                                    .size(13.0)
                                     .color(if self.live_running { p.text } else { p.muted }),
                                 );
                             });
@@ -1467,7 +1436,7 @@ impl GuiApp {
                         } else {
                             "Pick your devices below, then click Start."
                         })
-                        .size(13.5)
+                        .size(14.0)
                         .color(p.muted),
                     );
                 });
@@ -1530,12 +1499,12 @@ impl GuiApp {
                                 egui::Layout::top_down(egui::Align::LEFT),
                                 |ui| {
                                     ui.add(
-                                        egui::Label::new(title_text(value, 15.5, p.text))
+                                        egui::Label::new(title_text(value, 16.0, p.text))
                                             .truncate(),
                                     );
                                     ui.label(
                                         egui::RichText::new(*label)
-                                            .size(11.5)
+                                            .size(12.0)
                                             .color(p.muted),
                                     );
                                 },
@@ -1699,7 +1668,7 @@ impl GuiApp {
                     egui::RichText::new(
                         "Tip: pick a virtual audio cable input (for example VB-CABLE) as the output so apps can use the cleaned microphone.",
                     )
-                    .size(12.5)
+                    .size(13.0)
                     .color(p.muted),
                 );
             });
@@ -1752,7 +1721,7 @@ impl GuiApp {
                     egui::RichText::new(
                         "Some controls are disabled because their feature modules are not installed.",
                     )
-                    .size(12.5)
+                    .size(13.0)
                     .color(p.muted),
                 );
             }
@@ -1802,13 +1771,13 @@ impl GuiApp {
                     if self.live_running {
                         ui.label(
                             egui::RichText::new("Stop the processor before enrolling.")
-                                .size(12.5)
+                                .size(13.0)
                                 .color(p.muted),
                         );
                     } else if !self.state.is_installed("voice-isolation") {
                         ui.label(
                             egui::RichText::new("Voice isolation is not installed.")
-                                .size(12.5)
+                                .size(13.0)
                                 .color(p.muted),
                         );
                     }
@@ -1890,7 +1859,7 @@ impl GuiApp {
             let installed = self.state.is_installed(f.id);
             card(ui, p, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(title_text(f.name, 15.5, p.text));
+                    ui.label(title_text(f.name, 16.0, p.text));
                     ui.label(
                         egui::RichText::new(format!("({})", f.id))
                             .size(12.0)
@@ -1912,7 +1881,7 @@ impl GuiApp {
                 ui.add_space(2.0);
                 ui.label(
                     egui::RichText::new(f.description)
-                        .size(13.5)
+                        .size(14.0)
                         .color(p.muted),
                 );
                 ui.add_space(6.0);
@@ -1929,7 +1898,7 @@ impl GuiApp {
                                 "Last used {}.",
                                 features::format_age(now, last)
                             ))
-                            .size(12.5)
+                            .size(13.0)
                             .color(p.muted),
                         );
                         ui.with_layout(
@@ -1975,7 +1944,7 @@ impl GuiApp {
                 if let Some(v) = &self.update.latest_version {
                     ui.label(
                         egui::RichText::new(format!("Latest release: v{}", v))
-                            .size(12.5)
+                            .size(13.0)
                             .color(p.muted),
                     );
                 }
@@ -2017,7 +1986,7 @@ impl GuiApp {
                         "Last checked: {}",
                         features::format_age(now, ts)
                     ))
-                    .size(12.5)
+                    .size(13.0)
                     .color(p.muted),
                 );
             }
@@ -2067,7 +2036,7 @@ impl GuiApp {
                 ui.add_space(2.0);
                 ui.label(
                     egui::RichText::new(desc)
-                        .size(12.5)
+                        .size(13.0)
                         .color(p.muted),
                 );
             }
@@ -2106,7 +2075,7 @@ impl GuiApp {
                 card(ui, p, |ui| {
                     ui.label(title_text(
                         &format!("Uninstall unused feature: {}?", r.name),
-                        15.5,
+                        16.0,
                         p.text,
                     ));
                     ui.label(
@@ -2257,7 +2226,7 @@ impl GuiApp {
                     egui::RichText::new(
                         "The app window closes to free UI memory, while the tray icon and audio processor stay available. Turn this off to use the taskbar and close the window normally.",
                     )
-                    .size(12.5)
+                    .size(13.0)
                     .color(p.muted),
                 )
                 .wrap(),
@@ -2373,7 +2342,7 @@ fn page_heading(ui: &mut egui::Ui, p: &Palette, title: &str, subtitle: &str) {
     ui.add_space(2.0);
     ui.label(
         egui::RichText::new(subtitle)
-            .size(13.5)
+            .size(14.0)
             .color(p.muted),
     );
     ui.add_space(14.0);
@@ -2386,7 +2355,7 @@ fn badge(ui: &mut egui::Ui, p: &Palette, text: &str, fill: egui::Color32, fg: eg
         .corner_radius(egui::CornerRadius::same(7))
         .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).size(11.0).color(fg));
+            ui.label(egui::RichText::new(text).size(12.0).color(fg));
         });
 }
 
@@ -2499,9 +2468,9 @@ fn nav_item(
         painter.rect_filled(rect, egui::CornerRadius::same(9), p.hover);
     }
     let font = if selected {
-        display_font(14.5)
+        display_font(15.0)
     } else {
-        egui::FontId::new(14.5, egui::FontFamily::Proportional)
+        egui::FontId::new(15.0, egui::FontFamily::Proportional)
     };
     let color = if selected { p.accent } else { p.text };
     painter.text(
@@ -2680,7 +2649,7 @@ fn theme_choice(
         rect.min + egui::vec2(52.0, 39.0),
         egui::Align2::LEFT_CENTER,
         desc,
-        egui::FontId::new(11.5, egui::FontFamily::Proportional),
+        egui::FontId::new(12.0, egui::FontFamily::Proportional),
         p.muted,
     );
     if selected {
@@ -2737,14 +2706,14 @@ fn choice_row(
         egui::pos2(rect.min.x + 38.0, rect.min.y + 18.0),
         egui::Align2::LEFT_CENTER,
         title,
-        display_font(13.5),
+        display_font(14.0),
         p.text,
     );
     painter.text(
         egui::pos2(rect.min.x + 38.0, rect.min.y + 37.0),
         egui::Align2::LEFT_CENTER,
         desc,
-        egui::FontId::new(11.5, egui::FontFamily::Proportional),
+        egui::FontId::new(12.0, egui::FontFamily::Proportional),
         p.muted,
     );
     if resp.hovered() {
@@ -2770,7 +2739,7 @@ fn draw_banner(ui: &mut egui::Ui, p: &Palette, text: &str, error: bool) {
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
                 ui.painter().circle_filled(rect.center(), 4.0, color);
-                ui.label(egui::RichText::new(text).size(13.5).color(p.text));
+                ui.label(egui::RichText::new(text).size(14.0).color(p.text));
             });
         });
 }
@@ -2899,6 +2868,27 @@ mod tests {
         assert_eq!(icon.height, 64);
         assert_eq!(icon.rgba.len(), 64 * 64 * 4);
         assert!(icon.rgba.chunks_exact(4).any(|px| px[3] == 255));
+    }
+
+    #[test]
+    fn scrollbar_expands_on_hover_and_font_sizes_are_whole() {
+        let ctx = egui::Context::default();
+        configure_egui(&ctx);
+        let style = ctx.style_of(egui::Theme::Dark);
+        assert!(style.spacing.scroll.floating);
+        assert!(
+            style.spacing.scroll.bar_width > style.spacing.scroll.floating_width,
+            "scrollbar should widen on hover"
+        );
+        assert!(style.spacing.scroll.dormant_handle_opacity > 0.0);
+        for font in style.text_styles.values() {
+            assert_eq!(
+                font.size,
+                font.size.round(),
+                "font size {} should be a whole number",
+                font.size
+            );
+        }
     }
 
     #[test]

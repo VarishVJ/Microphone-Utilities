@@ -6,9 +6,9 @@ The goal: **only your voice gets through** — even when parents, roommates, or 
 
 Launch the **native Rust desktop app** (a normal window with a custom titlebar, no terminal) to start and stop voice processing, see live telemetry, pick devices, enroll your voice, manage features, and switch themes; or use the **plain background process**, optional **system-tray mode**, or the CLI. The app window can minimize or close to a lightweight tray helper so its UI memory is released while the core processor keeps running. A Windows MSI installer (WiX v7), a self-extracting setup EXE, terminal calibration HUD, daemon detach, and per-user logon auto-start (core only, or core with tray icon) are included. Features are modular: pick just the voice-isolation segment at install time, add or remove features later, and optionally get recommendations for uninstalling features you have not used for a long time.
 
-> **Honest expectations:** This is v0.9.1 built with lightweight DSP + an enrolled acoustic profile, **not** a neural source-separation model. It can strongly suppress voices that don't match your enrolled pitch/spectral signature and environmental noise, but a single mic physically capturing overlapping speech cannot be separated perfectly. See [TODO.md](TODO.md) for the roadmap and [AGENTS.md](AGENTS.md) for architecture and maintainer notes.
+> **Honest expectations:** This is v0.9.2 built with lightweight DSP + an enrolled acoustic profile, **not** a neural source-separation model. It can strongly suppress voices that don't match your enrolled pitch/spectral signature and environmental noise, but a single mic physically capturing overlapping speech cannot be separated perfectly. See [TODO.md](TODO.md) for the roadmap and [AGENTS.md](AGENTS.md) for architecture and maintainer notes.
 
-> **Release note:** v0.9.1 adds a standard Windows MSI installer built with WiX Toolset 7.0.1. The installer is per-user, uses the modern Windows 11 File Explorer folder picker on **Browse...**, offers an optional Desktop shortcut alongside the Start Menu shortcut, registers in Installed apps for clean install/uninstall/upgrade, and explicitly accepts the WiX v7 OSMF EULA in the project file and build script. The release workflow now also runs when a `v*` release tag is pushed. Audio processing, profiles, the desktop app, and the legacy setup EXE are unchanged from v0.9.0.
+> **Release note:** v0.9.2 fixes the native desktop GUI: a visible right-side scrollbar expands when you hover over it, text uses whole-number font sizes for sharper rendering, and the Settings tab no longer freezes or restarts processes because auto-start reads the Windows Registry directly instead of launching `reg.exe` every 2 seconds. Background console windows no longer flash when the window is inactive. The taskbar/window icon, EXE icon, shortcuts, MSI/EXE setup and WinForms setup window now share the same indigo microphone icon. The per-user WiX v7 MSI installer remains the recommended download; audio processing and profiles are unchanged from v0.9.1.
 
 ## Features
 
@@ -128,7 +128,7 @@ microphone-utilities --mode tray --output "CABLE Input"
 
 #### Install from the Windows MSI (recommended)
 
-Download `microphone-utilities-v0.9.1-windows-x64.msi` from [GitHub Releases](https://github.com/VarishVJ/Microphone-Utilities/releases) and double-click it. The MSI is **per-user**: it installs to `%LOCALAPPDATA%\Programs\Microphone Utilities` by default and needs no administrator rights. That is the right scope for this app: settings and profiles live in `%APPDATA%`, Start with Windows is a per-user HKCU entry, and the built-in updater replaces the EXE in the user's own folder. A per-machine `C:\Program Files` install would require elevation for updates and auto-start.
+Download `microphone-utilities-v0.9.2-windows-x64.msi` from [GitHub Releases](https://github.com/VarishVJ/Microphone-Utilities/releases) and double-click it. The MSI is **per-user**: it installs to `%LOCALAPPDATA%\Programs\Microphone Utilities` by default and needs no administrator rights. That is the right scope for this app: settings and profiles live in `%APPDATA%`, Start with Windows is a per-user HKCU entry, and the built-in updater replaces the EXE in the user's own folder. A per-machine `C:\Program Files` install would require elevation for updates and auto-start.
 
 The standard WiX v7 wizard shows Welcome, License (GPL-3.0), Destination Folder, Ready to Install, Progress, and Finish. On **Destination Folder**:
 
@@ -141,22 +141,22 @@ The app is registered under **Settings → Apps → Installed apps** (Add or Rem
 Silent/scripted MSI examples:
 
 ```powershell
-msiexec /i .\microphone-utilities-v0.9.1-windows-x64.msi /qn /norestart
-msiexec /i .\microphone-utilities-v0.9.1-windows-x64.msi /qn /norestart INSTALLFOLDER="D:\Apps\Microphone Utilities" DESKTOP_SHORTCUT=1
-msiexec /x .\microphone-utilities-v0.9.1-windows-x64.msi /qn /norestart
+msiexec /i .\microphone-utilities-v0.9.2-windows-x64.msi /qn /norestart
+msiexec /i .\microphone-utilities-v0.9.2-windows-x64.msi /qn /norestart INSTALLFOLDER="D:\Apps\Microphone Utilities" DESKTOP_SHORTCUT=1
+msiexec /x .\microphone-utilities-v0.9.2-windows-x64.msi /qn /norestart
 ```
 
 #### Install from the legacy setup EXE (still included)
 
-Download `microphone-utilities-v0.9.1-windows-x64-setup.exe` from [GitHub Releases](https://github.com/VarishVJ/Microphone-Utilities/releases). Double-click to install for the current user (no admin rights needed); setup is windowed, so no console appears. The redesigned setup window lets you choose the install folder: type a path, click **Browse...** to pick a folder in Explorer (the picker also has **New Folder**), or click **New folder...** to create a folder inside the selected path and select it. Tick Start Menu/Desktop shortcuts, choose **Start with Windows** (Off, Core only, or Core with tray icon), then click **Install**. The app installs to `%LOCALAPPDATA%\Programs\Microphone Utilities` by default, creates shortcuts that open the native app window, and registers under **Settings → Apps → Installed apps** using the app's own uninstaller (or run `uninstall.cmd` in the install folder, or `microphone-utilities --uninstall`). Uninstalling always removes shortcuts, the auto-start entry, and registration, asks whether to remove the program folder (Yes removes, No keeps, Cancel aborts), and always keeps your voice profile, settings, and feature state. Scripted: `--uninstall --remove-files` or `--keep-files`, and `uninstall.cmd /S` or `/KEEP`.
+Download `microphone-utilities-v0.9.2-windows-x64-setup.exe` from [GitHub Releases](https://github.com/VarishVJ/Microphone-Utilities/releases). Double-click to install for the current user (no admin rights needed); setup is windowed, so no console appears. The redesigned setup window lets you choose the install folder: type a path, click **Browse...** to pick a folder in Explorer (the picker also has **New Folder**), or click **New folder...** to create a folder inside the selected path and select it. Tick Start Menu/Desktop shortcuts, choose **Start with Windows** (Off, Core only, or Core with tray icon), then click **Install**. The app installs to `%LOCALAPPDATA%\Programs\Microphone Utilities` by default, creates shortcuts that open the native app window, and registers under **Settings → Apps → Installed apps** using the app's own uninstaller (or run `uninstall.cmd` in the install folder, or `microphone-utilities --uninstall`). Uninstalling always removes shortcuts, the auto-start entry, and registration, asks whether to remove the program folder (Yes removes, No keeps, Cancel aborts), and always keeps your voice profile, settings, and feature state. Scripted: `--uninstall --remove-files` or `--keep-files`, and `uninstall.cmd /S` or `/KEEP`.
 
 Silent/scripted install examples:
 
 ```powershell
-.\microphone-utilities-v0.9.1-windows-x64-setup.exe /S
-.\microphone-utilities-v0.9.1-windows-x64-setup.exe /S /DIR="D:\Apps\Microphone Utilities" /STARTUP=core /DESKTOP /STARTMENU
-.\microphone-utilities-v0.9.1-windows-x64-setup.exe /S /DIR="D:\Apps\Microphone Utilities" /AUTOSTART_TRAY /DESKTOP /STARTMENU
-.\microphone-utilities-v0.9.1-windows-x64-setup.exe /S /NOADDREMOVE /NOSTARTMENU /NODESKTOP
+.\microphone-utilities-v0.9.2-windows-x64-setup.exe /S
+.\microphone-utilities-v0.9.2-windows-x64-setup.exe /S /DIR="D:\Apps\Microphone Utilities" /STARTUP=core /DESKTOP /STARTMENU
+.\microphone-utilities-v0.9.2-windows-x64-setup.exe /S /DIR="D:\Apps\Microphone Utilities" /AUTOSTART_TRAY /DESKTOP /STARTMENU
+.\microphone-utilities-v0.9.2-windows-x64-setup.exe /S /NOADDREMOVE /NOSTARTMENU /NODESKTOP
 ```
 
 Run the setup with `--help` for all options (`/S` or `--silent`, `/DIR=<path>` or `--dir <path>`, `/NOUI` or `--no-ui` for console prompts instead of the graphical wizard, `/STARTUP=off|core|tray` or `--startup <mode>`, `/AUTOSTART` (core only, no tray), `/AUTOSTART_TRAY` or `--autostart-tray` (core with tray icon), `/NOAUTOSTART`, `/DESKTOP`, `/NODESKTOP`, `/STARTMENU`, `/NOSTARTMENU`, `/NOADDREMOVE`). Silent install defaults to startup Off and no Desktop shortcut, with a Start Menu shortcut. You can change the startup mode later in the app's **Settings** tab. Prefer a portable copy? The release also includes `...-windows-x64-tray.zip` and `...-windows-x64-lean.zip` (no tray), plus `SHA256SUMS.txt` and per-asset `.sha256` files.
@@ -169,11 +169,11 @@ From a PowerShell prompt in the repository root:
 
 ```powershell
 cargo build --release --locked --features tray
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-wix-installer.ps1 -Version 0.9.1
-Get-FileHash .\target\wix\microphone-utilities-v0.9.1-windows-x64.msi -Algorithm SHA256
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-wix-installer.ps1 -Version 0.9.2
+Get-FileHash .\target\wix\microphone-utilities-v0.9.2-windows-x64.msi -Algorithm SHA256
 ```
 
-The script finds MSVC with `vswhere.exe`, compiles `installer\customaction\BrowseFolder.c` into `installer\customaction\BrowseFolder.dll`, and runs `dotnet build installer\MicrophoneUtilities.wixproj -c Release -p:Version=0.9.1 -p:AcceptEula=wix7`. The project sets `<AcceptEula>wix7</AcceptEula>` so automated builds accept the WiX v7 OSMF EULA and do not wait for input. If you call the WiX CLI directly, pass `-acceptEula wix7`; you can also run `wix eula accept wix7` once on the machine.
+The script finds MSVC with `vswhere.exe`, compiles `installer\customaction\BrowseFolder.c` into `installer\customaction\BrowseFolder.dll`, and runs `dotnet build installer\MicrophoneUtilities.wixproj -c Release -p:Version=0.9.2 -p:AcceptEula=wix7`. The project sets `<AcceptEula>wix7</AcceptEula>` so automated builds accept the WiX v7 OSMF EULA and do not wait for input. If you call the WiX CLI directly, pass `-acceptEula wix7`; you can also run `wix eula accept wix7` once on the machine.
 
 To run the same steps manually (no script), open **x64 Native Tools Command Prompt for VS 2022** for the C step:
 
@@ -186,8 +186,8 @@ Then in PowerShell:
 
 ```powershell
 cargo build --release --locked --features tray
-dotnet build .\installer\MicrophoneUtilities.wixproj -c Release -p:Version=0.9.1 -p:AcceptEula=wix7
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-installer.ps1 -Msi .\target\wix\microphone-utilities-v0.9.1-windows-x64.msi -Version 0.9.1
+dotnet build .\installer\MicrophoneUtilities.wixproj -c Release -p:Version=0.9.2 -p:AcceptEula=wix7
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-installer.ps1 -Msi .\target\wix\microphone-utilities-v0.9.2-windows-x64.msi -Version 0.9.2
 ```
 
 `scripts\test-installer.ps1` inspects the MSI tables (custom destination dialog, modern-picker custom action, no legacy `BrowseDlg`, per-user scope, Start Menu/Desktop shortcuts), silently installs to the default per-user folder, checks files, shortcuts, Installed apps registration and `--version`, uninstalls and verifies cleanup, then repeats with a custom install folder and `DESKTOP_SHORTCUT=1`. Click through the wizard once on a Windows 11 desktop to check the **Browse...** picker visually.
@@ -466,6 +466,14 @@ See [TODO.md](TODO.md) for the full tracking board and [AGENTS.md](AGENTS.md) fo
 - [ ] **Audio-quality upgrades:** acoustic echo cancellation, Silero VAD option, WASAPI loopback `not-me` reference.
 - [ ] **Controls & packaging:** GUI calibration wizard (`egui`), multi-profile switching, diagnostics recorder, winget/Scoop packaging and Windows Service option, macOS/Linux verification, localization/accessibility.
 - [ ] **Security, reliability & benchmarks:** Windows named-pipe IPC with user DACL, speech-fixture benchmark harness (SI-SDR / PESQ / STOI).
+
+### Completed (v0.9.2)
+
+- [x] **Scrollbar:** always-visible thin floating scrollbar on the right edge that widens from 5 px to 14 px on hover and stays draggable; handle/background opacities tuned for both themes.
+- [x] **Sharper text:** whole-number font sizes across the GUI, `round_text_to_pixels = true`, and slightly stronger muted-text contrast on light and dark themes.
+- [x] **Settings freeze/crash and phantom restarts fixed:** `src/autostart.rs` now reads/writes/deletes the HKCU Run entry through the Windows Registry API (`RegGetValueW`, `RegCreateKeyExW`, `RegSetValueExW`, `RegDeleteValueW`) instead of spawning `reg.exe` every 2 seconds on the UI thread. This removes the UI stalls, process churn, and headless console windows that appeared while the GUI was open in the background.
+- [x] **Consistent app icon:** new `assets/icon.ico` (16–256 px) embedded into `microphone-utilities.exe` and `mu-setup.exe` through `build.rs` (`winresource`), with `assets/icon_64.rgba` driving the window/taskbar icon; shortcuts keep using the EXE icon and the WinForms setup wizard now shows the same icon.
+- [x] **v0.9.2 release:** version bump in `Cargo.toml`, `Cargo.lock`, WiX project and docs; new MSI/setup/zip assets with `SHA256SUMS.txt` and per-asset `.sha256` files.
 
 ### Completed (v0.9.1)
 

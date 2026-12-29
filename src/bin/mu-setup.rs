@@ -415,12 +415,14 @@ fn wizard_script(
     startup: StartupMode,
     desktop: bool,
     start_menu: bool,
+    setup_icon_path: &Path,
 ) -> String {
     let script = r#"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 $default_install = __DEFAULT_DIR__
+$setupIconPath = __SETUP_ICON__
 $script:result = $null
 $bodyColor = [System.Drawing.Color]::FromArgb(244, 246, 251)
 $cardColor = [System.Drawing.Color]::White
@@ -456,6 +458,11 @@ function Show-NewFolderDialog([string]$base) {
   $dlg.MinimizeBox = $false
   $dlg.BackColor = $bodyColor
   $dlg.Font = New-Object System.Drawing.Font('Segoe UI', 10)
+  try {
+    if (Test-Path -LiteralPath $setupIconPath) {
+      $dlg.Icon = [System.Drawing.Icon]::ExtractAssociatedIcon($setupIconPath)
+    }
+  } catch {}
   $label = New-Object System.Windows.Forms.Label
   $label.Text = 'Folder name (created inside the selected folder):'
   $label.ForeColor = $inkColor
@@ -491,6 +498,12 @@ function Show-NewFolderDialog([string]$base) {
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'Microphone Utilities v__VERSION__ Setup'
+try {
+  if (Test-Path -LiteralPath $setupIconPath) {
+    $setupIcon = [System.Drawing.Icon]::ExtractAssociatedIcon($setupIconPath)
+    if ($setupIcon) { $form.Icon = $setupIcon }
+  }
+} catch {}
 $form.StartPosition = 'CenterScreen'
 $form.ClientSize = New-Object System.Drawing.Size(684, 608)
 $form.FormBorderStyle = 'FixedDialog'
@@ -796,6 +809,7 @@ if ($script:result.cancelled) {
         .replace("__START_TRAY__", ps_bool(startup == StartupMode::Tray))
         .replace("__DESKTOP__", ps_bool(desktop))
         .replace("__STARTMENU__", ps_bool(start_menu))
+        .replace("__SETUP_ICON__", &ps_lit(setup_icon_path))
 }
 
 fn parse_wizard_output(output: &str) -> Option<WizardResult> {
@@ -848,7 +862,15 @@ fn run_setup_wizard(
     start_menu: bool,
 ) -> Result<Option<WizardResult>> {
     use std::os::windows::process::CommandExt;
-    let script = wizard_script(default_dir, initial_dir, startup, desktop, start_menu);
+    let setup_icon = std::env::current_exe().unwrap_or_default();
+    let script = wizard_script(
+        default_dir,
+        initial_dir,
+        startup,
+        desktop,
+        start_menu,
+        &setup_icon,
+    );
     let temp = std::env::temp_dir();
     let path = temp.join(format!("microphone-utilities-setup-{}.ps1", std::process::id()));
     let mut contents = String::from("\u{feff}");
@@ -1395,6 +1417,7 @@ mod tests {
             StartupMode::Tray,
             false,
             true,
+            Path::new(r"C:\Program Files\Microphone Utilities\mu-setup.exe"),
         );
         assert!(script.contains("FolderBrowserDialog"));
         assert!(script.contains("ShowNewFolderButton = $true"));
@@ -1414,9 +1437,12 @@ mod tests {
         assert!(!script.contains("__VERSION__"));
         assert!(!script.contains("__DEFAULT_DIR__"));
         assert!(!script.contains("__INITIAL_DIR__"));
+        assert!(script.contains("ExtractAssociatedIcon"));
+        assert!(script.contains(r"C:\Program Files\Microphone Utilities\mu-setup.exe"));
         assert!(!script.contains("__START_TRAY__"));
         assert!(!script.contains("__START_CORE__"));
         assert!(!script.contains("__START_OFF__"));
+        assert!(!script.contains("__SETUP_ICON__"));
     }
 
     #[test]

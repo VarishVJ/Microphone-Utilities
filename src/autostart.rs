@@ -2,7 +2,6 @@
 
 use anyhow::{anyhow, Context, Result};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 pub const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 pub const RUN_VALUE: &str = "Microphone Utilities";
@@ -513,47 +512,167 @@ fn write_hidden_launcher(direct_cmd: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn set_run_value(cmd: &str) -> Result<()> {
-    let output = Command::new("reg")
-        .args(["add", RUN_KEY, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", cmd, "/f"])
-        .output()
-        .context("failed to run reg add")?;
-    if !output.status.success() {
-        let msg = format!(
-            "{} {}",
-            String::from_utf8_lossy(&output.stdout).trim(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-        return Err(anyhow!("reg add failed: {}", msg.trim()));
+#[cfg(windows)]
+mod registry {
+    use anyhow::{anyhow, Result};
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW,
+        RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
+        RRF_RT_REG_SZ,
+    };
+
+    use super::{RUN_KEY, RUN_VALUE};
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
     }
-    Ok(())
+
+    fn run_subkey() -> Vec<u16> {
+        wide(RUN_KEY.strip_prefix("HKCU\\").unwrap_or(RUN_KEY))
+    }
+
+    /// Read the HKCU Run value directly through the registry API (no `reg.exe`
+    /// child process, so the GUI never flashes a console window or blocks the
+    /// UI thread on process creation).
+    pub fn read_run_value() -> Result<Option<String>> {
+        let subkey = run_subkey();
+        let name = wide(RUN_VALUE);
+        let mut value_type = 0u32;
+        let mut bytes = 0u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_SZ,
+                &mut value_type,
+                std::ptr::null_mut(),
+                &mut bytes,
+            )
+        };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if status != ERROR_SUCCESS {
+            return Err(anyhow!("RegGetValueW failed (error {status})"));
+        }
+        let mut buffer = vec![0u16; (bytes as usize / 2).max(1)];
+        let mut buffer_bytes = (buffer.len() * 2) as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_SZ,
+                &mut value_type,
+                buffer.as_mut_ptr().cast(),
+                &mut buffer_bytes,
+            )
+        };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if status != ERROR_SUCCESS {
+            return Err(anyhow!("RegGetValueW failed (error {status})"));
+        }
+        let len = (buffer_bytes as usize / 2).min(buffer.len());
+        let text = String::from_utf16_lossy(&buffer[..len]);
+        Ok(Some(text.trim_end_matches('\0').to_string()))
+    }
+
+    pub fn write_run_value(command: &str) -> Result<()> {
+        let subkey = run_subkey();
+        let name = wide(RUN_VALUE);
+        let mut key: HKEY = std::ptr::null_mut();
+        let status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                KEY_SET_VALUE | KEY_QUERY_VALUE,
+                std::ptr::null(),
+                &mut key,
+                std::ptr::null_mut(),
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(anyhow!("RegCreateKeyExW failed (error {status})"));
+        }
+        let data = wide(command);
+        let status = unsafe {
+            RegSetValueExW(
+                key,
+                name.as_ptr(),
+                0,
+                REG_SZ,
+                data.as_ptr().cast::<u8>(),
+                (data.len() * 2) as u32,
+            )
+        };
+        unsafe {
+            RegCloseKey(key);
+        }
+        if status != ERROR_SUCCESS {
+            return Err(anyhow!("RegSetValueExW failed (error {status})"));
+        }
+        Ok(())
+    }
+
+    /// Delete the Run value. Returns `true` when a value was removed, `false`
+    /// when the key or value was already absent.
+    pub fn delete_run_value() -> Result<bool> {
+        let subkey = run_subkey();
+        let name = wide(RUN_VALUE);
+        let mut key: HKEY = std::ptr::null_mut();
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                KEY_SET_VALUE,
+                &mut key,
+            )
+        };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(false);
+        }
+        if status != ERROR_SUCCESS {
+            return Err(anyhow!("RegOpenKeyExW failed (error {status})"));
+        }
+        let status = unsafe { RegDeleteValueW(key, name.as_ptr()) };
+        unsafe {
+            RegCloseKey(key);
+        }
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(false);
+        }
+        if status != ERROR_SUCCESS {
+            return Err(anyhow!("RegDeleteValueW failed (error {status})"));
+        }
+        Ok(true)
+    }
 }
 
-fn run_value_exists() -> Result<bool> {
-    let query = Command::new("reg")
-        .args(["query", RUN_KEY, "/v", RUN_VALUE])
-        .output()
-        .context("failed to run reg query")?;
-    Ok(query.status.success())
+#[cfg(windows)]
+fn set_run_value(cmd: &str) -> Result<()> {
+    registry::write_run_value(cmd)
 }
 
 /// Current auto-start mode from HKCU Run plus the hidden launcher script, or
 /// `None` when no per-user entry exists.
 #[cfg(windows)]
 pub fn current_mode() -> Option<StartupMode> {
-    let query = Command::new("reg")
-        .args(["query", RUN_KEY, "/v", RUN_VALUE])
-        .output()
-        .ok()?;
-    if !query.status.success() {
-        return None;
+    let value = registry::read_run_value().ok().flatten()?;
+    let lower = value.to_lowercase();
+    if lower.contains("--tray-helper") {
+        return Some(StartupMode::Tray);
     }
-    let stdout = String::from_utf8_lossy(&query.stdout).to_lowercase();
-    if !stdout.contains(&RUN_VALUE.to_lowercase()) {
-        return None;
+    if lower.contains("--daemon") {
+        return Some(StartupMode::Core);
     }
-    if stdout.contains("--tray-helper") { return Some(StartupMode::Tray); }
-    if stdout.contains("--daemon") { return Some(StartupMode::Core); }
     // The Run value normally starts the hidden VBS wrapper, so inspect its command.
     let script = hidden_launcher_path()
         .ok()
@@ -579,9 +698,10 @@ pub fn current_mode() -> Option<StartupMode> {
 pub fn heal_if_installed() -> Result<bool> {
     #[cfg(windows)]
     {
-        if !run_value_exists()? {
-            return Ok(false);
-        }
+        let current_value = match registry::read_run_value()? {
+            Some(value) => value,
+            None => return Ok(false),
+        };
         let current_exe = std::env::current_exe()
             .context("failed to locate current executable for auto-start self-heal")?
             .to_string_lossy()
@@ -593,16 +713,9 @@ pub fn heal_if_installed() -> Result<bool> {
         let existing = std::fs::read_to_string(&path).unwrap_or_default();
         let script_stale = vbs_script_needs_heal(&existing, &current_exe, &expected);
         let run_wants_script = format!("wscript.exe //B //Nologo {}", quote_arg(&path.to_string_lossy()));
-        let registry_ok = Command::new("reg")
-            .args(["query", RUN_KEY, "/v", RUN_VALUE])
-            .output()
-            .map(|o| {
-                o.status.success()
-                    && String::from_utf8_lossy(&o.stdout)
-                        .to_lowercase()
-                        .contains(&run_wants_script.to_lowercase())
-            })
-            .unwrap_or(false);
+        let registry_ok = current_value
+            .trim()
+            .eq_ignore_ascii_case(run_wants_script.trim());
         let mut repaired = false;
         if script_stale {
             let _ = write_hidden_launcher(&direct_cmd)?;
@@ -670,26 +783,7 @@ pub fn uninstall_silent() -> Result<()> {
 fn uninstall_impl(verbose: bool) -> Result<()> {
     #[cfg(windows)]
     {
-        let mut had_registry_entry = false;
-        let query = Command::new("reg")
-            .args(["query", RUN_KEY, "/v", RUN_VALUE])
-            .output()
-            .context("failed to run reg query")?;
-        if query.status.success() {
-            had_registry_entry = true;
-            let output = Command::new("reg")
-                .args(["delete", RUN_KEY, "/v", RUN_VALUE, "/f"])
-                .output()
-                .context("failed to run reg delete")?;
-            if !output.status.success() {
-                let msg = format!(
-                    "{} {}",
-                    String::from_utf8_lossy(&output.stdout).trim(),
-                    String::from_utf8_lossy(&output.stderr).trim()
-                );
-                return Err(anyhow!("reg delete failed: {}", msg.trim()));
-            }
-        }
+        let had_registry_entry = registry::delete_run_value()?;
         let mut removed_script = false;
         if let Ok(path) = hidden_launcher_path() {
             if std::fs::remove_file(&path).is_ok() {
