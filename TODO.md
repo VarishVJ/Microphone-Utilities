@@ -2,6 +2,17 @@
 
 Tracking board for **Microphone Utilities**. See [README.md](README.md) for usage and [AGENTS.md](AGENTS.md) for agent notes, architecture, invariants, and verification recipes.
 
+## Path to v1.0.0-beta.1
+
+The 0.5.0 milestone is halfway by version number, not a claim that the product is halfway through validation. The beta gate is based on measurable reliability and user-facing readiness:
+
+- [x] **v0.5.0 — CI baseline:** configure the automated test suite for Windows, Linux, and macOS plus the optional Windows tray build.
+- [ ] **v0.6.0 — Audio quality evidence:** add a redistributable, consented speech/noise fixture set and report latency, CPU, and objective quality metrics.
+- [ ] **v0.7.0 — Profile workflows:** support multiple named profiles with explicit import/export, live switching, and backward-compatible migration tests.
+- [ ] **v0.8.0 — Diagnostics and recovery:** add opt-in, bounded debug capture with clear privacy controls and tests for disk-full/interrupted writes.
+- [ ] **v0.9.0 — Release candidate hardening:** verify upgrade/uninstall behavior, checksums, profile migration, and documented support boundaries on each supported platform.
+- [ ] **v1.0.0-beta.1 — Beta readiness:** publish known limitations, collect reproducible issue reports, and require the release checklist and CI to pass before tagging.
+
 ## Remaining product / feature TODO
 
 ### Core audio quality
@@ -15,7 +26,7 @@ Tracking board for **Microphone Utilities**. See [README.md](README.md) for usag
 - [ ] **Multi-profile support:** switch between saved profiles (`--profile` / tray / IPC `profile <name>`) for different rooms or microphones.
 - [ ] **Diagnostics recorder:** `--record-debug <dir>` writes raw + processed WAV snippets when voice probability is low for post-mortem tuning.
 - [ ] **Packaging:** MSI installer / winget / Scoop manifest and a Windows Service option (the self-extracting per-user setup EXE ships in v0.3).
-- [ ] **Cross-platform verification:** macOS (CoreAudio) and Linux (PulseAudio/PipeWire) builds and CI matrix.
+- [ ] **Cross-platform verification:** exercise real CoreAudio and PulseAudio/PipeWire devices, document per-platform support boundaries, and fix any platform-specific runtime gaps found by CI.
 - [ ] **Localization & accessibility:** localized tray/status messages, clear tooltips, and documented keyboard shortcuts.
 
 ### Security, reliability & performance
