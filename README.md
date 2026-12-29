@@ -6,7 +6,7 @@ The goal: **only your voice gets through** — even when parents, roommates, or 
 
 Choose between a **plain background process** (lowest overhead, no UI) or an optional **system-tray mode** with a menu for quick controls. A Windows setup EXE, terminal calibration HUD, daemon detach, and per-user logon auto-start are included. Features are modular: pick just the voice-isolation segment at install time, add or remove features later, and optionally get recommendations for uninstalling features you have not used for a long time.
 
-> **Honest expectations:** This is v0.6 built with lightweight DSP + an enrolled acoustic profile, **not** a neural source-separation model. It can strongly suppress voices that don't match your enrolled pitch/spectral signature and environmental noise, but a single mic physically capturing overlapping speech cannot be separated perfectly. See [TODO.md](TODO.md) for the planned ML upgrade path and [AGENTS.md](AGENTS.md) for architecture and maintainer notes.
+> **Honest expectations:** This is v0.6.0 built with lightweight DSP + an enrolled acoustic profile, **not** a neural source-separation model. It can strongly suppress voices that don't match your enrolled pitch/spectral signature and environmental noise, but a single mic physically capturing overlapping speech cannot be separated perfectly. See [TODO.md](TODO.md) for the roadmap and [AGENTS.md](AGENTS.md) for architecture and maintainer notes.
 
 ## Features
 
@@ -151,7 +151,7 @@ rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
 cargo +stable-x86_64-pc-windows-gnu build --release --features tray
 ```
 
-The binary is at `target\release\microphone-utilities.exe`. Omit `--features tray` if you only want the lean background process. Run `cargo test` for the unit test suite (64 tests: 61 main + 3 setup stub; `--features tray` also passes). After building, choose features with `microphone-utilities install` (all available), `install --only voice-isolation` (minimal), or `install --ui` (browser picker).
+The binary is at `target\release\microphone-utilities.exe`. Omit `--features tray` if you only want the lean background process. Run `cargo test` for the unit test suite (64 tests: 61 main + 3 setup stub; 63 run on Linux/macOS because the mutex test is Windows-only; `--features tray` also passes on Windows). GitHub Actions also runs the default suite on Windows, Linux, and macOS, and the tray suite on Windows. After building, choose features with `microphone-utilities install` (all available), `install --only voice-isolation` (minimal), or `install --ui` (browser picker).
 
 ### 2. Enroll your voice
 
@@ -404,12 +404,17 @@ See [TODO.md](TODO.md) for the full tracking board and [AGENTS.md](AGENTS.md) fo
 - [ ] **Controls & packaging:** GUI calibration wizard (`egui`), multi-profile switching, diagnostics recorder, MSI/winget/Scoop packaging and Windows Service option, macOS/Linux verification, localization/accessibility.
 - [ ] **Security, reliability & benchmarks:** Windows named-pipe IPC with user DACL, speech-fixture benchmark harness (SI-SDR / PESQ / STOI).
 
-### Completed (v0.6)
+### Completed (v0.6.0)
 
 - [x] **Automatic updates + Check for updates button:** GitHub Releases checks on startup and every 24 hours while the live processor runs; Feature Manager **Updates** panel with a **Check for updates** button, automatic-checks toggle, and timing selector; tray **Check for updates** item; `update check|install|status|mode` CLI commands and `--auto-update`/`--no-auto-update`/`--update-mode` flags; `auto-update` feature gate.
 - [x] **Selectable install timing:** `update_mode` in `settings.toml` supports `immediate`, `background`, `on-exit`, and `next-launch`; updates are downloaded with `curl.exe`, verified against the release `SHA256SUMS.txt` hash, extracted, and staged under `updates/` beside the profile; a hidden PowerShell helper swaps the executable after exit and restarts when requested; staged updates apply on startup; removal of the `auto-update` feature discards staged files.
 - [x] **Debug and performance improvements:** settings hot-reload now checks file size/mtime before reading `settings.toml` (no more four disk reads per second while idle); per-frame manual gain conversion in the DSP is computed once instead of twice; the update swap helper is scheduled at most once per process even when both the control loop and exit path request it; update downloads and network checks run on a background thread and control-loop polling of the staging file is throttled to every 2 seconds.
 - [x] **Tests:** 64 total (61 main + 3 setup stub): adds release JSON parsing/asset selection, semver comparison, checksum parsing, update-mode/config sanitization, restart argument quoting, and staged-update/status JSON tests; Feature Manager UI tests cover the `/api/update` endpoint and the Check for updates button.
+
+### Completed (v0.5.0)
+
+- [x] **Cross-platform CI baseline:** GitHub Actions runs the default test suite on Windows, Linux, and macOS; Windows additionally tests the optional tray feature. Linux CI installs the ALSA development headers required by `cpal`.
+- [x] **Versioned release baseline:** crate/package metadata and user-facing release instructions are aligned on v0.5.0; this is a halfway version milestone, not a claim of feature completeness or beta readiness.
 
 ### Completed (v0.4)
 

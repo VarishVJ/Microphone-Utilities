@@ -101,6 +101,7 @@ static STATUS: OnceLock<Mutex<UpdateStatus>> = OnceLock::new();
 static CHECKING: AtomicBool = AtomicBool::new(false);
 /// Guards against scheduling the swap helper twice from the same process
 /// (for example: immediate install in the control loop, then again at exit).
+#[cfg(windows)]
 static APPLY_SCHEDULED: AtomicBool = AtomicBool::new(false);
 
 fn status_lock() -> &'static Mutex<UpdateStatus> {
@@ -199,6 +200,7 @@ pub fn has_newer_staged_update(profile_path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(windows)]
 fn update_feature_installed(profile_path: &Path) -> bool {
     features::FeatureState::load_or_default(profile_path, features::now_unix())
         .map(|s| s.is_installed("auto-update"))
@@ -901,6 +903,7 @@ pub fn request_check(profile_path: &Path) -> Result<String> {
 // Applying a staged update
 // ---------------------------------------------------------------------------
 
+#[cfg(any(windows, test))]
 fn quote_win_arg(arg: &str) -> String {
     if arg.is_empty() {
         return "\"\"".to_string();
@@ -932,6 +935,7 @@ fn quote_win_arg(arg: &str) -> String {
 
 /// Arguments used when relaunching the app after an update: keep global flags
 /// before a `run`/`update` subcommand and drop the subcommand itself.
+#[cfg(windows)]
 fn restart_args() -> String {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let stop = args
@@ -945,6 +949,7 @@ fn restart_args() -> String {
         .join(" ")
 }
 
+#[cfg(any(windows, test))]
 fn build_swap_script(
     wait_pid: u32,
     source: &Path,
@@ -992,6 +997,7 @@ fn build_swap_script(
     s
 }
 
+#[cfg(windows)]
 fn spawn_swap_script(
     profile_path: &Path,
     source: &Path,

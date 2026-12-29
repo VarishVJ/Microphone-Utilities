@@ -1044,22 +1044,21 @@ mod tests {
         let dir = temp_dir("usage_race");
         let profile = dir.join("profile.toml");
         let now = 100 * DAY_SECS;
-        // `autostart` only exists on Windows; use any available feature so the
-        // merge logic is covered on every platform.
-        let feature = if cfg!(windows) { "autostart" } else { "auto-level" };
         let mut seed = FeatureState::default_all(now);
-        seed.last_used.insert(feature.to_string(), now - 40 * DAY_SECS);
+        // Use a feature available on every platform; the persisted merge is
+        // the same for platform-specific startup marks such as `autostart`.
+        seed.last_used.insert("voice-isolation".into(), now - 40 * DAY_SECS);
         seed.save(&profile).unwrap();
 
         let mut tracker = UsageTracker::load(&profile, now).unwrap();
-        tracker.mark_used(feature, now);
+        tracker.mark_used("voice-isolation", now);
         // Simulate `send quit` persisting an IPC usage mark after startup while
         // the tracker still holds the newer in-memory startup timestamp.
         mark_features_used(&profile, &["ipc-control"], now).unwrap();
         tracker.flush(now);
 
         let state = FeatureState::load_or_default(&profile, now).unwrap();
-        assert_eq!(state.last_used.get(feature), Some(&now));
+        assert_eq!(state.last_used.get("voice-isolation"), Some(&now));
         assert_eq!(state.last_used.get("ipc-control"), Some(&now));
         let _ = std::fs::remove_dir_all(&dir);
     }
