@@ -39,6 +39,9 @@ jobs:
           if ($LASTEXITCODE -eq 0) { $found = $true }
           Add-Content -Path $env:GITHUB_OUTPUT -Value "exists=$($found.ToString().ToLower())"
           Write-Host "Release v$env:VERSION already exists: $found"
+          # `gh release view` sets LASTEXITCODE=1 when the release is absent;
+          # the runner wrapper would turn that into a failed step.
+          exit 0
 
       - name: Run tests (default features)
         if: steps.existing.outputs.exists != 'true'
