@@ -424,12 +424,12 @@ Add-Type -AssemblyName System.Drawing
 $default_install = __DEFAULT_DIR__
 $setupIconPath = __SETUP_ICON__
 $script:result = $null
-$bodyColor = [System.Drawing.Color]::FromArgb(244, 246, 251)
+$bodyColor = [System.Drawing.Color]::FromArgb(245, 246, 250)
 $cardColor = [System.Drawing.Color]::White
-$inkColor = [System.Drawing.Color]::FromArgb(27, 34, 51)
-$mutedColor = [System.Drawing.Color]::FromArgb(102, 113, 134)
+$inkColor = [System.Drawing.Color]::FromArgb(17, 24, 39)
+$mutedColor = [System.Drawing.Color]::FromArgb(91, 100, 117)
 $accentColor = [System.Drawing.Color]::FromArgb(79, 70, 229)
-$borderColor = [System.Drawing.Color]::FromArgb(216, 222, 234)
+$borderColor = [System.Drawing.Color]::FromArgb(211, 217, 230)
 
 function Initialize-FlatButton($button, [bool]$primary) {
   $button.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
@@ -515,13 +515,13 @@ $form.Font = New-Object System.Drawing.Font('Segoe UI', 10)
 $header = New-Object System.Windows.Forms.Panel
 $header.Location = New-Object System.Drawing.Point(0, 0)
 $header.Size = New-Object System.Drawing.Size(684, 96)
-$header.BackColor = [System.Drawing.Color]::FromArgb(28, 33, 55)
+$header.BackColor = [System.Drawing.Color]::FromArgb(20, 24, 40)
 $form.Controls.Add($header)
 
 $accentBar = New-Object System.Windows.Forms.Panel
 $accentBar.Location = New-Object System.Drawing.Point(28, 24)
 $accentBar.Size = New-Object System.Drawing.Size(5, 48)
-$accentBar.BackColor = [System.Drawing.Color]::FromArgb(124, 137, 255)
+$accentBar.BackColor = [System.Drawing.Color]::FromArgb(129, 140, 248)
 $header.Controls.Add($accentBar)
 
 $title = New-Object System.Windows.Forms.Label
@@ -535,7 +535,7 @@ $header.Controls.Add($title)
 $subtitle = New-Object System.Windows.Forms.Label
 $subtitle.Text = 'Setup  |  Version __VERSION__'
 $subtitle.Font = New-Object System.Drawing.Font('Segoe UI', 10)
-$subtitle.ForeColor = [System.Drawing.Color]::FromArgb(180, 189, 214)
+$subtitle.ForeColor = [System.Drawing.Color]::FromArgb(166, 176, 204)
 $subtitle.Location = New-Object System.Drawing.Point(48, 55)
 $subtitle.AutoSize = $true
 $header.Controls.Add($subtitle)
@@ -543,7 +543,7 @@ $header.Controls.Add($subtitle)
 $badge = New-Object System.Windows.Forms.Label
 $badge.Text = 'Per-user install  -  no admin needed'
 $badge.Font = New-Object System.Drawing.Font('Segoe UI', 9)
-$badge.ForeColor = [System.Drawing.Color]::FromArgb(180, 189, 214)
+$badge.ForeColor = [System.Drawing.Color]::FromArgb(166, 176, 204)
 $badge.Location = New-Object System.Drawing.Point(430, 38)
 $badge.AutoSize = $true
 $header.Controls.Add($badge)

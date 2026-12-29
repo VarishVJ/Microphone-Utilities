@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Microphone Utilities · UI test preview</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="window" role="application" aria-label="Microphone Utilities test preview">
+    <header class="titlebar">
+      <div class="titlebar-brand">
+        <img class="titlebar-icon" src="icon.png" alt="" />
+        <span class="titlebar-name">Microphone Utilities</span>
+        <span class="version-pill">v0.9.3</span>
+      </div>
+      <button class="caption" type="button" aria-label="Minimize" data-action="noop">
+        <svg viewBox="0 0 14 14"><path d="M2 7h10" /></svg>
+      </button>
+      <button class="caption" type="button" aria-label="Maximize" data-action="noop">
+        <svg viewBox="0 0 14 14"><rect x="2.5" y="2.5" width="9" height="9" rx="1.2" /></svg>
+      </button>
+      <button class="caption close" type="button" aria-label="Close" data-action="noop">
+        <svg viewBox="0 0 14 14"><path d="M3 3l8 8M11 3l-8 8" /></svg>
+      </button>
+    </header>
+
+    <div class="shell">
+      <aside class="sidebar">
+        <div class="side-label">Workspace</div>
+        <nav class="nav" id="nav-workspace"></nav>
+        <div class="side-label" style="margin-top: 18px">System</div>
+        <nav class="nav" id="nav-system"></nav>
+        <div class="sidebar-spacer"></div>
+        <div class="proc-card" id="proc-card">
+          <span class="status-dot" id="side-dot"></span>
+          <span class="proc-text" id="side-proc">Processor stopped</span>
+        </div>
+        <div class="profile-line" title="Profile and settings folder">Profile: profile.toml</div>
+      </aside>
+
+      <main class="main">
+        <div class="scroll-area" id="scroll-area">
+          <div id="page"></div>
+        </div>
+        <div class="scroll-rail" id="scroll-rail" aria-hidden="true">
+          <div class="scroll-thumb" id="scroll-thumb"></div>
+        </div>
+      </main>
+    </div>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>
