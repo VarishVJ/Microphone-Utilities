@@ -3621,7 +3621,7 @@ mod tests {
         };
         assert!(auto.refreshes_forms());
         assert!(Action::DisableRecommendations.refreshes_forms());
-        assert!(!Action::CheckUpdates.refreshes_forms());
+        assert!(!Action::StartProcessor.refreshes_forms());
     }
 
     #[test]
