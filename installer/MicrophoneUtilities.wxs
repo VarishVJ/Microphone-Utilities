@@ -26,6 +26,15 @@
 
     <!-- The custom WixUI-based dialog set (UI.wxs) uses WIXUI_INSTALLDIR. -->
     <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+    <!-- Restore the chosen install directory on repair and uninstall so MSI removes
+         the files and folder from the real location, not only the default path. -->
+    <Property Id="INSTALLFOLDER">
+      <RegistrySearch Id="FindInstallFolder"
+                      Root="HKCU"
+                      Key="Software\Microphone Utilities\Installer"
+                      Name="InstallDir"
+                      Type="raw" />
+    </Property>
     <!-- Optional Desktop shortcut checkbox; 0 by default, can be set to 1 on the msiexec command line. -->
     <Property Id="DESKTOP_SHORTCUT" Value="0" Secure="yes" />
     <Property Id="ARPNOMODIFY" Value="1" />
@@ -60,6 +69,7 @@
       <Component Id="MainExecutable" Guid="caa7e1f5-7890-430e-9d8e-77f02d6825b3">
         <File Id="AppExe" Source="$(var.AppExe)" />
         <RegistryValue Root="HKCU" Key="Software\Microphone Utilities\Installer" Name="MainExecutable" Type="integer" Value="1" KeyPath="yes" />
+        <RegistryValue Root="HKCU" Key="Software\Microphone Utilities\Installer" Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" />
         <!-- Remove the per-user directories on uninstall if they are empty (ICE64). -->
         <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
         <RemoveFolder Id="RemoveProgramsFolder" Directory="ProgramsFolder" On="uninstall" />
