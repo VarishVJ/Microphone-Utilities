@@ -1858,7 +1858,7 @@ dependencies = [
 
 [[package]]
 name = "microphone-utilities"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "anyhow",
  "clap",

@@ -23,7 +23,7 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     $Version = $line.Matches[0].Groups[1].Value
 }
 if ($Version -notmatch '^\d+\.\d+\.\d+$') {
-    throw "Invalid -Version '$Version': expected a numeric version like 0.9.3"
+    throw "Invalid -Version '$Version': expected a numeric version like 0.9.4"
 }
 
 if ([string]::IsNullOrWhiteSpace($AppExe)) {

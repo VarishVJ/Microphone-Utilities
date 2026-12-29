@@ -50,6 +50,30 @@ fn app_icon() -> egui::IconData {
 }
 
 const GUI_MUTEX_NAME: &str = "Local\\Microphone Utilities ui";
+const SCROLLBAR_COLLAPSED_WIDTH: f32 = 3.0;
+const SCROLLBAR_EXPANDED_WIDTH: f32 = 9.0;
+const LINE_SCROLL_SPEED: f32 = 52.0;
+const WINDOW_CORNER_RADIUS: f32 = 12.0;
+const DEVICE_TIP: &str = "Pick a virtual audio cable input (for example VB-CABLE) as the output so apps can use the cleaned microphone.";
+
+/// Apply rounded corners to the borderless window with a Win32 window region.
+/// Maximized windows use square corners. The system owns the region after
+/// `SetWindowRgn`, so it must not be deleted here.
+#[cfg(windows)]
+fn apply_window_rounded_region(hwnd: windows_sys::Win32::Foundation::HWND, width: i32, height: i32, radius: i32) {
+    use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
+    let region = if radius <= 0 {
+        std::ptr::null_mut()
+    } else {
+        unsafe { CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2) }
+    };
+    if radius > 0 && region.is_null() {
+        return;
+    }
+    unsafe {
+        SetWindowRgn(hwnd, region, 1);
+    }
+}
 
 /// Bring an already-open app window to the front instead of opening a second
 /// copy of the UI (for example when the tray icon is clicked twice).
@@ -108,13 +132,22 @@ fn display_family() -> egui::FontFamily {
     egui::FontFamily::Name("mu-display".into())
 }
 
+fn heading_family() -> egui::FontFamily {
+    egui::FontFamily::Name("mu-heading".into())
+}
+
 fn display_font(size: f32) -> egui::FontId {
     egui::FontId::new(size, display_family())
 }
 
+fn heading_font(size: f32) -> egui::FontId {
+    egui::FontId::new(size, heading_family())
+}
+
+/// Bold heading font for page titles, card titles, and section headings.
 fn title_text(text: &str, size: f32, color: egui::Color32) -> egui::RichText {
     egui::RichText::new(text)
-        .font(display_font(size))
+        .font(heading_font(size))
         .color(color)
 }
 
@@ -130,9 +163,9 @@ fn read_font(fonts_dir: &Path, names: &[&str]) -> Option<Vec<u8>> {
     None
 }
 
-/// Load Windows' Segoe UI when present (crisp native text); otherwise keep the
-/// built-in fonts as a safe fallback. Also creates a display family for
-/// headings and buttons (Segoe UI Semibold when available).
+/// Load Windows' Segoe UI when present (sharp native text); otherwise keep
+/// the built-in fonts as a safe fallback. Creates a semibold display family
+/// for buttons/navigation and a bold heading family for titles.
 fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let windir = std::env::var_os("WINDIR")
@@ -141,6 +174,9 @@ fn install_fonts(ctx: &egui::Context) {
     let fonts_dir = windir.join("Fonts");
     let regular = read_font(&fonts_dir, &["segoeui.ttf", "seguisb.ttf", "segoeuib.ttf"]);
     let display = read_font(&fonts_dir, &["seguisb.ttf", "segoeuib.ttf"])
+        .or_else(|| regular.clone());
+    let heading = read_font(&fonts_dir, &["seguibl.ttf", "segoeuib.ttf", "seguisb.ttf"])
+        .or_else(|| display.clone())
         .or_else(|| regular.clone());
 
     if let Some(bytes) = regular {
@@ -152,18 +188,32 @@ fn install_fonts(ctx: &egui::Context) {
             list.insert(0, "mu-ui".to_string());
         }
     }
-    let mut display_fonts = Vec::new();
+    let proportional = fonts
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
     if let Some(bytes) = display {
         fonts.font_data.insert(
             "mu-display".to_string(),
             Arc::new(egui::FontData::from_owned(bytes)),
         );
-        display_fonts.push("mu-display".to_string());
+        let mut list = vec!["mu-display".to_string()];
+        list.extend(proportional.iter().cloned());
+        fonts.families.insert(display_family(), list);
     }
-    if let Some(list) = fonts.families.get(&egui::FontFamily::Proportional) {
-        display_fonts.extend(list.iter().cloned());
+    if let Some(bytes) = heading {
+        fonts.font_data.insert(
+            "mu-heading".to_string(),
+            Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        let mut list = vec!["mu-heading".to_string()];
+        if fonts.families.contains_key(&display_family()) {
+            list.push("mu-display".to_string());
+        }
+        list.extend(proportional.iter().cloned());
+        fonts.families.insert(heading_family(), list);
     }
-    fonts.families.insert(display_family(), display_fonts);
     ctx.set_fonts(fonts);
 }
 
@@ -202,16 +252,16 @@ impl Palette {
             bg: egui::Color32::from_rgb(11, 14, 21),
             panel: egui::Color32::from_rgb(17, 21, 32),
             card: egui::Color32::from_rgb(21, 26, 38),
-            border: egui::Color32::from_rgb(35, 42, 58),
-            border_strong: egui::Color32::from_rgb(49, 58, 79),
+            border: egui::Color32::from_rgb(40, 48, 68),
+            border_strong: egui::Color32::from_rgb(58, 69, 94),
             titlebar: egui::Color32::from_rgb(13, 17, 26),
-            accent: egui::Color32::from_rgb(124, 131, 255),
-            accent_hover: egui::Color32::from_rgb(146, 152, 255),
-            accent_soft: egui::Color32::from_rgba_unmultiplied(124, 131, 255, 38),
-            on_accent: egui::Color32::from_rgb(13, 16, 32),
-            text: egui::Color32::from_rgb(236, 238, 245),
-            muted: egui::Color32::from_rgb(154, 163, 184),
-            faint: egui::Color32::from_rgb(116, 126, 149),
+            accent: egui::Color32::from_rgb(139, 147, 255),
+            accent_hover: egui::Color32::from_rgb(159, 166, 255),
+            accent_soft: egui::Color32::from_rgba_unmultiplied(139, 147, 255, 40),
+            on_accent: egui::Color32::from_rgb(11, 15, 28),
+            text: egui::Color32::from_rgb(241, 245, 249),
+            muted: egui::Color32::from_rgb(184, 194, 214),
+            faint: egui::Color32::from_rgb(139, 151, 173),
             input: egui::Color32::from_rgb(27, 33, 48),
             hover: egui::Color32::from_rgb(34, 42, 59),
             active: egui::Color32::from_rgb(43, 53, 74),
@@ -231,16 +281,16 @@ impl Palette {
             bg: egui::Color32::from_rgb(245, 246, 250),
             panel: egui::Color32::from_rgb(255, 255, 255),
             card: egui::Color32::from_rgb(255, 255, 255),
-            border: egui::Color32::from_rgb(229, 232, 240),
-            border_strong: egui::Color32::from_rgb(211, 217, 230),
+            border: egui::Color32::from_rgb(226, 230, 239),
+            border_strong: egui::Color32::from_rgb(203, 213, 225),
             titlebar: egui::Color32::from_rgb(255, 255, 255),
             accent: egui::Color32::from_rgb(79, 70, 229),
             accent_hover: egui::Color32::from_rgb(67, 56, 202),
             accent_soft: egui::Color32::from_rgba_unmultiplied(79, 70, 229, 26),
             on_accent: egui::Color32::WHITE,
-            text: egui::Color32::from_rgb(17, 24, 39),
-            muted: egui::Color32::from_rgb(91, 100, 117),
-            faint: egui::Color32::from_rgb(138, 147, 165),
+            text: egui::Color32::from_rgb(15, 23, 42),
+            muted: egui::Color32::from_rgb(71, 85, 105),
+            faint: egui::Color32::from_rgb(100, 116, 139),
             input: egui::Color32::from_rgb(247, 248, 252),
             hover: egui::Color32::from_rgb(241, 243, 249),
             active: egui::Color32::from_rgb(232, 236, 247),
@@ -293,7 +343,7 @@ fn visuals_for(p: &Palette) -> egui::Visuals {
     v.override_text_color = Some(p.text);
     v.panel_fill = p.bg;
     v.window_fill = p.card;
-    v.window_stroke = egui::Stroke::new(1.0_f32, p.border);
+    v.window_stroke = egui::Stroke::new(1.0_f32, p.border_strong);
     v.window_corner_radius = egui::CornerRadius::same(14);
     v.menu_corner_radius = egui::CornerRadius::same(10);
     v.faint_bg_color = p.input;
@@ -355,7 +405,7 @@ fn configure_egui(ctx: &egui::Context) {
             style.visuals = visuals_for(&palette);
             style.text_styles.insert(
                 egui::TextStyle::Heading,
-                egui::FontId::new(26.0, display_family()),
+                egui::FontId::new(28.0, heading_family()),
             );
             style.text_styles.insert(
                 egui::TextStyle::Body,
@@ -373,34 +423,36 @@ fn configure_egui(ctx: &egui::Context) {
                 egui::TextStyle::Monospace,
                 egui::FontId::new(13.0, egui::FontFamily::Monospace),
             );
-            style.spacing.item_spacing = egui::vec2(10.0, 8.0);
-            style.spacing.button_padding = egui::vec2(14.0, 7.0);
-            style.spacing.interact_size = egui::vec2(40.0, 32.0);
-            style.spacing.combo_width = 280.0;
-            style.spacing.slider_width = 170.0;
-            style.spacing.indent = 18.0;
-            // Always-visible thin scrollbar on the right edge. It expands to
-            // 14 px when the pointer moves over it, and stays draggable.
+            style.spacing.item_spacing = egui::vec2(12.0, 10.0);
+            style.spacing.button_padding = egui::vec2(16.0, 8.0);
+            style.spacing.interact_size = egui::vec2(42.0, 34.0);
+            style.spacing.combo_width = 320.0;
+            style.spacing.slider_width = 200.0;
+            style.spacing.indent = 20.0;
+            // Always-visible minimal scrollbar strip on the right edge. It
+            // widens from 3 px to 9 px on hover and stays draggable.
             style.spacing.scroll.floating = true;
-            style.spacing.scroll.bar_width = 14.0;
-            style.spacing.scroll.floating_width = 5.0;
-            style.spacing.scroll.floating_allocated_width = 16.0;
+            style.spacing.scroll.bar_width = SCROLLBAR_EXPANDED_WIDTH;
+            style.spacing.scroll.floating_width = SCROLLBAR_COLLAPSED_WIDTH;
+            style.spacing.scroll.floating_allocated_width = 12.0;
             style.spacing.scroll.foreground_color = true;
             style.spacing.scroll.bar_inner_margin = 2.0;
-            style.spacing.scroll.bar_outer_margin = 2.0;
+            style.spacing.scroll.bar_outer_margin = 1.0;
             style.spacing.scroll.dormant_handle_opacity = 0.55;
-            style.spacing.scroll.active_handle_opacity = 0.7;
-            style.spacing.scroll.interact_handle_opacity = 0.95;
+            style.spacing.scroll.active_handle_opacity = 0.72;
+            style.spacing.scroll.interact_handle_opacity = 0.96;
             style.spacing.scroll.dormant_background_opacity = 0.0;
-            style.spacing.scroll.active_background_opacity = 0.10;
-            style.spacing.scroll.interact_background_opacity = 0.16;
+            style.spacing.scroll.active_background_opacity = 0.08;
+            style.spacing.scroll.interact_background_opacity = 0.14;
             style.spacing.window_margin = egui::Margin::same(14);
             style.spacing.menu_margin = egui::Margin::same(8);
         });
     }
-    // Keep glyphs on whole physical pixels so text stays crisp.
+    // Keep glyphs on whole physical pixels so text stays crisp, and scroll a
+    // little faster than the egui default (40 -> 52 points per wheel line).
     ctx.options_mut(|options| {
         options.tessellation_options.round_text_to_pixels = true;
+        options.line_scroll_speed = LINE_SCROLL_SPEED;
     });
 }
 
@@ -440,7 +492,7 @@ enum Action {
     },
     InstallFeature(String),
     UninstallFeature(String),
-    SaveRecommendations {
+    AutoSaveRecommendations {
         enabled: bool,
         days: u32,
         never: Vec<String>,
@@ -460,7 +512,7 @@ impl Action {
                 | Action::SaveUpdate { .. }
                 | Action::InstallFeature(_)
                 | Action::UninstallFeature(_)
-                | Action::SaveRecommendations { .. }
+                | Action::AutoSaveRecommendations { .. }
                 | Action::DisableRecommendations
                 | Action::SetTheme(_)
                 | Action::SetCloseToTray(_)
@@ -509,6 +561,10 @@ struct GuiApp {
     maximized_rect: Option<(i32, i32, i32, i32)>,
     icon_tex: egui::TextureHandle,
     last_meta_refresh: Instant,
+    last_window_shape: Option<(i32, i32, bool)>,
+    #[cfg(windows)]
+    window_hwnd: usize,
+    rec_days_dirty: bool,
 }
 
 impl GuiApp {
@@ -558,6 +614,10 @@ impl GuiApp {
             maximized_rect: None,
             icon_tex,
             last_meta_refresh: Instant::now() - Duration::from_secs(10),
+            last_window_shape: None,
+            #[cfg(windows)]
+            window_hwnd: 0,
+            rec_days_dirty: false,
         };
         app.refresh_devices();
         app.refresh(true);
@@ -659,24 +719,32 @@ impl GuiApp {
         if reset_forms || !self.initialized {
             self.reload_cfg();
             self.reload_profile();
-            self.rec_enabled = self.state.recommendations.enabled;
-            self.rec_days = self.state.recommendations.inactive_days;
-            self.never.clear();
-            for f in features::catalog() {
-                if f.available && !f.core && self.state.is_installed(f.id) {
-                    let flag = self
-                        .state
-                        .recommendations
-                        .never_recommend
-                        .iter()
-                        .any(|x| x == f.id);
-                    self.never.insert(f.id.to_string(), flag);
-                }
-            }
+            self.sync_recommendation_form();
             self.initialized = true;
         }
         self.refresh_live();
         self.last_refresh = Instant::now();
+    }
+
+    /// Copy the persisted recommendation settings into the editable form
+    /// fields. Called on refresh and after a failed auto-save so the dialog
+    /// never shows values that were not saved.
+    fn sync_recommendation_form(&mut self) {
+        self.rec_enabled = self.state.recommendations.enabled;
+        self.rec_days = self.state.recommendations.inactive_days;
+        self.rec_days_dirty = false;
+        self.never.clear();
+        for f in features::catalog() {
+            if f.available && !f.core && self.state.is_installed(f.id) {
+                let flag = self
+                    .state
+                    .recommendations
+                    .never_recommend
+                    .iter()
+                    .any(|x| x == f.id);
+                self.never.insert(f.id.to_string(), flag);
+            }
+        }
     }
 
     fn refresh_live(&mut self) {
@@ -1057,7 +1125,7 @@ impl GuiApp {
             Action::UninstallFeature(id) => {
                 features::uninstall_features(&self.profile_path, &[id], now)
             }
-            Action::SaveRecommendations {
+            Action::AutoSaveRecommendations {
                 enabled,
                 days,
                 never,
@@ -1068,7 +1136,8 @@ impl GuiApp {
                 Some(never),
                 false,
                 now,
-            ),
+            )
+            .map(|_| String::new()),
             Action::DisableRecommendations => features::update_recommendation_settings(
                 &self.profile_path,
                 Some(false),
@@ -1143,6 +1212,9 @@ impl GuiApp {
             Err(e) => {
                 self.error = Some(format!("{:#}", e));
                 self.status = None;
+                // Realign the recommendation form with persisted settings so
+                // an auto-save failure cannot leave the UI out of sync.
+                self.sync_recommendation_form();
                 self.refresh_live();
             }
         }
@@ -1151,6 +1223,52 @@ impl GuiApp {
     // -----------------------------------------------------------------------
     // Titlebar and navigation
     // -----------------------------------------------------------------------
+
+    /// Keep the borderless window clipped to rounded corners while it is
+    /// floating, and square while maximized. The region is updated only when
+    /// the window size or maximized state changes.
+    fn update_window_shape(&mut self, ctx: &egui::Context) {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::RECT;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowRect};
+            let title: Vec<u16> = "Microphone Utilities"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            unsafe {
+                let hwnd = if self.window_hwnd != 0 {
+                    self.window_hwnd as windows_sys::Win32::Foundation::HWND
+                } else {
+                    let found = FindWindowW(std::ptr::null(), title.as_ptr());
+                    if found.is_null() {
+                        return;
+                    }
+                    self.window_hwnd = found as usize;
+                    found
+                };
+                let mut wr: RECT = std::mem::zeroed();
+                if GetWindowRect(hwnd, &mut wr) == 0 {
+                    return;
+                }
+                let width = (wr.right - wr.left).max(1);
+                let height = (wr.bottom - wr.top).max(1);
+                let maximized = self.maximized_rect.is_some();
+                if self.last_window_shape == Some((width, height, maximized)) {
+                    return;
+                }
+                let radius = if maximized {
+                    0
+                } else {
+                    (WINDOW_CORNER_RADIUS * ctx.pixels_per_point()).round() as i32
+                };
+                apply_window_rounded_region(hwnd, width, height, radius);
+                self.last_window_shape = Some((width, height, maximized));
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = ctx;
+    }
 
     /// Fill the monitor work area with the borderless window, or restore the
     /// previous rectangle. Using the work area directly keeps the custom
@@ -1213,7 +1331,7 @@ impl GuiApp {
     fn draw_titlebar(&mut self, ctx: &egui::Context, p: &Palette) {
         let icon_id = self.icon_tex.id();
         egui::TopBottomPanel::top("mu_titlebar")
-            .exact_height(48.0)
+            .exact_height(50.0)
             .frame(
                 egui::Frame::new()
                     .fill(p.titlebar)
@@ -1271,14 +1389,14 @@ impl GuiApp {
                             let galley =
                                 ui.painter()
                                     .layout_no_wrap(vtext.clone(), font.clone(), p.muted);
-                            let pill = egui::vec2(galley.size().x + 18.0, 22.0);
+                            let pill = egui::vec2(galley.size().x + 20.0, 24.0);
                             let (prect, _) =
                                 ui.allocate_exact_size(pill, egui::Sense::hover());
                             ui.painter().rect(
                                 prect,
-                                egui::CornerRadius::same(11),
+                                egui::CornerRadius::same(12),
                                 p.input,
-                                egui::Stroke::new(1.0_f32, p.border),
+                                egui::Stroke::new(1.0_f32, p.border_strong),
                                 egui::StrokeKind::Inside,
                             );
                             ui.painter().text(
@@ -1349,15 +1467,14 @@ impl GuiApp {
     fn draw_sidebar(&mut self, ctx: &egui::Context, p: &Palette) {
         egui::SidePanel::left("mu_nav")
             .resizable(false)
-            .exact_width(232.0)
+            .exact_width(236.0)
             .frame(
                 egui::Frame::new()
                     .fill(p.panel)
-                    .inner_margin(egui::Margin::symmetric(14, 16)),
+                    .inner_margin(egui::Margin::symmetric(14, 18)),
             )
             .show(ctx, |ui| {
-                side_section_label(ui, p, "WORKSPACE");
-                ui.add_space(7.0);
+                ui.add_space(4.0);
                 for (tab, icon, label) in [
                     (Tab::Home, NavIcon::Home, "Home"),
                     (Tab::Features, NavIcon::Features, "Features"),
@@ -1367,11 +1484,11 @@ impl GuiApp {
                     if nav_item(ui, p, self.tab == tab, icon, label).clicked() {
                         self.tab = tab;
                     }
-                    ui.add_space(3.0);
+                    ui.add_space(4.0);
                 }
-                ui.add_space(15.0);
-                side_section_label(ui, p, "SYSTEM");
-                ui.add_space(7.0);
+                ui.add_space(8.0);
+                sidebar_divider(ui, p);
+                ui.add_space(8.0);
                 if nav_item(ui, p, self.tab == Tab::Settings, NavIcon::Settings, "Settings").clicked() {
                     self.tab = Tab::Settings;
                 }
@@ -1391,7 +1508,7 @@ impl GuiApp {
                     ui.label(
                         egui::RichText::new(format!("Profile: {}", file_name))
                             .size(12.0)
-                            .color(p.faint),
+                            .color(p.muted),
                     )
                     .on_hover_text(format!("Profile and settings folder:\n{}", folder));
                     ui.add_space(10.0);
@@ -1455,9 +1572,9 @@ impl GuiApp {
 
         card(ui, p, |ui| {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.spacing_mut().item_spacing.x = 14.0;
                 let (dot_rect, _) =
-                    ui.allocate_exact_size(egui::vec2(12.0, 20.0), egui::Sense::hover());
+                    ui.allocate_exact_size(egui::vec2(12.0, 22.0), egui::Sense::hover());
                 let dot_color = if self.live_running {
                     p.success
                 } else {
@@ -1469,14 +1586,14 @@ impl GuiApp {
                 }
                 ui.painter().circle_filled(dot_rect.center(), 4.5, dot_color);
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.spacing_mut().item_spacing.y = 4.0;
                     ui.label(title_text(
                         if self.live_running {
                             "Processor is running"
                         } else {
                             "Processor is stopped"
                         },
-                        17.0,
+                        18.0,
                         p.text,
                     ));
                     ui.label(
@@ -1505,29 +1622,30 @@ impl GuiApp {
                 });
             });
             if !self.state.is_installed("ipc-control") {
-                ui.add_space(6.0);
+                ui.add_space(10.0);
                 ui.colored_label(
                     p.warning,
                     "Install 'Live IPC control' in Features to start and stop voice processing from this app.",
                 );
             } else if self.live_running {
-                ui.add_space(6.0);
+                ui.add_space(10.0);
                 ui.label(
                     egui::RichText::new(
                         "You can minimize or close this window to the tray at any time. The processor keeps running in the background.",
                     )
-                    .size(13.0)
+                    .size(14.0)
                     .color(p.muted),
                 );
             }
             if let Some(msg) = &self.live_message {
-                ui.add_space(6.0);
+                ui.add_space(10.0);
                 ui.colored_label(p.warning, msg);
             }
             if let Some(st) = self.live_status.clone() {
-                ui.add_space(12.0);
+                ui.add_space(18.0);
                 ui.separator();
-                ui.add_space(12.0);
+                ui.add_space(18.0);
+                ui.spacing_mut().item_spacing.x = 10.0;
                 let stats: [(&str, String); 8] = [
                     ("Voice probability", format!("{:.0}%", st.voice_prob * 100.0)),
                     ("Input level", format!("{:.1} dBFS", st.rms_dbfs)),
@@ -1540,7 +1658,7 @@ impl GuiApp {
                 ];
                 for (row_idx, chunk) in stats.chunks(4).enumerate() {
                     if row_idx > 0 {
-                        ui.add_space(8.0);
+                        ui.add_space(10.0);
                     }
                     ui.columns(4, |cols| {
                         for (col_idx, (label, value)) in chunk.iter().enumerate() {
@@ -1548,9 +1666,11 @@ impl GuiApp {
                         }
                     });
                 }
-                ui.add_space(12.0);
+                ui.add_space(16.0);
+                ui.separator();
+                ui.add_space(14.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                    ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
                     let bypass_label = if st.bypass {
                         "Bypass: ON"
                     } else {
@@ -1598,9 +1718,9 @@ impl GuiApp {
                         ]));
                     }
                 });
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                    ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
                     if compact_button(
                         ui,
                         p,
@@ -1637,11 +1757,11 @@ impl GuiApp {
             let outputs = self.devices_out.clone();
             let mut cfg_input = self.cfg.input.clone();
             let mut cfg_output = self.cfg.output.clone();
-            let combo_w = (ui.available_width() - 190.0).clamp(220.0, 480.0);
+            let combo_w = (ui.available_width() - 200.0).clamp(240.0, 500.0);
 
             egui::Grid::new("mu_device_grid")
                 .num_columns(2)
-                .spacing([14.0, 12.0])
+                .spacing([18.0, 14.0])
                 .show(ui, |ui| {
                     ui.label(egui::RichText::new("Input microphone").size(14.0).color(p.text));
                     let label = cfg_input
@@ -1699,47 +1819,72 @@ impl GuiApp {
                         });
                     ui.end_row();
                 });
-            ui.add_space(10.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
                 if compact_button(ui, p, "Refresh device list", true).clicked() {
                     actions.push(Action::RefreshDevices);
                 }
-                ui.label(
-                    egui::RichText::new(
-                        "Tip: pick a virtual audio cable input (for example VB-CABLE) as the output so apps can use the cleaned microphone.",
-                    )
-                    .size(13.0)
-                    .color(p.muted),
-                );
+                tip_bubble(ui, p, DEVICE_TIP);
             });
-            ui.add_space(8.0);
+            ui.add_space(16.0);
             ui.separator();
-            ui.add_space(10.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new("Voice gain").size(14.0).color(p.text));
+            ui.add_space(16.0);
+            ui.spacing_mut().slider_width = 210.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(156.0, 34.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(egui::RichText::new("Voice gain").size(14.0).color(p.text));
+                    },
+                );
                 ui.add_sized(
-                    [74.0, 30.0],
+                    [96.0, 34.0],
                     egui::DragValue::new(&mut self.cfg.gain_db)
                         .range(-120.0..=120.0)
                         .speed(0.5)
                         .suffix(" dB"),
                 );
-                ui.add_space(10.0);
-                ui.label(egui::RichText::new("Isolation").size(14.0).color(p.text));
+            });
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(156.0, 34.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(egui::RichText::new("Isolation").size(14.0).color(p.text));
+                    },
+                );
                 ui.add(
                     egui::Slider::new(&mut self.cfg.isolation, 0.0..=1.0)
                         .fixed_decimals(2),
                 );
             });
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new("Presence strength").size(14.0).color(p.text));
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(156.0, 34.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(
+                            egui::RichText::new("Presence strength")
+                                .size(14.0)
+                                .color(p.text),
+                        );
+                    },
+                );
                 ui.add(
                     egui::Slider::new(&mut self.cfg.presence_strength, 0.0..=1.0)
                         .fixed_decimals(2),
                 );
-                ui.add_space(8.0);
+            });
+            ui.add_space(18.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 32.0;
                 ui.add_enabled(
                     self.state.is_installed("auto-level"),
                     egui::Checkbox::new(&mut self.cfg.auto_level, "Auto-level (AGC)"),
@@ -1749,8 +1894,9 @@ impl GuiApp {
                     egui::Checkbox::new(&mut self.cfg.presence, "Stereo presence"),
                 );
             });
-            ui.add_space(10.0);
+            ui.add_space(18.0);
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
                 if primary_button(ui, p, "Save and apply", true).clicked() {
                     actions.push(Action::ApplySound);
                 }
@@ -1765,7 +1911,7 @@ impl GuiApp {
                 || !self.state.is_installed("stereo-presence")
                 || !self.state.is_installed("voice-isolation")
             {
-                ui.add_space(2.0);
+                ui.add_space(8.0);
                 ui.label(
                     egui::RichText::new(
                         "Some controls are disabled because their feature modules are not installed.",
@@ -1787,10 +1933,10 @@ impl GuiApp {
                     let frac = (elapsed / total).clamp(0.0, 1.0);
                     ui.label(title_text(
                         "Recording your voice... keep talking normally.",
-                        15.0,
+                        16.0,
                         p.text,
                     ));
-                    ui.add_space(8.0);
+                    ui.add_space(12.0);
                     ui.add(
                         egui::ProgressBar::new(frac)
                             .show_percentage()
@@ -1803,7 +1949,18 @@ impl GuiApp {
                 }
             } else {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Sample length").size(14.0).color(p.text));
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(156.0, 34.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.label(
+                                egui::RichText::new("Sample length")
+                                    .size(14.0)
+                                    .color(p.text),
+                            );
+                        },
+                    );
                     let mut seconds = self.enroll_seconds;
                     ui.add_enabled_ui(self.enroll.is_none(), |ui| {
                         ui.add(
@@ -1813,7 +1970,6 @@ impl GuiApp {
                         );
                     });
                     self.enroll_seconds = seconds;
-                    ui.add_space(6.0);
                     let can_enroll =
                         self.state.is_installed("voice-isolation") && !self.live_running;
                     if primary_button(ui, p, "Enroll my voice", can_enroll).clicked() {
@@ -1833,18 +1989,18 @@ impl GuiApp {
                         );
                     }
                 });
-                ui.add_space(2.0);
+                ui.add_space(10.0);
                 ui.label(
                     egui::RichText::new(
                         "Speak naturally for the chosen time. This builds your pitch and voice profile for better isolation.",
                     )
-                    .size(13.0)
+                    .size(14.0)
                     .color(p.muted),
                 );
             }
-            ui.add_space(6.0);
+            ui.add_space(16.0);
             ui.separator();
-            ui.add_space(6.0);
+            ui.add_space(16.0);
             ui.horizontal(|ui| {
                 if self.profile_trained {
                     egui::Frame::new()
@@ -1854,21 +2010,21 @@ impl GuiApp {
                         .show(ui, |ui| {
                             ui.label(
                                 egui::RichText::new("Voice profile is trained.")
-                                    .size(13.0)
+                                    .size(14.0)
                                     .color(p.success),
                             );
                         });
                 } else {
                     egui::Frame::new()
                         .fill(p.input)
-                        .corner_radius(egui::CornerRadius::same(11))
-                        .inner_margin(egui::Margin::symmetric(10, 5))
+                        .corner_radius(egui::CornerRadius::same(12))
+                        .inner_margin(egui::Margin::symmetric(12, 6))
                         .show(ui, |ui| {
                             ui.label(
                                 egui::RichText::new(
                                     "No trained voice profile yet. Use Enroll my voice for best isolation.",
                                 )
-                                .size(13.0)
+                                .size(14.0)
                                 .color(p.warning),
                             );
                         });
@@ -1880,11 +2036,11 @@ impl GuiApp {
                 .filter(|line| !line.starts_with("Voice profile:"))
                 .collect();
             if !profile_details.is_empty() {
-                ui.add_space(4.0);
+                ui.add_space(10.0);
                 ui.label(
                     egui::RichText::new(profile_details.join("\n"))
                         .monospace()
-                        .size(12.0)
+                        .size(13.0)
                         .color(p.muted),
                 )
                 .on_hover_text(format!("Profile file:\n{}", self.profile_path.display()));
@@ -1910,32 +2066,35 @@ impl GuiApp {
             let installed = self.state.is_installed(f.id);
             card(ui, p, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(title_text(f.name, 16.0, p.text));
+                    ui.label(title_text(f.name, 17.0, p.text));
                     ui.label(
                         egui::RichText::new(format!("({})", f.id))
                             .size(12.0)
                             .color(p.muted),
                     );
                     if f.core {
-                        badge(ui, p, "core", p.input, p.muted);
+                        badge(ui, p, "Core", p.input, p.muted);
                     }
                     if installed {
-                        badge(ui, p, "installed", p.success_bg, p.success);
+                        badge(ui, p, "Installed", p.success_bg, p.success);
+                    }
+                    if !installed {
+                        badge(ui, p, "Not installed", p.input, p.muted);
                     }
                     if !f.available {
-                        badge(ui, p, "not available in this build", p.input, p.muted);
+                        badge(ui, p, "Not available in this build", p.input, p.muted);
                     }
                     if rec_ids.iter().any(|id| id == f.id) {
-                        badge(ui, p, "unused", p.input, p.warning);
+                        badge(ui, p, "Unused", p.input, p.warning);
                     }
                 });
-                ui.add_space(2.0);
+                ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new(f.description)
                         .size(14.0)
                         .color(p.muted),
                 );
-                ui.add_space(6.0);
+                ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     if installed {
                         let last = self
@@ -1972,7 +2131,7 @@ impl GuiApp {
                     }
                 });
             });
-            ui.add_space(14.0);
+            ui.add_space(18.0);
         }
     }
 
@@ -1991,7 +2150,7 @@ impl GuiApp {
         );
         card(ui, p, |ui| {
             ui.horizontal(|ui| {
-                ui.label(title_text("Update status", 16.0, p.text));
+                ui.label(title_text("Update status", 17.0, p.text));
                 if let Some(v) = &self.update.latest_version {
                     ui.label(
                         egui::RichText::new(format!("Latest release: v{}", v))
@@ -2000,7 +2159,7 @@ impl GuiApp {
                     );
                 }
             });
-            ui.add_space(2.0);
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if self.update.busy() {
                     ui.spinner();
@@ -2012,12 +2171,12 @@ impl GuiApp {
                 );
             });
             if let Some(v) = &self.update.pending_version {
-                ui.add_space(6.0);
+                ui.add_space(12.0);
                 egui::Frame::new()
                     .fill(p.success_bg)
                     .stroke(egui::Stroke::new(1.0_f32, alpha(p.success, 110)))
-                    .corner_radius(egui::CornerRadius::same(9))
-                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .corner_radius(egui::CornerRadius::same(12))
+                    .inner_margin(egui::Margin::symmetric(14, 10))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.label(
@@ -2031,7 +2190,7 @@ impl GuiApp {
                     });
             }
             if let Some(ts) = self.update.last_checked {
-                ui.add_space(2.0);
+                ui.add_space(8.0);
                 ui.label(
                     egui::RichText::new(format!(
                         "Last checked: {}",
@@ -2049,7 +2208,7 @@ impl GuiApp {
                     "Install the 'Automatic updates' feature on the Features page to check for updates and change update settings.",
                 );
             }
-            ui.add_space(10.0);
+            ui.add_space(16.0);
             let busy = self.update.busy();
             if primary_button(
                 ui,
@@ -2080,14 +2239,15 @@ impl GuiApp {
             {
                 auto = !auto;
             }
-            ui.add_space(10.0);
+            ui.add_space(16.0);
             ui.add_enabled_ui(auto_feature, |ui| {
                 ui.label(
                     egui::RichText::new("When to install an update:")
                         .size(14.0)
                         .color(p.text),
                 );
-                ui.add_space(4.0);
+                ui.add_space(8.0);
+                ui.spacing_mut().item_spacing.y = 8.0;
                 for (id, label, _desc) in &self.update.modes {
                     ui.radio_value(&mut chosen, id.clone(), label.clone());
                 }
@@ -2098,10 +2258,10 @@ impl GuiApp {
                 .iter()
                 .find(|(id, _, _)| *id == chosen)
             {
-                ui.add_space(4.0);
+                ui.add_space(8.0);
                 ui.label(
                     egui::RichText::new(desc)
-                        .size(13.0)
+                        .size(14.0)
                         .color(p.muted),
                 );
             }
@@ -2140,86 +2300,112 @@ impl GuiApp {
                 card(ui, p, |ui| {
                     ui.label(title_text(
                         &format!("Uninstall unused feature: {}?", r.name),
-                        16.0,
+                        17.0,
                         p.text,
                     ));
+                    ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new(format!("Not used for {} days.", r.days_unused))
-                            .size(13.0)
+                            .size(14.0)
                             .color(p.muted),
                     );
-                    ui.add_space(6.0);
+                    ui.add_space(12.0);
                     if secondary_button(ui, p, "Uninstall", true).clicked() {
                         actions.push(Action::UninstallFeature(r.id.clone()));
                     }
                 });
-                ui.add_space(16.0);
+                ui.add_space(18.0);
             }
         }
         card(ui, p, |ui| {
-            ui.label(title_text("Recommendation settings", 16.0, p.text));
-            ui.add_space(2.0);
+            ui.label(title_text("Recommendation settings", 17.0, p.text));
+            ui.add_space(5.0);
             ui.label(
-                egui::RichText::new("Choose when the app suggests removing unused modules.")
-                    .size(13.0)
-                    .color(p.muted),
+                egui::RichText::new(
+                    "Choose when the app suggests removing unused modules. Changes save automatically.",
+                )
+                .size(14.0)
+                .color(p.muted),
             );
-            ui.add_space(10.0);
+            ui.add_space(14.0);
+            let rec_enabled = self.rec_enabled;
+            let mut changed = false;
             if toggle_row(
                 ui,
                 p,
-                self.rec_enabled,
+                rec_enabled,
                 true,
                 "Recommend uninstalling unused features",
                 "Suggest feature modules that were not used for a long time.",
             )
             .clicked()
             {
-                self.rec_enabled = !self.rec_enabled;
+                self.rec_enabled = !rec_enabled;
+                changed = true;
             }
-            ui.add_space(10.0);
+            ui.add_space(16.0);
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
                 ui.label(egui::RichText::new("Unused after").size(14.0).color(p.text));
-                ui.add_enabled(
-                    self.rec_enabled,
+                let days_resp = ui.add_enabled(
+                    rec_enabled,
                     egui::DragValue::new(&mut self.rec_days)
                         .range(1..=3650)
                         .suffix(" days without use"),
                 );
+                if days_resp.changed() {
+                    // Do not write the profile on every drag tick: mark dirty
+                    // while dragging and save once on release (or immediately
+                    // for keyboard edits).
+                    self.rec_days_dirty = true;
+                    if !days_resp.dragged() {
+                        changed = true;
+                    }
+                }
+                if days_resp.drag_stopped() && self.rec_days_dirty {
+                    self.rec_days_dirty = false;
+                    changed = true;
+                }
             });
-            ui.add_space(8.0);
+            ui.add_space(12.0);
             ui.label(
                 egui::RichText::new("Never recommend uninstalling:")
-                    .size(13.0)
-                    .color(p.muted),
+                    .size(14.0)
+                    .color(p.text),
             );
-            ui.add_space(2.0);
+            ui.add_space(6.0);
             for f in features::catalog() {
                 if f.available && !f.core && self.state.is_installed(f.id) {
                     let flag = self.never.entry(f.id.to_string()).or_insert(false);
-                    ui.add_enabled(self.rec_enabled, egui::Checkbox::new(flag, f.name));
+                    if ui
+                        .add_enabled(rec_enabled, egui::Checkbox::new(flag, f.name))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.add_space(2.0);
                 }
             }
-            ui.add_space(12.0);
+            if changed {
+                let never: Vec<String> = self
+                    .never
+                    .iter()
+                    .filter(|(_, checked)| **checked)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                actions.push(Action::AutoSaveRecommendations {
+                    enabled: self.rec_enabled,
+                    days: self.rec_days,
+                    never,
+                });
+            }
+            ui.add_space(16.0);
             ui.horizontal_wrapped(|ui| {
-                if primary_button(ui, p, "Save recommendation settings", true).clicked() {
-                    let never: Vec<String> = self
-                        .never
-                        .iter()
-                        .filter(|(_, checked)| **checked)
-                        .map(|(id, _)| id.clone())
-                        .collect();
-                    actions.push(Action::SaveRecommendations {
-                        enabled: self.rec_enabled,
-                        days: self.rec_days,
-                        never,
-                    });
-                }
                 if secondary_button(
                     ui,
                     p,
                     "Turn off recommendations",
-                    self.state.recommendations.enabled,
+                    self.rec_enabled,
                 )
                 .clicked()
                 {
@@ -2243,20 +2429,20 @@ impl GuiApp {
         );
 
         card(ui, p, |ui| {
-            ui.label(title_text("Theme", 16.0, p.text));
-            ui.add_space(2.0);
+            ui.label(title_text("Theme", 17.0, p.text));
+            ui.add_space(5.0);
             ui.label(
                 egui::RichText::new(
                     "Choose how the app looks. System follows your Windows app theme.",
                 )
-                .size(13.0)
+                .size(14.0)
                 .color(p.muted),
             );
-            ui.add_space(10.0);
+            ui.add_space(14.0);
             let current = self.cfg.theme.clone();
-            let theme_w = ((ui.available_width() - 20.0) / 3.0).max(140.0);
+            let theme_w = ((ui.available_width() - 24.0) / 3.0).max(140.0);
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.spacing_mut().item_spacing.x = 12.0;
                 let system_preview = if p.dark {
                     ThemePreview::Dark
                 } else {
@@ -2275,16 +2461,16 @@ impl GuiApp {
             });
         });
 
-        ui.add_space(16.0);
+        ui.add_space(18.0);
         card(ui, p, |ui| {
-            ui.label(title_text("Window and tray", 16.0, p.text));
-            ui.add_space(2.0);
+            ui.label(title_text("Window and tray", 17.0, p.text));
+            ui.add_space(5.0);
             ui.label(
                 egui::RichText::new("Control what happens when you minimize or close the app window.")
-                    .size(13.0)
+                    .size(14.0)
                     .color(p.muted),
             );
-            ui.add_space(12.0);
+            ui.add_space(16.0);
             let tray_ok = self.tray_available();
             if toggle_row(
                 ui,
@@ -2307,16 +2493,16 @@ impl GuiApp {
             }
         });
 
-        ui.add_space(16.0);
+        ui.add_space(18.0);
         card(ui, p, |ui| {
-            ui.label(title_text("Start with Windows", 16.0, p.text));
-            ui.add_space(2.0);
+            ui.label(title_text("Start with Windows", 17.0, p.text));
+            ui.add_space(5.0);
             ui.label(
                 egui::RichText::new("Choose what runs when you sign in. No app window opens at sign-in.")
-                    .size(13.0)
+                    .size(14.0)
                     .color(p.muted),
             );
-            ui.add_space(10.0);
+            ui.add_space(14.0);
             let current = self.startup_mode;
             let options: [(Option<StartupMode>, &str, &str); 3] = [
                 (
@@ -2345,22 +2531,22 @@ impl GuiApp {
                 if choice_row(ui, p, selected, title, desc).clicked() {
                     actions.push(Action::SetStartupMode(id.to_string()));
                 }
-                ui.add_space(3.0);
+                ui.add_space(8.0);
             }
             if !self.state.is_installed("autostart") {
-                ui.add_space(2.0);
+                ui.add_space(8.0);
                 ui.label(
                     egui::RichText::new("Selecting a mode installs the 'Logon auto-start' feature.")
-                        .size(12.0)
+                        .size(13.0)
                         .color(p.muted),
                 );
             }
         });
 
-        ui.add_space(16.0);
+        ui.add_space(18.0);
         card(ui, p, |ui| {
-            ui.label(title_text("About", 16.0, p.text));
-            ui.add_space(2.0);
+            ui.label(title_text("About", 17.0, p.text));
+            ui.add_space(5.0);
             ui.label(
                 egui::RichText::new(format!(
                     "Microphone Utilities v{}. Background voice isolation, auto-leveling, and stereo presence.",
@@ -2369,6 +2555,7 @@ impl GuiApp {
                 .size(14.0)
                 .color(p.muted),
             );
+            ui.add_space(8.0);
             let folder = self
                 .profile_path
                 .parent()
@@ -2377,7 +2564,7 @@ impl GuiApp {
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(format!("Profile and settings folder: {}", folder))
-                        .size(12.0)
+                        .size(13.0)
                         .monospace()
                         .color(p.muted),
                 )
@@ -2396,21 +2583,64 @@ fn stat_tile(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str) {
         .fill(p.input)
         .stroke(egui::Stroke::new(1.0_f32, p.border))
         .corner_radius(egui::CornerRadius::same(12))
-        .inner_margin(egui::Margin::symmetric(12, 10))
+        .inner_margin(egui::Margin::symmetric(14, 12))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.set_min_height(40.0);
+            ui.set_min_height(42.0);
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new(label.to_uppercase())
-                        .size(11.0)
-                        .color(p.muted),
+                    egui::RichText::new(label).size(12.0).color(p.muted),
                 )
                 .truncate(),
             );
-            ui.add_space(1.0);
-            ui.add(egui::Label::new(title_text(value, 18.0, p.text)).truncate());
+            ui.add_space(3.0);
+            ui.add(egui::Label::new(title_text(value, 19.0, p.text)).truncate());
         });
+}
+
+fn tip_bubble(ui: &mut egui::Ui, p: &Palette, tip: &str) -> egui::Response {
+    let font = display_font(12.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap("Tip".to_string(), font.clone(), p.muted);
+    let size = egui::vec2(24.0 + galley.size().x + 12.0, 28.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let hovered = resp.hovered();
+    let fill = if hovered { p.accent_soft } else { p.input };
+    let stroke_color = if hovered { p.accent } else { p.border_strong };
+    let fg = if hovered { p.accent } else { p.muted };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        egui::CornerRadius::same(14),
+        fill,
+        egui::Stroke::new(1.0_f32, stroke_color),
+        egui::StrokeKind::Inside,
+    );
+    let ic = egui::pos2(rect.min.x + 13.0, rect.center().y);
+    painter.circle_stroke(ic, 6.2, egui::Stroke::new(1.4_f32, fg));
+    painter.circle_filled(egui::pos2(ic.x, ic.y - 2.8), 0.95, fg);
+    painter.line_segment(
+        [egui::pos2(ic.x, ic.y - 0.7), egui::pos2(ic.x, ic.y + 2.9)],
+        egui::Stroke::new(1.4_f32, fg),
+    );
+    painter.text(
+        egui::pos2(rect.min.x + 24.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        "Tip",
+        font,
+        fg,
+    );
+    let tip = tip.to_string();
+    let text_color = p.text;
+    resp.on_hover_ui(move |ui| {
+        ui.set_max_width(310.0);
+        ui.label(
+            egui::RichText::new(&tip)
+                .size(13.0)
+                .color(text_color),
+        );
+    })
 }
 
 fn card<R>(ui: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
@@ -2418,7 +2648,7 @@ fn card<R>(ui: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::Ui) -> R)
         .fill(p.card)
         .stroke(egui::Stroke::new(1.0_f32, p.border))
         .corner_radius(egui::CornerRadius::same(16))
-        .inner_margin(egui::Margin::symmetric(20, 18))
+        .inner_margin(egui::Margin::symmetric(24, 22))
         .shadow(p.card_shadow())
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -2428,20 +2658,20 @@ fn card<R>(ui: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::Ui) -> R)
 }
 
 fn page_heading(ui: &mut egui::Ui, p: &Palette, title: &str, subtitle: &str) {
-    ui.label(title_text(title, 26.0, p.text));
-    ui.add_space(4.0);
+    ui.label(title_text(title, 28.0, p.text));
+    ui.add_space(5.0);
     ui.label(
         egui::RichText::new(subtitle)
-            .size(14.0)
+            .size(15.0)
             .color(p.muted),
     );
-    ui.add_space(18.0);
+    ui.add_space(22.0);
 }
 
 fn section_heading(ui: &mut egui::Ui, p: &Palette, title: &str) {
-    ui.add_space(20.0);
-    ui.label(title_text(title, 16.0, p.text));
-    ui.add_space(9.0);
+    ui.add_space(26.0);
+    ui.label(title_text(title, 17.0, p.text));
+    ui.add_space(12.0);
 }
 
 fn badge(ui: &mut egui::Ui, p: &Palette, text: &str, fill: egui::Color32, fg: egui::Color32) {
@@ -2480,7 +2710,7 @@ fn styled_button(
     primary: bool,
     enabled: bool,
 ) -> egui::Response {
-    styled_button_sized(ui, p, label, primary, enabled, 38.0, 14.0, 34.0, 78.0)
+    styled_button_sized(ui, p, label, primary, enabled, 40.0, 14.0, 36.0, 84.0)
 }
 
 /// Compact secondary button used for inline actions and live toggles.
@@ -2490,7 +2720,7 @@ fn compact_button(
     label: &str,
     enabled: bool,
 ) -> egui::Response {
-    styled_button_sized(ui, p, label, false, enabled, 32.0, 13.0, 26.0, 60.0)
+    styled_button_sized(ui, p, label, false, enabled, 34.0, 13.0, 28.0, 64.0)
 }
 
 fn styled_button_sized(
@@ -2580,11 +2810,14 @@ fn styled_button_sized(
     resp
 }
 
-fn side_section_label(ui: &mut egui::Ui, p: &Palette, text: &str) {
-    ui.add_space(2.0);
+fn sidebar_divider(ui: &mut egui::Ui, p: &Palette) {
     ui.horizontal(|ui| {
-        ui.add_space(9.0);
-        ui.label(title_text(text, 11.0, p.faint));
+        ui.add_space(8.0);
+        let width = (ui.available_width() - 8.0).max(1.0);
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(width, 1.0), egui::Sense::hover());
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::ZERO, p.border);
     });
 }
 
@@ -2603,48 +2836,37 @@ fn draw_nav_icon(
     center: egui::Pos2,
     color: egui::Color32,
 ) {
-    let stroke = egui::Stroke::new(1.7_f32, color);
+    let stroke = egui::Stroke::new(1.8_f32, color);
     match icon {
         NavIcon::Home => {
             let roof = vec![
-                center + egui::vec2(-7.0, -0.5),
-                center + egui::vec2(0.0, -6.8),
-                center + egui::vec2(7.0, -0.5),
+                center + egui::vec2(-7.2, -0.4),
+                center + egui::vec2(0.0, -6.9),
+                center + egui::vec2(7.2, -0.4),
             ];
             painter.add(egui::Shape::line(roof, stroke));
             let walls = vec![
-                center + egui::vec2(-5.0, -1.8),
-                center + egui::vec2(-5.0, 6.5),
-                center + egui::vec2(5.0, 6.5),
-                center + egui::vec2(5.0, -1.8),
+                center + egui::vec2(-5.2, -1.8),
+                center + egui::vec2(-5.2, 6.6),
+                center + egui::vec2(5.2, 6.6),
+                center + egui::vec2(5.2, -1.8),
             ];
             painter.add(egui::Shape::line(walls, stroke));
-            painter.line_segment(
-                [
-                    center + egui::vec2(-1.8, 6.5),
-                    center + egui::vec2(-1.8, 1.6),
-                ],
-                stroke,
-            );
-            painter.line_segment(
-                [
-                    center + egui::vec2(1.8, 6.5),
-                    center + egui::vec2(1.8, 1.6),
-                ],
-                stroke,
-            );
-            painter.line_segment(
-                [
-                    center + egui::vec2(-1.8, 1.6),
-                    center + egui::vec2(1.8, 1.6),
-                ],
-                stroke,
-            );
+            let door = vec![
+                center + egui::vec2(-1.9, 6.6),
+                center + egui::vec2(-1.9, 1.7),
+                center + egui::vec2(1.9, 1.7),
+                center + egui::vec2(1.9, 6.6),
+            ];
+            painter.add(egui::Shape::line(door, stroke));
         }
         NavIcon::Features => {
-            for (x, y) in [(-5.5, -5.5), (5.5, -5.5), (-5.5, 5.5), (5.5, 5.5)] {
+            for (x, y) in [(-5.7, -5.7), (5.7, -5.7), (-5.7, 5.7), (5.7, 5.7)] {
                 painter.rect_stroke(
-                    egui::Rect::from_center_size(center + egui::vec2(x, y), egui::vec2(7.2, 7.2)),
+                    egui::Rect::from_center_size(
+                        center + egui::vec2(x, y),
+                        egui::vec2(7.4, 7.4),
+                    ),
                     egui::CornerRadius::same(2),
                     stroke,
                     egui::StrokeKind::Inside,
@@ -2652,41 +2874,59 @@ fn draw_nav_icon(
             }
         }
         NavIcon::Updates => {
+            // Circular refresh arrow: one continuous 295-degree arc with a
+            // joined corner arrowhead at the top-right (same geometry as the
+            // web preview icon) so the arrowhead never floats off the arc.
+            let radius = 7.1_f32;
             let mut pts = Vec::new();
-            for i in 0..=26 {
-                let t = -1.1 + (i as f32 / 26.0) * 5.2;
-                pts.push(center + egui::vec2(t.cos() * 7.0, t.sin() * 7.0));
+            let start = 0.35_f32;
+            let sweep = 5.15_f32;
+            for i in 0..=40 {
+                let a = start + sweep * (i as f32 / 40.0);
+                pts.push(center + egui::vec2(a.cos() * radius, a.sin() * radius));
             }
+            let arc_end = *pts.last().unwrap_or(&center);
+            let corner = center + egui::vec2(8.0, -1.7);
             painter.add(egui::Shape::line(pts, stroke));
-            let tip = center + egui::vec2(6.9, -1.2);
-            painter.line_segment([tip, tip + egui::vec2(0.2, -4.2)], stroke);
-            painter.line_segment([tip, tip + egui::vec2(4.1, 0.2)], stroke);
+            painter.line_segment([arc_end, corner], stroke);
+            painter.line_segment([center + egui::vec2(8.0, -6.1), corner], stroke);
+            painter.line_segment([corner, center + egui::vec2(3.7, -1.7)], stroke);
         }
         NavIcon::Recommendations => {
             let mut pts = Vec::new();
             for i in 0..10 {
-                let angle = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
-                let r = if i % 2 == 0 { 7.3 } else { 3.3 };
+                let angle = -std::f32::consts::FRAC_PI_2
+                    + i as f32 * std::f32::consts::PI / 5.0;
+                let r = if i % 2 == 0 { 7.4 } else { 3.4 };
                 pts.push(center + egui::vec2(angle.cos() * r, angle.sin() * r));
             }
             pts.push(pts[0]);
             painter.add(egui::Shape::line(pts, stroke));
         }
         NavIcon::Settings => {
-            painter.circle_stroke(center, 6.2, stroke);
-            painter.circle_stroke(center, 2.5, egui::Stroke::new(1.5_f32, color));
+            // Clean 8-tooth cog outline with a center hole. Drawing it as one
+            // closed polygon avoids the double-ring look of separate spokes.
+            let mut pts = Vec::new();
+            let tooth_half = 0.18_f32;
+            let valley_half = std::f32::consts::PI / 8.0;
             for i in 0..8 {
-                let a = i as f32 * std::f32::consts::PI / 4.0;
-                let dir = egui::vec2(a.cos(), a.sin());
-                painter.line_segment(
-                    [center + dir * 6.2, center + dir * 8.0],
-                    egui::Stroke::new(1.6_f32, color),
-                );
+                let base = i as f32 * std::f32::consts::PI / 4.0;
+                for (delta, r) in [
+                    (-valley_half, 6.1),
+                    (-tooth_half, 8.0),
+                    (tooth_half, 8.0),
+                    (valley_half, 6.1),
+                ] {
+                    let a = base + delta;
+                    pts.push(center + egui::vec2(a.cos() * r, a.sin() * r));
+                }
             }
+            pts.push(pts[0]);
+            painter.add(egui::Shape::line(pts, stroke));
+            painter.circle_stroke(center, 2.5, egui::Stroke::new(1.7_f32, color));
         }
     }
 }
-
 fn nav_item(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -2694,7 +2934,7 @@ fn nav_item(
     icon: NavIcon,
     label: &str,
 ) -> egui::Response {
-    let height = 40.0;
+    let height = 42.0;
     let width = ui.available_width();
     let (rect, resp) =
         ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
@@ -2703,8 +2943,8 @@ fn nav_item(
     if selected {
         painter.rect_filled(rect, egui::CornerRadius::same(11), p.accent_soft);
         let bar = egui::Rect::from_min_size(
-            rect.min + egui::vec2(0.0, 10.0),
-            egui::vec2(3.0, height - 20.0),
+            rect.min + egui::vec2(0.0, 11.0),
+            egui::vec2(3.0, height - 22.0),
         );
         painter.rect_filled(bar, egui::CornerRadius::same(2), p.accent);
     } else if hovered {
@@ -2712,18 +2952,15 @@ fn nav_item(
     }
     let color = if selected { p.accent } else { p.text };
     let icon_color = if selected { p.accent } else { p.muted };
-    let icon_center = egui::pos2(rect.min.x + 21.0, rect.center().y);
+    let icon_center = egui::pos2(rect.min.x + 22.0, rect.center().y);
     draw_nav_icon(painter, icon, icon_center, icon_color);
-    let font = if selected {
-        display_font(14.0)
-    } else {
-        egui::FontId::new(14.0, egui::FontFamily::Proportional)
-    };
+    // Keep the exact same semibold font in both states. Changing the font on
+    // selection made the label and icon row look like it shifted sideways.
     painter.text(
-        egui::pos2(rect.min.x + 38.0, rect.center().y),
+        egui::pos2(rect.min.x + 40.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         label,
-        font,
+        display_font(14.0),
         color,
     );
     if hovered {
@@ -2748,7 +2985,7 @@ fn caption_button(
     hover_fg: egui::Color32,
 ) -> egui::Response {
     let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(46.0, 48.0), egui::Sense::click());
+        ui.allocate_exact_size(egui::vec2(46.0, 50.0), egui::Sense::click());
     let hovered = resp.hovered();
     let fg = if hovered { hover_fg } else { p.muted };
     let painter = ui.painter();
@@ -2857,7 +3094,7 @@ fn theme_choice(
     desc: &str,
     preview: ThemePreview,
 ) -> egui::Response {
-    let height = 112.0;
+    let height = 120.0;
     let (rect, resp) =
         ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
     let hovered = resp.hovered();
@@ -2898,7 +3135,7 @@ fn theme_choice(
     };
     let preview_rect = egui::Rect::from_min_size(
         rect.min + egui::vec2(10.0, 10.0),
-        egui::vec2(rect.width() - 20.0, 48.0),
+        egui::vec2(rect.width() - 20.0, 54.0),
     );
     painter.rect(
         preview_rect,
@@ -2979,7 +3216,7 @@ fn theme_choice(
         );
     }
 
-    let meta_y = preview_rect.max.y + 10.0;
+    let meta_y = preview_rect.max.y + 12.0;
     painter.text(
         egui::pos2(rect.min.x + 12.0, meta_y + 8.0),
         egui::Align2::LEFT_CENTER,
@@ -2988,10 +3225,10 @@ fn theme_choice(
         p.text,
     );
     painter.text(
-        egui::pos2(rect.min.x + 12.0, meta_y + 25.0),
+        egui::pos2(rect.min.x + 12.0, meta_y + 26.0),
         egui::Align2::LEFT_CENTER,
         desc,
-        egui::FontId::new(12.0, egui::FontFamily::Proportional),
+        egui::FontId::new(13.0, egui::FontFamily::Proportional),
         p.muted,
     );
     let check_center = egui::pos2(rect.max.x - 18.0, meta_y + 8.0);
@@ -3030,10 +3267,10 @@ fn toggle_row(
     desc: &str,
 ) -> egui::Response {
     let width = ui.available_width();
-    let pad_x = 14.0;
+    let pad_x = 16.0;
     let switch_w = 42.0;
     let switch_h = 24.0;
-    let text_w = (width - pad_x * 2.0 - switch_w - 16.0).max(140.0);
+    let text_w = (width - pad_x * 2.0 - switch_w - 20.0).max(140.0);
     let title_galley = ui
         .painter()
         .layout_no_wrap(title.to_string(), display_font(14.0), p.text);
@@ -3045,7 +3282,7 @@ fn toggle_row(
     );
     let title_h = title_galley.size().y;
     let desc_h = desc_galley.size().y;
-    let height = (12.0 + title_h + 3.0 + desc_h + 12.0).max(60.0);
+    let height = (16.0 + title_h + 4.0 + desc_h + 16.0).max(68.0);
     let sense = if enabled {
         egui::Sense::click()
     } else {
@@ -3064,14 +3301,14 @@ fn toggle_row(
         egui::StrokeKind::Inside,
     );
     let text_left = rect.min.x + pad_x;
-    let ty = rect.min.y + (height - (title_h + 3.0 + desc_h)) * 0.5;
+    let ty = rect.min.y + (height - (title_h + 4.0 + desc_h)) * 0.5;
     painter.galley(
         egui::pos2(text_left, ty),
         title_galley,
         if enabled { p.text } else { p.muted },
     );
     painter.galley(
-        egui::pos2(text_left, ty + title_h + 3.0),
+        egui::pos2(text_left, ty + title_h + 4.0),
         desc_galley,
         p.muted,
     );
@@ -3117,7 +3354,7 @@ fn choice_row(
     desc: &str,
 ) -> egui::Response {
     let width = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 62.0), egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 68.0), egui::Sense::click());
     let hovered = resp.hovered();
     let fill = if selected {
         p.accent_soft
@@ -3138,27 +3375,27 @@ fn choice_row(
         stroke,
         egui::StrokeKind::Inside,
     );
-    let center = egui::pos2(rect.min.x + 21.0, rect.center().y);
+    let center = egui::pos2(rect.min.x + 22.0, rect.center().y);
     painter.circle_stroke(
         center,
-        8.0,
+        8.5,
         egui::Stroke::new(
             1.5_f32,
             if selected { p.accent } else { p.border_strong },
         ),
     );
     if selected {
-        painter.circle_filled(center, 4.2, p.accent);
+        painter.circle_filled(center, 4.4, p.accent);
     }
     painter.text(
-        egui::pos2(rect.min.x + 40.0, rect.center().y - 10.0),
+        egui::pos2(rect.min.x + 42.0, rect.center().y - 10.5),
         egui::Align2::LEFT_CENTER,
         title,
         display_font(14.0),
         p.text,
     );
     painter.text(
-        egui::pos2(rect.min.x + 40.0, rect.center().y + 9.5),
+        egui::pos2(rect.min.x + 42.0, rect.center().y + 10.5),
         egui::Align2::LEFT_CENTER,
         desc,
         egui::FontId::new(13.0, egui::FontFamily::Proportional),
@@ -3268,10 +3505,10 @@ impl eframe::App for GuiApp {
                         egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
                     )
                     .show(ui, |ui| {
-                        ui.add_space(24.0);
+                        ui.add_space(26.0);
                         let avail = ui.available_width().max(1.0);
-                        let content_w = (avail - 64.0).clamp(320.0, 980.0);
-                        let pad = ((avail - content_w) * 0.5).max(24.0);
+                        let content_w = ((avail - 64.0).clamp(320.0, 960.0)).floor();
+                        let pad = ((avail - content_w) * 0.5).floor().max(24.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
                             ui.add_space(pad);
@@ -3298,22 +3535,29 @@ impl eframe::App for GuiApp {
                                     }
                                     Tab::Settings => self.draw_settings(ui, &p, &mut actions),
                                 }
-                                ui.add_space(10.0);
+                                ui.add_space(12.0);
                             });
                         });
-                        ui.add_space(16.0);
+                        ui.add_space(18.0);
                     });
             });
 
-        // Thin border around the borderless window so it stays visible on both themes.
+        // Rounded border around the floating window. Maximized windows use
+        // square corners to match the work area.
+        self.update_window_shape(ctx);
         let screen = ctx.screen_rect();
         let painter = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Foreground,
             egui::Id::new("mu_window_border"),
         ));
+        let border_radius = if self.maximized_rect.is_some() {
+            0
+        } else {
+            WINDOW_CORNER_RADIUS.round() as u8
+        };
         painter.rect_stroke(
             screen.shrink(0.5),
-            egui::CornerRadius::ZERO,
+            egui::CornerRadius::same(border_radius),
             egui::Stroke::new(1.0_f32, p.border_strong),
             egui::StrokeKind::Inside,
         );
@@ -3348,10 +3592,15 @@ mod tests {
         configure_egui(&ctx);
         let style = ctx.style_of(egui::Theme::Dark);
         assert!(style.spacing.scroll.floating);
+        assert_eq!(style.spacing.scroll.floating_width, SCROLLBAR_COLLAPSED_WIDTH);
+        assert_eq!(style.spacing.scroll.bar_width, SCROLLBAR_EXPANDED_WIDTH);
         assert!(
             style.spacing.scroll.bar_width > style.spacing.scroll.floating_width,
             "scrollbar should widen on hover"
         );
+        assert_eq!(SCROLLBAR_COLLAPSED_WIDTH, 3.0);
+        assert_eq!(SCROLLBAR_EXPANDED_WIDTH, 9.0);
+        assert!(LINE_SCROLL_SPEED > 40.0 && LINE_SCROLL_SPEED < 60.0);
         assert!(style.spacing.scroll.dormant_handle_opacity > 0.0);
         for font in style.text_styles.values() {
             assert_eq!(
@@ -3361,6 +3610,28 @@ mod tests {
                 font.size
             );
         }
+    }
+
+    #[test]
+    fn recommendation_actions_refresh_forms() {
+        let auto = Action::AutoSaveRecommendations {
+            enabled: true,
+            days: 45,
+            never: vec!["auto-level".to_string()],
+        };
+        assert!(auto.refreshes_forms());
+        assert!(Action::DisableRecommendations.refreshes_forms());
+        assert!(!Action::CheckUpdates.refreshes_forms());
+    }
+
+    #[test]
+    fn headings_use_the_dedicated_bold_family() {
+        assert_eq!(
+            heading_font(28.0).family,
+            egui::FontFamily::Name("mu-heading".into())
+        );
+        assert_eq!(heading_font(28.0).size, 28.0);
+        assert_eq!(WINDOW_CORNER_RADIUS, 12.0);
     }
 
     #[test]

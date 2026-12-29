@@ -1,6 +1,6 @@
 [package]
 name = "microphone-utilities"
-version = "0.9.3"
+version = "0.9.4"
 edition = "2021"
 description = "Microphone Utilities: background voice isolation, auto-leveling, and stereo presence."
 license = "GPL-3.0-or-later"
@@ -38,7 +38,7 @@ image = { version = "0.25", default-features = false, features = ["png"], option
 [target.'cfg(windows)'.dependencies]
 # Used only by the `--daemon` detach path to launch with an explicit inherited
 # handle list (so the child never holds the caller's stdout/stderr pipes open).
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 # Native Rust GUI (egui/eframe) for the settings/updates/features window.
 eframe = { version = "0.31", optional = true, default-features = false, features = ["glow", "default_fonts"] }
 

@@ -1,19 +1,22 @@
 /*
- * Test-only visual prototype for the native Microphone Utilities GUI.
- * This file is NOT shipped in the app or installers. It exists so the layout,
- * colors, typography, themes, scrollbar hover and Settings interactions can be
- * reviewed and screenshot-tested in a browser.
+ * Test-only visual prototype for the native Microphone Utilities GUI (v0.9.4).
+ * This file is NOT shipped in the app or installers. It mirrors the native
+ * layout, colors, typography, themes, icons, scrollbar, tooltips, Settings,
+ * Updates, Features, and Recommendations behavior for browser tests.
  */
 
 const ICONS = {
   home: '<svg viewBox="0 0 24 24"><path d="M3.5 10.5 12 3.8l8.5 6.7"/><path d="M5.5 9.6V20h13V9.6"/><path d="M9.8 20v-5.6h4.4V20"/></svg>',
   features: '<svg viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="7" rx="1.7"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.7"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.7"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.7"/></svg>',
-  updates: '<svg viewBox="0 0 24 24"><path d="M20 11.5A8 8 0 1 0 18 17"/><path d="M20 5.5v6h-6"/></svg>',
+  updates: '<svg viewBox="0 0 24 24"><g transform="translate(-1 -0.5) scale(0.95)"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></g></svg>',
   recommendations: '<svg viewBox="0 0 24 24"><path d="m12 3.6 2.4 5.1 5.6.8-4 3.9.9 5.5-4.9-2.6-4.9 2.6.9-5.5-4-3.9 5.6-.8L12 3.6Z"/></svg>',
-  settings: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.1"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.9 2.9l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.6V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.9-2.9l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.6-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.6-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.9-2.9l.1.1a1.7 1.7 0 0 0 1.9.3h.1a1.7 1.7 0 0 0 1-1.6V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.6 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.9 2.9l-.1.1a1.7 1.7 0 0 0-.3 1.9v.1a1.7 1.7 0 0 0 1.6 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg>',
+  settings: '<svg viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>',
   check: '<svg viewBox="0 0 12 12"><path d="m2 6.2 2.6 2.6L10 3.4"/></svg>',
   chevron: '<svg viewBox="0 0 14 14"><path d="m3.5 5.2 3.5 3.6 3.5-3.6"/></svg>',
 };
+
+const TIP_TEXT =
+  'Pick a virtual audio cable input (for example VB-CABLE) as the output so apps can use the cleaned microphone.';
 
 const TABS = [
   { id: 'home', label: 'Home', icon: 'home', group: 'workspace' },
@@ -24,15 +27,15 @@ const TABS = [
 ];
 
 const FEATURES = [
-  { id: 'voice-isolation', name: 'Voice isolation', desc: 'Learned voice profile, adaptive noise gate, and transient protection for cleaner speech.', installed: true, core: true, age: 'used 2 minutes ago' },
-  { id: 'auto-level', name: 'Auto-level', desc: 'Keeps your speaking volume steady with a smooth automatic gain control.', installed: true, core: false, age: 'used 2 hours ago' },
-  { id: 'stereo-presence', name: 'Stereo presence', desc: 'Adds gentle width and clarity so the cleaned mic sounds natural, not flat.', installed: true, core: false, age: 'used yesterday' },
-  { id: 'calibration', name: 'Guided calibration', desc: 'Walks through microphone placement, gain, and a short voice check.', installed: false, core: false, age: '' },
-  { id: 'ipc-control', name: 'Live IPC control', desc: 'Local control channel for live status, Start/Stop, and quick toggle commands.', installed: true, core: false, age: 'used 5 minutes ago' },
-  { id: 'offline-processing', name: 'Offline WAV processing', desc: 'Clean existing recordings or a whole folder of WAV files in one pass.', installed: true, core: false, age: 'used 12 days ago' },
-  { id: 'tray-ui', name: 'System tray controls', desc: 'A lightweight tray helper for Open, Start/Stop, Bypass, and quick gain changes.', installed: true, core: false, age: 'used 3 minutes ago' },
-  { id: 'autostart', name: 'Logon auto-start', desc: 'Starts the background processor quietly when you sign in to Windows.', installed: true, core: false, age: 'used 3 days ago' },
-  { id: 'auto-update', name: 'Automatic updates', desc: 'Checks GitHub Releases, verifies the SHA-256 checksum, and stages new versions.', installed: true, core: false, age: 'used 3 minutes ago' },
+  { id: 'voice-isolation', name: 'Voice isolation', desc: 'Learned voice profile, adaptive noise gate, and transient protection for cleaner speech.', installed: true, core: true, age: 'used 2 minutes ago', unusedDays: 0 },
+  { id: 'auto-level', name: 'Auto-level', desc: 'Keeps your speaking volume steady with a smooth automatic gain control.', installed: true, core: false, age: 'used 2 hours ago', unusedDays: 0 },
+  { id: 'stereo-presence', name: 'Stereo presence', desc: 'Adds gentle width and clarity so the cleaned mic sounds natural, not flat.', installed: true, core: false, age: 'used yesterday', unusedDays: 1 },
+  { id: 'calibration', name: 'Guided calibration', desc: 'Walks through microphone placement, gain, and a short voice check.', installed: true, core: false, age: 'used 61 days ago', unusedDays: 61 },
+  { id: 'ipc-control', name: 'Live IPC control', desc: 'Local control channel for live status, Start/Stop, and quick toggle commands.', installed: true, core: false, age: 'used 5 minutes ago', unusedDays: 0 },
+  { id: 'offline-processing', name: 'Offline WAV processing', desc: 'Clean existing recordings or a whole folder of WAV files in one pass.', installed: true, core: false, age: 'used 43 days ago', unusedDays: 43 },
+  { id: 'tray-ui', name: 'System tray controls', desc: 'A lightweight tray helper for Open, Start/Stop, Bypass, and quick gain changes.', installed: true, core: false, age: 'used 3 minutes ago', unusedDays: 0 },
+  { id: 'autostart', name: 'Logon auto-start', desc: 'Starts the background processor quietly when you sign in to Windows.', installed: true, core: false, age: 'used 3 days ago', unusedDays: 3 },
+  { id: 'auto-update', name: 'Automatic updates', desc: 'Checks GitHub Releases, verifies the SHA-256 checksum, and stages new versions.', installed: true, core: false, age: 'used 3 minutes ago', unusedDays: 0 },
 ];
 
 const state = {
@@ -43,9 +46,20 @@ const state = {
   bypass: false,
   autoLevel: true,
   presence: true,
+  gain: 0.0,
+  isolation: 0.55,
+  presenceStrength: 0.70,
   closeToTray: true,
   startup: 'off',
   enroll: false,
+  autoUpdate: true,
+  updateMode: 'next-launch',
+  updateMessage: 'You are running v0.9.4, the latest release.',
+  recEnabled: true,
+  recDays: 30,
+  recNever: {},
+  recSaved: false,
+  toast: '',
   features: FEATURES.map((f) => ({ ...f })),
 };
 
@@ -57,7 +71,10 @@ if (params.get('theme')) {
 }
 if (params.get('running') === '1') state.running = true;
 if (params.get('startup')) state.startup = params.get('startup');
-applyTheme();
+
+function esc(text) {
+  return String(text).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
 
 function applyTheme() {
   document.documentElement.dataset.theme = state.theme;
@@ -65,6 +82,24 @@ function applyTheme() {
 
 function icon(name) {
   return ICONS[name] || '';
+}
+
+function setToast(message) {
+  state.toast = message;
+}
+
+function recomputeRecommendations() {
+  const enabled = state.recEnabled;
+  return state.features
+    .filter(
+      (f) =>
+        enabled &&
+        f.installed &&
+        !f.core &&
+        (f.unusedDays || 0) >= state.recDays &&
+        !state.recNever[f.id]
+    )
+    .sort((a, b) => (b.unusedDays || 0) - (a.unusedDays || 0));
 }
 
 function renderNav() {
@@ -83,8 +118,10 @@ function renderNav() {
   document.querySelectorAll('[data-tab]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.tab = btn.dataset.tab;
+      state.toast = '';
       render();
       document.getElementById('scroll-area').scrollTop = 0;
+      updateScrollbar();
     });
   });
 }
@@ -142,7 +179,7 @@ function statusCard() {
           <button class="btn secondary" type="button" data-action="stop" ${running ? '' : 'disabled'}>Stop</button>
         </div>
       </div>
-      ${running ? '' : '<div class="tip" style="margin-top: 12px">You can minimize or close this window to the tray at any time. The processor keeps running in the background.</div>'}
+      ${running ? '<div class="tip" style="margin-top: 14px">You can minimize or close this window to the tray at any time. The processor keeps running in the background.</div>' : ''}
       ${stats}
     </div>`;
 }
@@ -175,26 +212,33 @@ function renderHome() {
           ${icon('chevron')}
         </div>
       </div>
-      <div class="inline-actions" style="margin-top: 10px">
+      <div class="tip-row">
         <button class="btn secondary small" type="button" data-action="refresh">Refresh device list</button>
-        <span class="tip">Tip: pick a virtual audio cable input (for example VB-CABLE) as the output so apps can use the cleaned microphone.</span>
+        <span class="tip-bubble" tabindex="0" role="note" aria-label="Tip: ${esc(TIP_TEXT)}">
+          <span class="info-dot" aria-hidden="true">i</span><span>Tip</span>
+          <span class="tip-pop" role="tooltip">${TIP_TEXT}</span>
+        </span>
       </div>
       <div class="divider"></div>
-      <div class="slider-row">
-        <span class="slider-label">Voice gain</span>
-        <input class="num-box" type="text" value="0.0 dB" aria-label="Voice gain" />
-        <span class="slider-label" style="width: auto; flex-basis: auto; margin-left: 10px">Isolation</span>
-        <input class="range" type="range" min="0" max="100" value="55" aria-label="Isolation" />
-        <input class="num-box" type="text" value="0.55" aria-label="Isolation value" />
+      <div class="control-row gain-row">
+        <span class="control-label">Voice gain</span>
+        <input class="num-box compact" type="text" data-gain value="${state.gain.toFixed(1)} dB" aria-label="Voice gain" />
       </div>
-      <div class="slider-row" style="margin-bottom: 13px">
-        <span class="slider-label">Presence strength</span>
-        <input class="range" type="range" min="0" max="100" value="70" aria-label="Presence strength" />
-        <input class="num-box" type="text" value="0.70" aria-label="Presence value" />
-        <label class="check"><input type="checkbox" checked /> Auto-level (AGC)</label>
-        <label class="check"><input type="checkbox" checked /> Stereo presence</label>
+      <div class="control-row">
+        <span class="control-label">Isolation</span>
+        <input class="range" type="range" min="0" max="100" value="${Math.round(state.isolation * 100)}" data-range="isolation" aria-label="Isolation" />
+        <input class="num-box" type="text" value="${state.isolation.toFixed(2)}" data-value-for="isolation" readonly aria-label="Isolation value" />
       </div>
-      <div class="inline-actions" style="margin-top: 14px">
+      <div class="control-row">
+        <span class="control-label">Presence strength</span>
+        <input class="range" type="range" min="0" max="100" value="${Math.round(state.presenceStrength * 100)}" data-range="presenceStrength" aria-label="Presence strength" />
+        <input class="num-box" type="text" value="${state.presenceStrength.toFixed(2)}" data-value-for="presenceStrength" readonly aria-label="Presence value" />
+      </div>
+      <div class="check-row">
+        <label class="check"><input type="checkbox" data-check="autoLevel" ${state.autoLevel ? 'checked' : ''} /> Auto-level (AGC)</label>
+        <label class="check"><input type="checkbox" data-check="presence" ${state.presence ? 'checked' : ''} /> Stereo presence</label>
+      </div>
+      <div class="inline-actions" style="margin-top: 0">
         <button class="btn primary" type="button" data-action="save">Save and apply</button>
       </div>
     </div>
@@ -203,29 +247,33 @@ function renderHome() {
       ${
         state.enroll
           ? `
-        <div class="card-title" style="font-size: 14.5px">Recording your voice... keep talking normally.</div>
+        <div class="card-title">Recording your voice... keep talking normally.</div>
         <div class="progress"><span></span></div>
         <div class="tip">About 12 seconds remaining.</div>`
           : `
-        <div class="inline-actions" style="margin-top: 0">
+        <div class="stack-actions">
           <span class="field-label" style="width: auto; flex-basis: auto">Sample length</span>
-          <input class="num-box" type="text" value="20 s" aria-label="Sample length" />
+          <input class="num-box compact" type="text" value="20 s" aria-label="Sample length" readonly />
           <button class="btn primary" type="button" data-action="enroll" ${state.running ? 'disabled' : ''}>Enroll my voice</button>
-          <span class="tip">${state.running ? 'Stop the processor before enrolling.' : 'Speak naturally for the chosen time. This builds your pitch and voice profile for better isolation.'}</span>
-        </div>`
+        </div>
+        <div class="tip" style="margin-top: 10px">${
+          state.running
+            ? 'Stop the processor before enrolling.'
+            : 'Speak naturally for the chosen time. This builds your pitch and voice profile for better isolation.'
+        }</div>`
       }
       <div class="divider"></div>
       <div>
         <span class="pill-note ${state.enroll ? 'info' : 'ok'}">${state.enroll ? 'Listening...' : 'Voice profile is trained.'}</span>
       </div>
-      <div class="tip mono" style="margin-top: 9px">Schema v2 · 64 bands · checksum valid · pitch 118–236 Hz<br />Voice profile: profile.toml</div>
+      <div class="tip mono" style="margin-top: 10px">Schema v2 · 64 bands · checksum valid · pitch 118–236 Hz<br />Voice profile: profile.toml</div>
     </div>`;
 }
 
 function themePreview(kind) {
   const colors = {
-    light: { bg: '#f5f6fa', panel: '#ffffff', border: '#e5e8f0', accent: '#4f46e5', line: '#d3d9e6' },
-    dark: { bg: '#0b0e15', panel: '#151a26', border: '#232a3a', accent: '#7c83ff', line: '#313a4f' },
+    light: { bg: '#f5f6fa', panel: '#ffffff', border: '#e2e6ef', accent: '#4f46e5', line: '#cbd5e1' },
+    dark: { bg: '#0b0e15', panel: '#151a26', border: '#283044', accent: '#8b93ff', line: '#3a455e' },
   };
   const c = colors[kind];
   return `
@@ -309,7 +357,7 @@ function renderSettings() {
     </div>
     <div class="card">
       <div class="card-title">About</div>
-      <div class="card-sub">Microphone Utilities v0.9.3. Background voice isolation, auto-leveling, and stereo presence.</div>
+      <div class="card-sub">Microphone Utilities v0.9.4. Background voice isolation, auto-leveling, and stereo presence.</div>
       <div class="about-folder mono">Profile and settings folder: C:\\Users\\you\\AppData\\Roaming\\Microphone Utilities\\Microphone Utilities\\config</div>
     </div>
     <div class="footer-space"></div>`;
@@ -317,23 +365,24 @@ function renderSettings() {
 
 function renderFeatures() {
   return `
-    ${pageHead('Features', 'Install only the modules you need. Core voice isolation is always on.')}
+    ${pageHead('Features', 'Install or uninstall feature modules. The running processor picks up changes within about a second.')}
     ${state.features
       .map((f) => {
         const badges = [
-          f.core ? '<span class="badge">core</span>' : '',
-          f.installed ? '<span class="badge success">installed</span>' : '',
+          f.core ? '<span class="badge">Core</span>' : '',
+          f.installed ? '<span class="badge success">Installed</span>' : '',
+          !f.installed ? '<span class="badge">Not installed</span>' : '',
         ].join('');
         return `
         <div class="card feature-card">
           <div class="feature-head">
             <span class="feature-name">${f.name}</span>
-            <span class="feature-id">${f.id}</span>
+            <span class="feature-id">(${f.id})</span>
             ${badges}
           </div>
           <div class="feature-desc">${f.desc}</div>
           <div class="feature-foot">
-            <span class="feature-age">${f.installed ? `Last used ${f.age}.` : 'Not installed.'}</span>
+            <span class="feature-age">${f.installed ? `${f.age}.` : 'Not installed.'}</span>
             <button class="btn ${f.installed ? 'secondary' : 'primary'} small" type="button" data-feature="${f.id}">
               ${f.installed ? 'Uninstall' : 'Install'}
             </button>
@@ -348,26 +397,32 @@ function renderUpdates() {
     ${pageHead('Updates', 'Keep Microphone Utilities up to date from GitHub Releases.')}
     <div class="card">
       <div class="card-title">Update status</div>
-      <div class="card-sub" style="margin-top: 8px">You are running v0.9.3, the latest release.</div>
-      <div class="tip" style="margin-top: 5px">Last checked: 3 minutes ago.</div>
-      <div class="inline-actions" style="margin-top: 14px">
+      <div class="card-sub">${state.updateMessage}</div>
+      <div class="tip" style="margin-top: 6px">Last checked: 3 minutes ago.</div>
+      <div class="inline-actions">
         <button class="btn primary" type="button" data-action="check">Check for updates</button>
       </div>
     </div>
     <div class="section-title">Update preferences</div>
     <div class="card">
-      <label class="check"><input type="checkbox" checked /> Check for updates automatically</label>
-      <div class="tip" style="margin-top: 12px; font-weight: 500; color: var(--text)">When to install an update:</div>
+      <div class="switch-row" id="update-switch" role="switch" tabindex="0" aria-checked="${state.autoUpdate}">
+        <div class="switch-text">
+          <strong>Check for updates automatically</strong>
+          <span>Look at GitHub Releases for new versions while the app is open.</span>
+        </div>
+        <span class="switch ${state.autoUpdate ? 'on' : ''}"></span>
+      </div>
+      <div class="tip" style="margin-top: 16px; font-weight: 600; color: var(--text)">When to install an update:</div>
       <div class="choice-list">
         ${[
-          ['next-launch', 'On next launch', 'Stages the update, then installs and restarts the next time you open the app.'],
           ['immediate', 'Immediately', 'Stops the processor, installs the update, and restarts right away.'],
-          ['on-exit', 'On exit', 'Installs the update when you quit, without reopening the app.'],
           ['background', 'In the background', 'Installs and restarts while you are not using the app.'],
+          ['on-exit', 'On exit', 'Installs the update when you quit, without reopening the app.'],
+          ['next-launch', 'On next launch', 'Stages the update, then installs and restarts the next time you open the app.'],
         ]
           .map(
-            ([id, title, desc], i) => `
-          <button class="choice-card ${i === 0 ? 'selected' : ''}" type="button" data-mode="${id}">
+            ([id, title, desc]) => `
+          <button class="choice-card ${state.updateMode === id ? 'selected' : ''}" type="button" data-mode="${id}">
             <span class="radio-dot"></span>
             <span>
               <span class="choice-title">${title}</span>
@@ -381,21 +436,59 @@ function renderUpdates() {
 }
 
 function renderRecommendations() {
+  const recs = recomputeRecommendations();
+  const neverCandidates = state.features.filter((f) => f.installed && !f.core);
+  const recCards = recs
+    .map(
+      (f) => `
+      <div class="card">
+        <div class="card-title">Uninstall unused feature: ${f.name}?</div>
+        <div class="card-sub">Not used for ${f.unusedDays} days.</div>
+        <div class="inline-actions">
+          <button class="btn secondary" type="button" data-feature="${f.id}">Uninstall</button>
+        </div>
+      </div>`
+    )
+    .join('');
+
   return `
     ${pageHead('Uninstall recommendations', 'Uninstalling removes a feature module and turns off its related settings.')}
-    <div class="notice info">Recommendations are based on features you have not used recently. You can turn them off at any time.</div>
+    ${
+      state.recEnabled
+        ? recCards || '<div class="notice info">No unused feature modules right now. Recommendations appear when an installed feature has not been used for the selected number of days.</div>'
+        : '<div class="notice warn">Recommendations are turned off. Turn them back on below to see unused feature modules.</div>'
+    }
     <div class="card">
-      <div class="card-title" style="font-size: 15px">Offline WAV processing</div>
-      <div class="card-sub">Not used for 12 days.</div>
-      <div class="inline-actions" style="margin-top: 12px">
-        <button class="btn secondary" type="button" data-feature="offline-processing">Uninstall</button>
+      <div class="card-title">Recommendation settings</div>
+      <div class="card-sub">Choose when the app suggests removing unused modules.
+        <span class="saved-note ${state.recSaved ? 'saved' : ''}">${state.recSaved ? 'Saved' : 'Auto-save on'}</span>
       </div>
-    </div>
-    <div class="card">
-      <div class="card-title" style="font-size: 15px">Guided calibration</div>
-      <div class="card-sub">Not used for 43 days.</div>
-      <div class="inline-actions" style="margin-top: 12px">
-        <button class="btn secondary" type="button" data-feature="calibration">Uninstall</button>
+      <div class="switch-row ${state.recEnabled ? '' : ''}" id="rec-switch" role="switch" tabindex="0" aria-checked="${state.recEnabled}">
+        <div class="switch-text">
+          <strong>Recommend uninstalling unused features</strong>
+          <span>Suggest feature modules that were not used for a long time.</span>
+        </div>
+        <span class="switch ${state.recEnabled ? 'on' : ''}"></span>
+      </div>
+      <div class="days-row">
+        <span class="control-label">Unused after</span>
+        <input class="num-box compact" type="number" min="1" max="3650" value="${state.recDays}" data-rec-days aria-label="Days without use" />
+        <span class="tip" style="margin-top: 0">days without use</span>
+      </div>
+      <div class="divider"></div>
+      <div class="tip" style="margin-top: 0; font-weight: 600; color: var(--text)">Never recommend uninstalling:</div>
+      <div class="never-list">
+        ${neverCandidates
+          .map(
+            (f) => `
+          <label class="check ${state.recEnabled ? '' : 'disabled'}">
+            <input type="checkbox" data-never="${f.id}" ${state.recNever[f.id] ? 'checked' : ''} ${state.recEnabled ? '' : 'disabled'} /> ${f.name}
+          </label>`
+          )
+          .join('')}
+      </div>
+      <div class="inline-actions">
+        <button class="btn secondary" type="button" data-action="rec-off" ${state.recEnabled ? '' : 'disabled'}>Turn off recommendations</button>
       </div>
     </div>`;
 }
@@ -415,35 +508,75 @@ function render() {
     recommendations: renderRecommendations,
     settings: renderSettings,
   };
-  page.innerHTML = (views[state.tab] || renderHome)();
+  const toast = state.toast
+    ? `<div class="toast" role="status"><span>${esc(state.toast)}</span><button type="button" data-dismiss aria-label="Dismiss">×</button></div>`
+    : '';
+  page.innerHTML = toast + (views[state.tab] || renderHome)();
   bindPage();
-  requestAnimationFrame(updateScrollbar);
+  updateScrollbar();
+}
+
+function bindSwitch(id, onChange) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  const toggle = () => onChange();
+  el.addEventListener('click', toggle);
+  el.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      toggle();
+    }
+  });
 }
 
 function bindPage() {
-  document.querySelectorAll('[data-action]').forEach((el) => {
-    if (el.dataset.bound) return;
-    el.dataset.bound = '1';
+  document.querySelectorAll('[data-dismiss]').forEach((el) => {
+    el.addEventListener('click', () => {
+      state.toast = '';
+      render();
+    });
+  });
+
+  document.querySelectorAll('#page [data-action]').forEach((el) => {
     el.addEventListener('click', () => {
       const a = el.dataset.action;
       if (a === 'start') {
         state.running = true;
+        state.toast = '';
         render();
       } else if (a === 'stop') {
         state.running = false;
+        state.toast = '';
         render();
       } else if (a === 'enroll') {
-        state.enroll = !state.enroll;
+        state.enroll = true;
+        state.toast = '';
+        render();
+      } else if (a === 'refresh') {
+        setToast('Device list refreshed.');
+        render();
+      } else if (a === 'save') {
+        setToast('Settings saved and applied.');
+        render();
+      } else if (a === 'check') {
+        state.updateMessage = 'Update check complete. You are running v0.9.4, the latest release.';
+        render();
+      } else if (a === 'rec-off') {
+        state.recEnabled = false;
+        state.recSaved = true;
+        setToast('Recommendations turned off.');
         render();
       }
     });
   });
+
   document.querySelectorAll('[data-toggle]').forEach((el) => {
     el.addEventListener('click', () => {
       state[el.dataset.toggle] = !state[el.dataset.toggle];
       render();
     });
   });
+
   document.querySelectorAll('[data-theme-pick]').forEach((el) => {
     el.addEventListener('click', () => {
       state.themePref = el.dataset.themePick;
@@ -453,42 +586,97 @@ function bindPage() {
       render();
     });
   });
-  const traySwitch = document.getElementById('tray-switch');
-  if (traySwitch) {
-    const toggle = () => {
-      state.closeToTray = !state.closeToTray;
-      render();
-    };
-    traySwitch.addEventListener('click', toggle);
-    traySwitch.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        toggle();
-      }
-    });
-  }
+
+  bindSwitch('tray-switch', () => {
+    state.closeToTray = !state.closeToTray;
+    render();
+  });
+
+  bindSwitch('update-switch', () => {
+    state.autoUpdate = !state.autoUpdate;
+    render();
+  });
+
+  bindSwitch('rec-switch', () => {
+    state.recEnabled = !state.recEnabled;
+    state.recSaved = true;
+    render();
+  });
+
   document.querySelectorAll('[data-startup]').forEach((el) => {
     el.addEventListener('click', () => {
       state.startup = el.dataset.startup;
       render();
     });
   });
+
   document.querySelectorAll('[data-feature]').forEach((el) => {
     el.addEventListener('click', () => {
       const f = state.features.find((x) => x.id === el.dataset.feature);
-      if (f) f.installed = !f.installed;
+      if (!f) return;
+      f.installed = !f.installed;
+      if (state.tab === 'features') {
+        setToast(f.installed ? `${f.name} installed.` : `${f.name} uninstalled.`);
+      } else {
+        state.toast = '';
+      }
       render();
     });
   });
+
   document.querySelectorAll('[data-mode]').forEach((el) => {
     el.addEventListener('click', () => {
-      document.querySelectorAll('[data-mode]').forEach((x) => x.classList.remove('selected'));
-      el.classList.add('selected');
+      state.updateMode = el.dataset.mode;
+      render();
+    });
+  });
+
+  document.querySelectorAll('[data-range]').forEach((el) => {
+    el.addEventListener('input', () => {
+      const key = el.dataset.range;
+      const value = Number(el.value) / 100;
+      state[key] = value;
+      const box = document.querySelector(`[data-value-for="${key}"]`);
+      if (box) box.value = value.toFixed(2);
+    });
+  });
+
+  const gainBox = document.querySelector('[data-gain]');
+  if (gainBox) {
+    gainBox.addEventListener('change', () => {
+      const parsed = parseFloat(gainBox.value.replace(/[^0-9+\-.]/g, ''));
+      state.gain = Number.isFinite(parsed) ? Math.max(-120, Math.min(120, parsed)) : 0;
+      gainBox.value = `${state.gain.toFixed(1)} dB`;
+    });
+  }
+
+  document.querySelectorAll('[data-check]').forEach((el) => {
+    el.addEventListener('change', () => {
+      state[el.dataset.check] = el.checked;
+    });
+  });
+
+  const recDays = document.querySelector('[data-rec-days]');
+  if (recDays) {
+    recDays.addEventListener('change', () => {
+      const parsed = parseInt(recDays.value, 10);
+      state.recDays = Number.isFinite(parsed) ? Math.max(1, Math.min(3650, parsed)) : 30;
+      state.recSaved = true;
+      render();
+    });
+  }
+
+  document.querySelectorAll('[data-never]').forEach((el) => {
+    el.addEventListener('change', () => {
+      state.recNever[el.dataset.never] = el.checked;
+      state.recSaved = true;
+      render();
     });
   });
 }
 
-/* Custom scrollbar mirroring the egui floating bar: visible thin handle, widens on rail hover, draggable. */
+/* Custom scrollbar mirroring the native floating bar: thin strip at rest,
+   slightly wider on hover, draggable, and still (no transitions). */
 const scrollArea = document.getElementById('scroll-area');
 const rail = document.getElementById('scroll-rail');
 const thumb = document.getElementById('scroll-thumb');
@@ -515,6 +703,21 @@ scrollArea.addEventListener('scroll', updateScrollbar);
 window.addEventListener('resize', updateScrollbar);
 new ResizeObserver(updateScrollbar).observe(document.getElementById('page'));
 
+/* Slightly faster wheel scrolling: 1.25x the normal notch distance. */
+scrollArea.addEventListener(
+  'wheel',
+  (e) => {
+    if (e.ctrlKey) return;
+    e.preventDefault();
+    let dy = e.deltaY;
+    if (e.deltaMode === 1) dy *= 20;
+    else if (e.deltaMode === 2) dy *= scrollArea.clientHeight;
+    scrollArea.scrollTop += dy * 1.25;
+    updateScrollbar();
+  },
+  { passive: false }
+);
+
 thumb.addEventListener('pointerdown', (e) => {
   dragging = true;
   dragOffset = e.clientY - thumb.getBoundingClientRect().top;
@@ -530,6 +733,7 @@ thumb.addEventListener('pointermove', (e) => {
   const nextTop = Math.min(Math.max(e.clientY - trackRect.top - dragOffset, 0), maxTop);
   const ratio = maxTop > 0 ? nextTop / maxTop : 0;
   scrollArea.scrollTop = ratio * (scrollArea.scrollHeight - scrollArea.clientHeight);
+  updateScrollbar();
 });
 function endDrag() {
   dragging = false;
@@ -543,6 +747,14 @@ rail.addEventListener('pointerdown', (e) => {
   const rect = rail.getBoundingClientRect();
   const ratio = Math.min(Math.max((e.clientY - rect.top) / rect.height, 0), 1);
   scrollArea.scrollTop = ratio * (scrollArea.scrollHeight - scrollArea.clientHeight);
+  updateScrollbar();
+});
+
+document.querySelectorAll('.caption[data-action="caption"]').forEach((el) => {
+  el.addEventListener('click', () => {
+    setToast(`${el.getAttribute('aria-label')} is handled by the native window in the desktop app.`);
+    render();
+  });
 });
 
 render();
