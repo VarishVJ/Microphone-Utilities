@@ -7,11 +7,12 @@ Tracking board for **Microphone Utilities**. See [README.md](README.md) for usag
 The 0.5.0 milestone is halfway by version number, not a claim that the product is halfway through validation. v0.7.0 adds the native Rust UI, setup wizard, and a working self-uninstall. The beta gate is based on measurable reliability and user-facing readiness:
 
 - [x] **v0.5.0 — CI baseline:** configure the automated test suite for Windows, Linux, and macOS plus the optional Windows tray build.
-- [x] **v0.6.0 — Automatic updates:** add verified GitHub Releases auto-updates, a Feature Manager Updates panel with a Check for updates button, and selectable install timing (immediate, background, on exit, next launch).
+- [x] **v0.6.0 — Automatic updates (shipped in v0.7.0):** verified GitHub Releases auto-updates, a Feature Manager Updates panel with a Check for updates button, and selectable install timing (immediate, background, on exit, next launch). The 0.6.0 build was not published as a separate release because 0.7.0 was made right after it.
+- [x] **v0.7.0 — Native Rust UI, setup wizard, reliable uninstall, published release:** egui settings window, Windows folder-picker setup wizard, `--uninstall` cleanup path, and the release workflow that builds/packages/smoke-tests Windows assets.
 - [ ] **Next — Audio quality evidence:** add a redistributable, consented speech/noise fixture set and report latency, CPU, and objective quality metrics.
-- [ ] **v0.7.0 — Profile workflows:** support multiple named profiles with explicit import/export, live switching, and backward-compatible migration tests.
-- [ ] **v0.8.0 — Diagnostics and recovery:** add opt-in, bounded debug capture with clear privacy controls and tests for disk-full/interrupted writes.
-- [ ] **v0.9.0 — Release candidate hardening:** verify upgrade/uninstall behavior, checksums, profile migration, and documented support boundaries on each supported platform.
+- [ ] **v0.8.0 — Profile workflows:** support multiple named profiles with explicit import/export, live switching, and backward-compatible migration tests.
+- [ ] **v0.9.0 — Diagnostics and recovery:** add opt-in, bounded debug capture with clear privacy controls and tests for disk-full/interrupted writes.
+- [ ] **v0.10.0 — Release candidate hardening:** verify upgrade/uninstall behavior, checksums, profile migration, and documented support boundaries on each supported platform.
 - [ ] **v1.0.0-beta.1 — Beta readiness:** publish known limitations, collect reproducible issue reports, and require the release checklist and CI to pass before tagging.
 
 ## Remaining product / feature TODO
@@ -36,11 +37,12 @@ The 0.5.0 milestone is halfway by version number, not a claim that the product i
 
 ## Completed (implemented on top of the v0.1 baseline)
 
-### v0.7 native UI, setup wizard & uninstall
-- [x] **Native Rust UI:** egui/eframe window (`microphone-utilities ui`, feature `gui`, included by `tray`) with Updates, Features, and Uninstall recommendations sections; tray opens the native window instead of a browser (browser Feature Manager remains as fallback).
-- [x] **Reliable self-uninstall:** `microphone-utilities --uninstall` stops the live processor, clears auto-start, Apps & Features, shortcuts, and staged updates, then removes the install folder from a `%TEMP%` PowerShell helper after the process exits; `uninstall.cmd` runs from `%TEMP%` and calls it with a batch fallback.
-- [x] **Windows setup wizard:** WinForms folder-selection wizard with Explorer folder browsing, same-window new-folder creation, shortcut/auto-start checkboxes, silent/CLI flags preserved, and `/NOUI` console fallback.
-- [x] **Tests:** 67 total (62 main + 5 setup stub).
+### v0.7 native UI, setup wizard, uninstall & release
+- [x] **Native Rust UI:** egui/eframe window (`microphone-utilities ui`, feature `gui`, included by `tray`) with Updates, Features, and Uninstall recommendations sections; tray opens the native window instead of a browser (browser Feature Manager remains as fallback); programmatic window icon.
+- [x] **Reliable self-uninstall:** `microphone-utilities --uninstall` stops the live processor, clears auto-start, Apps & Features, shortcuts, and staged updates, then removes the install folder from a `%TEMP%` PowerShell helper after the process exits; `uninstall.cmd` runs from `%TEMP%` and calls it with a batch fallback; installer writes a `.mu-install` marker so portable copies are not deleted.
+- [x] **Windows setup wizard:** WinForms folder-selection wizard with Explorer folder browsing, same-window new-folder creation, shortcut/auto-start checkboxes, silent/CLI flags preserved, `/NOUI` console fallback, versioned title, and interactive completion/error message boxes.
+- [x] **Release automation:** `.github/workflows/release.yml` runs the tests (default and tray), builds lean + tray + setup assets, packages them with `scripts/package-release.ps1`, smoke-tests silent setup with `--uninstall` and `uninstall.cmd`, and publishes the GitHub release from `RELEASE_NOTES.md`. v0.7.0 is the first release after v0.5.0; the 0.6.0 work was never released separately.
+- [x] **Tests:** 62 main + 5 setup stub on Linux/macOS, plus the Windows-only mutex test on Windows.
 
 ### v0.6 features, updates & performance
 - [x] **Automatic updates:** new `auto-update` feature checks GitHub Releases at startup and every 24 hours while running, downloads the matching tray/lean Windows zip plus `SHA256SUMS.txt` with `curl.exe`, verifies the SHA-256 checksum, extracts `microphone-utilities.exe`, and stages it under `updates/` beside the profile.

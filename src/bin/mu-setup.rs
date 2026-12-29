@@ -19,6 +19,8 @@ const FOOTER_LEN: usize = 24;
 const UNINSTALL_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Microphone Utilities";
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "Microphone Utilities";
+const INSTALL_MARKER: &str = ".mu-install";
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone)]
@@ -214,6 +216,7 @@ fn default_install_dir() -> Result<PathBuf> {
 }
 
 fn hidden_command(program: &str) -> Command {
+    #[allow(unused_mut)]
     let mut c = Command::new(program);
     #[cfg(windows)]
     {
@@ -221,6 +224,25 @@ fn hidden_command(program: &str) -> Command {
         c.creation_flags(CREATE_NO_WINDOW);
     }
     c
+}
+
+#[cfg(windows)]
+fn show_message(title: &str, text: &str, is_error: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK,
+    };
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let body = wide(text);
+    let caption = wide(title);
+    let icon = if is_error { MB_ICONERROR } else { MB_ICONINFORMATION };
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            body.as_ptr(),
+            caption.as_ptr(),
+            MB_OK | icon,
+        );
+    }
 }
 
 fn run_hidden(program: &str, args: &[String]) -> Result<(bool, String, String)> {
@@ -395,7 +417,7 @@ function Show-NewFolderDialog([string]$base) {
 }
 
 $form = New-Object System.Windows.Forms.Form
-$form.Text = 'Microphone Utilities Setup'
+$form.Text = 'Microphone Utilities v__VERSION__ Setup'
 $form.StartPosition = 'CenterScreen'
 $form.ClientSize = New-Object System.Drawing.Size(620, 420)
 $form.FormBorderStyle = 'FixedDialog'
@@ -403,7 +425,7 @@ $form.MaximizeBox = $false
 $form.Font = New-Object System.Drawing.Font('Segoe UI', 10)
 
 $title = New-Object System.Windows.Forms.Label
-$title.Text = 'Microphone Utilities Setup'
+$title.Text = 'Microphone Utilities v__VERSION__ Setup'
 $title.Font = New-Object System.Drawing.Font('Segoe UI', 16, [System.Drawing.FontStyle]::Bold)
 $title.Location = New-Object System.Drawing.Point(24, 20)
 $title.AutoSize = $true
@@ -568,6 +590,7 @@ if ($script:result.cancelled) {
     let ps_lit = |p: &Path| format!("'{}'", ps_escape(&p.to_string_lossy()));
     let ps_bool = |b: bool| if b { "$true" } else { "$false" };
     script
+        .replace("__VERSION__", env!("CARGO_PKG_VERSION"))
         .replace("__DEFAULT_DIR__", &ps_lit(default_dir))
         .replace("__INITIAL_DIR__", &ps_lit(initial_dir))
         .replace("__AUTOSTART__", ps_bool(autostart))
@@ -695,11 +718,11 @@ fn uninstall_script(install_dir: &Path) -> String {
 
 fn enable_autostart(exe: &Path) -> Result<()> {
     // Ensure the feature segment is installed, then create the hidden VBS/Run entry.
-    let _ = Command::new(exe)
+    let _ = hidden_command(&exe.to_string_lossy())
         .args(["features", "install", "autostart"])
         .output()
         .with_context(|| format!("failed to run {}", exe.display()))?;
-    let out = Command::new(exe)
+    let out = hidden_command(&exe.to_string_lossy())
         .arg("--install-autostart")
         .output()
         .with_context(|| format!("failed to run {}", exe.display()))?;
@@ -722,6 +745,7 @@ fn install(opts: &Options, entries: Vec<PayloadEntry>) -> Result<()> {
         .remove("microphone-utilities.exe")
         .ok_or_else(|| anyhow!("setup payload is missing microphone-utilities.exe"))?;
     let version = env!("CARGO_PKG_VERSION");
+    #[allow(unused_mut)]
     let mut wizard: Option<WizardResult> = None;
     #[cfg(windows)]
     if !opts.silent && !opts.no_ui {
@@ -793,6 +817,9 @@ fn install(opts: &Options, entries: Vec<PayloadEntry>) -> Result<()> {
     let uninstall_path = install_dir.join("uninstall.cmd");
     std::fs::write(&uninstall_path, uninstall_script(&install_dir))
         .with_context(|| format!("failed to write {}", uninstall_path.display()))?;
+    let marker_path = install_dir.join(INSTALL_MARKER);
+    std::fs::write(&marker_path, format!("{}\n", version))
+        .with_context(|| format!("failed to write {}", marker_path.display()))?;
 
     if start_menu {
         create_shortcut("Programs", &exe_path, "--mode tray", &install_dir)
@@ -855,12 +882,42 @@ fn install(opts: &Options, entries: Vec<PayloadEntry>) -> Result<()> {
         println!("  Uninstall: Windows Settings > Apps > Installed apps, or run {}", uninstall_path.display());
     }
     println!("Run `microphone-utilities enroll` (or launch the Start Menu shortcut) to train your voice profile.");
+
+    #[cfg(windows)]
+    if wizard.is_some() && !opts.silent {
+        show_message(
+            "Microphone Utilities Setup",
+            &format!(
+                "Microphone Utilities v{} was installed to:\n{}\n\nStart Menu shortcut: {}\nDesktop shortcut: {}\nStart at sign-in: {}",
+                version,
+                install_dir.display(),
+                if start_menu { "yes" } else { "no" },
+                if desktop { "yes" } else { "no" },
+                if autostart { "yes" } else { "no" }
+            ),
+            false,
+        );
+    }
     Ok(())
 }
 
 fn main() {
+    let _silent_or_console = std::env::args().skip(1).any(|arg| {
+        matches!(
+            arg.to_lowercase().as_str(),
+            "/s" | "-s" | "--silent" | "/noui" | "--no-ui"
+        )
+    });
     if let Err(e) = run() {
         eprintln!("Setup error: {:#}", e);
+        #[cfg(windows)]
+        if !_silent_or_console {
+            show_message(
+                "Microphone Utilities Setup",
+                &format!("Setup could not finish:\n{:#}", e),
+                true,
+            );
+        }
         std::process::exit(1);
     }
 }
@@ -963,6 +1020,11 @@ mod tests {
         assert!(script.contains("$autoBox.Checked = $true"));
         assert!(script.contains("$deskBox.Checked = $false"));
         assert!(script.contains("$startBox.Checked = $true"));
+        assert!(script.contains(&format!(
+            "Microphone Utilities v{} Setup",
+            env!("CARGO_PKG_VERSION")
+        )));
+        assert!(!script.contains("__VERSION__"));
         assert!(!script.contains("__DEFAULT_DIR__"));
         assert!(!script.contains("__INITIAL_DIR__"));
     }

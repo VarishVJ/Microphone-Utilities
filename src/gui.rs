@@ -8,14 +8,76 @@ use anyhow::{anyhow, Result};
 use eframe::egui;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// Small programmatic app icon (indigo tile with a white microphone) so the
+/// native window does not show a generic placeholder in the taskbar.
+fn app_icon() -> egui::IconData {
+    let size = 64u32;
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+    let half = size as f32 / 2.0;
+    for y in 0..size {
+        for x in 0..size {
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+            let dx = (fx - half).abs();
+            let dy = (fy - half).abs();
+            let corner = 14.0;
+            let inside = if dx > half - corner && dy > half - corner {
+                let cx = dx - (half - corner);
+                let cy = dy - (half - corner);
+                cx * cx + cy * cy <= corner * corner
+            } else {
+                true
+            };
+            let mut color = [0u8, 0, 0, 0];
+            if inside {
+                let t = fy / size as f32;
+                color = [
+                    (64.0 + 64.0 * t) as u8,
+                    (52.0 + 38.0 * t) as u8,
+                    (192.0 + 30.0 * t) as u8,
+                    255,
+                ];
+                let white = [245u8, 247, 255, 255];
+                // Microphone capsule.
+                let capsule = ((fx - 32.0).abs() <= 8.0 && (fy - 25.0).abs() <= 13.0)
+                    || ((((fx - 32.0) / 8.0).powi(2) + ((fy - 25.0) / 13.0).powi(2)) <= 1.0);
+                if capsule && fy <= 39.0 {
+                    color = white;
+                }
+                // Cradle arc under the capsule.
+                let dist = ((fx - 32.0).powi(2) + (fy - 38.0).powi(2)).sqrt();
+                if (12.0..=15.0).contains(&dist) && fy >= 38.0 {
+                    color = white;
+                }
+                // Stem and base.
+                if (fx - 32.0).abs() <= 2.2 && (39.0..=58.0).contains(&fy) {
+                    color = white;
+                }
+                if (fx - 32.0).abs() <= 9.0 && (56.0..=59.0).contains(&fy) {
+                    color = white;
+                }
+            }
+            let idx = ((y * size + x) * 4) as usize;
+            rgba[idx..idx + 4].copy_from_slice(&color);
+        }
+    }
+    egui::IconData {
+        rgba,
+        width: size,
+        height: size,
+    }
+}
 
 pub fn run(profile_path: PathBuf) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([820.0, 700.0])
             .with_min_inner_size([620.0, 480.0])
-            .with_title("Microphone Utilities"),
+            .with_title("Microphone Utilities")
+            .with_icon(Arc::new(app_icon())),
         ..Default::default()
     };
     eframe::run_native(
