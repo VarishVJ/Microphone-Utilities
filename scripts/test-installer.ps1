@@ -130,7 +130,9 @@ if ($legacyDialog.Count -ne 0) { throw "Legacy folder-tree BrowseDlg should not 
 $ca = Get-MsiRows $db "SELECT ``Action``, ``Type``, ``Source``, ``Target`` FROM ``CustomAction`` WHERE ``Action`` = 'MuBrowseForFolder'"
 if ($ca.Count -ne 1) { throw "Custom action MuBrowseForFolder is missing" }
 $caFields = $ca[0] -split "`t"
-if ($caFields[1] -ne "1" -or $caFields[2] -ne "MuBrowseDll" -or $caFields[3] -ne "MuBrowseForFolder") {
+# Return="ignore" adds the continue-on-error flag (64) to the binary DLL type (1).
+$caType = [int]$caFields[1]
+if (($caType -band 1) -eq 0 -or $caFields[2] -ne "MuBrowseDll" -or $caFields[3] -ne "MuBrowseForFolder") {
     throw "Unexpected MuBrowseForFolder custom action row: $($ca[0])"
 }
 $caBinary = Get-MsiRows $db "SELECT ``Name`` FROM ``Binary`` WHERE ``Name`` = 'MuBrowseDll'"

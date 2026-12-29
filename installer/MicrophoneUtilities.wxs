@@ -98,7 +98,7 @@
   </Fragment>
 
   <Fragment>
-    <!-- Type 1 MSI custom action that opens the modern Explorer folder picker. -->
+    <!-- MSI DLL custom action (type 65 = DLL from Binary table + continue on error) that opens the modern Explorer folder picker. -->
     <Binary Id="MuBrowseDll" SourceFile="$(var.CustomActionDll)" />
     <CustomAction Id="MuBrowseForFolder"
                   BinaryRef="MuBrowseDll"
