@@ -108,7 +108,7 @@ microphone-utilities --mode tray --output "CABLE Input"
 
 #### Install from the Windows setup EXE (recommended)
 
-When v0.5.0 is published, download `microphone-utilities-v0.5.0-windows-x64-setup.exe` from [GitHub Releases](https://github.com/VarishVJ/Microphone-Utilities/releases). Double-click to install for the current user (no admin rights needed). It installs the tray-enabled build to `%LOCALAPPDATA%\Programs\Microphone Utilities`, creates a Start Menu shortcut that launches `--mode tray`, optionally creates a Desktop shortcut and enables logon auto-start, and registers an uninstaller under **Settings → Apps → Installed apps** (or run `uninstall.cmd` in the install folder). Uninstalling removes the app files, shortcuts, auto-start entry, and install directory while keeping your voice profile, settings, and feature state.
+Download `microphone-utilities-v0.5.0-windows-x64-setup.exe` from [GitHub Releases](https://github.com/VarishVJ/Microphone-Utilities/releases). Double-click to install for the current user (no admin rights needed). It installs the tray-enabled build to `%LOCALAPPDATA%\Programs\Microphone Utilities`, creates a Start Menu shortcut that launches `--mode tray`, optionally creates a Desktop shortcut and enables logon auto-start, and registers an uninstaller under **Settings → Apps → Installed apps** (or run `uninstall.cmd` in the install folder). Uninstalling removes the app files, shortcuts, auto-start entry, and install directory while keeping your voice profile, settings, and feature state.
 
 Silent/scripted install examples:
 
@@ -384,7 +384,7 @@ See [TODO.md](TODO.md) for the full tracking board and [AGENTS.md](AGENTS.md) fo
 ### Completed (v0.5.0)
 
 - [x] **Cross-platform CI baseline:** GitHub Actions runs the default test suite on Windows, Linux, and macOS; Windows additionally tests the optional tray feature. Linux CI installs the ALSA development headers required by `cpal`.
-- [x] **Versioned release baseline:** crate/package metadata and user-facing release instructions are aligned on v0.5.0; this is a milestone version, not a claim of feature completeness or a published GitHub release.
+- [x] **Versioned release baseline:** crate/package metadata and user-facing release instructions are aligned on v0.5.0; this is a halfway version milestone, not a claim of feature completeness or beta readiness.
 
 ### Completed (v0.4)
 
