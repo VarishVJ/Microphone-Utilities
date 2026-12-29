@@ -6,9 +6,9 @@ The goal: **only your voice gets through** — even when parents, roommates, or 
 
 Launch the **native Rust desktop app** (a normal window, no terminal) to start and stop voice processing, see live telemetry, pick devices, enroll your voice, and manage features; or use the **plain background process**, optional **system-tray mode**, or the CLI. A Windows setup EXE, terminal calibration HUD, daemon detach, and per-user logon auto-start are included. Features are modular: pick just the voice-isolation segment at install time, add or remove features later, and optionally get recommendations for uninstalling features you have not used for a long time.
 
-> **Honest expectations:** This is v0.8.0 built with lightweight DSP + an enrolled acoustic profile, **not** a neural source-separation model. It can strongly suppress voices that don't match your enrolled pitch/spectral signature and environmental noise, but a single mic physically capturing overlapping speech cannot be separated perfectly. See [TODO.md](TODO.md) for the roadmap and [AGENTS.md](AGENTS.md) for architecture and maintainer notes.
+> **Honest expectations:** This is v0.8.1 built with lightweight DSP + an enrolled acoustic profile, **not** a neural source-separation model. It can strongly suppress voices that don't match your enrolled pitch/spectral signature and environmental noise, but a single mic physically capturing overlapping speech cannot be separated perfectly. See [TODO.md](TODO.md) for the roadmap and [AGENTS.md](AGENTS.md) for architecture and maintainer notes.
 
-> **Release note:** v0.8.0 follows v0.7.0 (the first published release after v0.5.0, which included all v0.6.0 work). v0.8.0 adds the full native desktop app, optional program-folder removal on uninstall, and Windows-native setup/uninstall integration.
+> **Release note:** v0.8.1 is a polish and bug-fix release on top of v0.8.0. It fixes the missing Start/Stop buttons, the ignored dark theme, the clipped profile footer, stale status messages after errors, misaligned device pickers, and uneven cards. The full native desktop app, optional program-folder removal on uninstall, and Windows-native setup/uninstall integration from v0.8.0 are unchanged.
 
 ## Features
 
@@ -128,14 +128,14 @@ microphone-utilities --mode tray --output "CABLE Input"
 
 #### Install from the Windows setup EXE (recommended)
 
-Download `microphone-utilities-v0.8.0-windows-x64-setup.exe` from [GitHub Releases](https://github.com/VarishVJ/Microphone-Utilities/releases). Double-click to install for the current user (no admin rights needed); setup is windowed, so no console appears. The setup window lets you choose the install folder: type a path, click **Browse...** to pick a folder in Explorer (the picker also has **New Folder**), or click **New folder...** to create a folder inside the selected path and select it. Tick Start Menu/Desktop shortcuts and logon auto-start on the same screen, then click **Install**. The app installs to `%LOCALAPPDATA%\Programs\Microphone Utilities` by default, creates shortcuts that open the native app window, and registers under **Settings → Apps → Installed apps** using the app's own uninstaller (or run `uninstall.cmd` in the install folder, or `microphone-utilities --uninstall`). Uninstalling always removes shortcuts, the auto-start entry, and registration, asks whether to remove the program folder (Yes removes, No keeps, Cancel aborts), and always keeps your voice profile, settings, and feature state. Scripted: `--uninstall --remove-files` or `--keep-files`, and `uninstall.cmd /S` or `/KEEP`.
+Download `microphone-utilities-v0.8.1-windows-x64-setup.exe` from [GitHub Releases](https://github.com/VarishVJ/Microphone-Utilities/releases). Double-click to install for the current user (no admin rights needed); setup is windowed, so no console appears. The setup window lets you choose the install folder: type a path, click **Browse...** to pick a folder in Explorer (the picker also has **New Folder**), or click **New folder...** to create a folder inside the selected path and select it. Tick Start Menu/Desktop shortcuts and logon auto-start on the same screen, then click **Install**. The app installs to `%LOCALAPPDATA%\Programs\Microphone Utilities` by default, creates shortcuts that open the native app window, and registers under **Settings → Apps → Installed apps** using the app's own uninstaller (or run `uninstall.cmd` in the install folder, or `microphone-utilities --uninstall`). Uninstalling always removes shortcuts, the auto-start entry, and registration, asks whether to remove the program folder (Yes removes, No keeps, Cancel aborts), and always keeps your voice profile, settings, and feature state. Scripted: `--uninstall --remove-files` or `--keep-files`, and `uninstall.cmd /S` or `/KEEP`.
 
 Silent/scripted install examples:
 
 ```powershell
-.\microphone-utilities-v0.8.0-windows-x64-setup.exe /S
-.\microphone-utilities-v0.8.0-windows-x64-setup.exe /S /DIR="D:\Apps\Microphone Utilities" /AUTOSTART /DESKTOP /STARTMENU
-.\microphone-utilities-v0.8.0-windows-x64-setup.exe /S /NOADDREMOVE /NOSTARTMENU /NODESKTOP
+.\microphone-utilities-v0.8.1-windows-x64-setup.exe /S
+.\microphone-utilities-v0.8.1-windows-x64-setup.exe /S /DIR="D:\Apps\Microphone Utilities" /AUTOSTART /DESKTOP /STARTMENU
+.\microphone-utilities-v0.8.1-windows-x64-setup.exe /S /NOADDREMOVE /NOSTARTMENU /NODESKTOP
 ```
 
 Run the setup with `--help` for all options (`/S` or `--silent`, `/DIR=<path>` or `--dir <path>`, `/NOUI` or `--no-ui` for console prompts instead of the graphical wizard, `/AUTOSTART`, `/NOAUTOSTART`, `/DESKTOP`, `/NODESKTOP`, `/STARTMENU`, `/NOSTARTMENU`, `/NOADDREMOVE`). Silent install defaults to no auto-start and no Desktop shortcut, with a Start Menu shortcut. Prefer a portable copy? The release also includes `...-windows-x64-tray.zip` and `...-windows-x64-lean.zip` (no tray), plus `SHA256SUMS.txt` and per-asset `.sha256` files.
@@ -411,6 +411,11 @@ See [TODO.md](TODO.md) for the full tracking board and [AGENTS.md](AGENTS.md) fo
 - [ ] **Audio-quality upgrades:** acoustic echo cancellation, Silero VAD option, WASAPI loopback `not-me` reference.
 - [ ] **Controls & packaging:** GUI calibration wizard (`egui`), multi-profile switching, diagnostics recorder, MSI/winget/Scoop packaging and Windows Service option, macOS/Linux verification, localization/accessibility.
 - [ ] **Security, reliability & benchmarks:** Windows named-pipe IPC with user DACL, speech-fixture benchmark harness (SI-SDR / PESQ / STOI).
+
+### Completed (v0.8.1)
+
+- [x] **Desktop app fixes:** visible Start/Stop buttons (removed fixed 900 px scroll width), enforced dark theme, readable sidebar profile footer with full-folder hover, error messages that clear stale success messages, aligned input/output device pickers, full-width cards, wrapping device tip, and compact profile details with the full path on hover.
+- [x] **Polish and verification:** switching tabs clears old status/error messages. Checked the fixed build under Wine with virtual audio devices: no-terminal launch, live Start/Stop and telemetry, device selection, enrollment progress/error states, uninstall Yes/No/Cancel, and setup EXE flows. Published v0.8.1 with assets and checksums.
 
 ### Completed (v0.8.0)
 

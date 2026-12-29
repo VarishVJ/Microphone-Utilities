@@ -98,7 +98,11 @@ pub fn run(profile_path: PathBuf) -> Result<()> {
         "Microphone Utilities",
         options,
         Box::new(move |cc| {
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            // Force the dark theme: egui otherwise follows the Windows theme
+            // and can override set_visuals() after startup.
+            cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
+            cc.egui_ctx
+                .set_visuals_of(egui::Theme::Dark, egui::Visuals::dark());
             Ok(Box::new(GuiApp::new(profile_path)))
         }),
     )
@@ -262,7 +266,10 @@ impl GuiApp {
                     self.status = Some(msg);
                     self.error = None;
                 }
-                Err(e) => self.error = Some(e),
+                Err(e) => {
+                    self.error = Some(e);
+                    self.status = None;
+                }
             }
             self.reload_profile();
         }
@@ -610,6 +617,7 @@ impl GuiApp {
             }
             Err(e) => {
                 self.error = Some(format!("{:#}", e));
+                self.status = None;
                 self.refresh_live();
             }
         }
@@ -625,6 +633,7 @@ impl GuiApp {
 
         // ---------------- Processor card ----------------
         ui.group(|ui| {
+            ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new(if self.live_running {
@@ -758,6 +767,7 @@ impl GuiApp {
         // ---------------- Devices and sound card ----------------
         ui.heading("Devices and sound");
         ui.group(|ui| {
+            ui.set_min_width(ui.available_width());
             if let Some(err) = &self.devices_error {
                 ui.colored_label(egui::Color32::from_rgb(255, 120, 110), err);
             }
@@ -766,63 +776,66 @@ impl GuiApp {
             let mut cfg_input = self.cfg.input.clone();
             let mut cfg_output = self.cfg.output.clone();
 
-            ui.horizontal(|ui| {
-                ui.label("Input microphone:");
-                let label = cfg_input
-                    .clone()
-                    .unwrap_or_else(|| "System default".to_string());
-                egui::ComboBox::from_id_salt("mu_input_device")
-                    .width(380.0)
-                    .selected_text(label)
-                    .show_ui(ui, |ui| {
-                        if ui
-                            .selectable_label(cfg_input.is_none(), "System default")
-                            .clicked()
-                        {
-                            cfg_input = None;
-                        }
-                        for name in &inputs {
-                            let selected = cfg_input.as_deref() == Some(name.as_str());
-                            if ui.selectable_label(selected, name).clicked() {
-                                cfg_input = Some(name.clone());
+            egui::Grid::new("mu_device_grid")
+                .num_columns(2)
+                .spacing([10.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Input microphone:");
+                    let label = cfg_input
+                        .clone()
+                        .unwrap_or_else(|| "System default".to_string());
+                    egui::ComboBox::from_id_salt("mu_input_device")
+                        .width(380.0)
+                        .selected_text(label)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(cfg_input.is_none(), "System default")
+                                .clicked()
+                            {
+                                cfg_input = None;
                             }
-                        }
-                        if let Some(cur) = &cfg_input {
-                            if !inputs.iter().any(|n| n == cur) {
-                                ui.label(format!("Custom: {}", cur));
+                            for name in &inputs {
+                                let selected = cfg_input.as_deref() == Some(name.as_str());
+                                if ui.selectable_label(selected, name).clicked() {
+                                    cfg_input = Some(name.clone());
+                                }
                             }
-                        }
-                    });
-            });
-            ui.horizontal(|ui| {
-                ui.label("Output (virtual cable):");
-                let label = cfg_output
-                    .clone()
-                    .unwrap_or_else(|| "System default".to_string());
-                egui::ComboBox::from_id_salt("mu_output_device")
-                    .width(380.0)
-                    .selected_text(label)
-                    .show_ui(ui, |ui| {
-                        if ui
-                            .selectable_label(cfg_output.is_none(), "System default")
-                            .clicked()
-                        {
-                            cfg_output = None;
-                        }
-                        for name in &outputs {
-                            let selected = cfg_output.as_deref() == Some(name.as_str());
-                            if ui.selectable_label(selected, name).clicked() {
-                                cfg_output = Some(name.clone());
+                            if let Some(cur) = &cfg_input {
+                                if !inputs.iter().any(|n| n == cur) {
+                                    ui.label(format!("Custom: {}", cur));
+                                }
                             }
-                        }
-                        if let Some(cur) = &cfg_output {
-                            if !outputs.iter().any(|n| n == cur) {
-                                ui.label(format!("Custom: {}", cur));
+                        });
+                    ui.end_row();
+                    ui.label("Output (virtual cable):");
+                    let label = cfg_output
+                        .clone()
+                        .unwrap_or_else(|| "System default".to_string());
+                    egui::ComboBox::from_id_salt("mu_output_device")
+                        .width(380.0)
+                        .selected_text(label)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(cfg_output.is_none(), "System default")
+                                .clicked()
+                            {
+                                cfg_output = None;
                             }
-                        }
-                    });
-            });
-            ui.horizontal(|ui| {
+                            for name in &outputs {
+                                let selected = cfg_output.as_deref() == Some(name.as_str());
+                                if ui.selectable_label(selected, name).clicked() {
+                                    cfg_output = Some(name.clone());
+                                }
+                            }
+                            if let Some(cur) = &cfg_output {
+                                if !outputs.iter().any(|n| n == cur) {
+                                    ui.label(format!("Custom: {}", cur));
+                                }
+                            }
+                        });
+                    ui.end_row();
+                });
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("Refresh device list").clicked() {
                     actions.push(Action::RefreshDevices);
                 }
@@ -886,6 +899,7 @@ impl GuiApp {
         // ---------------- Voice profile card ----------------
         ui.heading("Voice profile");
         ui.group(|ui| {
+            ui.set_min_width(ui.available_width());
             if self.enroll.is_some() {
                 if let Some(job) = &self.enroll {
                     let total = (job.seconds + 3) as f32;
@@ -938,12 +952,19 @@ impl GuiApp {
                     "No trained voice profile yet. Use Enroll my voice for best isolation.",
                 );
             }
-            if !self.profile_summary.is_empty() {
+            let profile_details: Vec<&str> = self
+                .profile_summary
+                .lines()
+                .filter(|line| !line.starts_with("Voice profile:"))
+                .collect();
+            if !profile_details.is_empty() {
                 ui.label(
-                    egui::RichText::new(&self.profile_summary)
+                    egui::RichText::new(profile_details.join("\n"))
                         .monospace()
-                        .small(),
-                );
+                        .small()
+                        .color(muted),
+                )
+                .on_hover_text(format!("Profile file:\n{}", self.profile_path.display()));
             }
         });
     }
@@ -956,6 +977,7 @@ impl GuiApp {
         for f in features::catalog() {
             let installed = self.state.is_installed(f.id);
             ui.group(|ui| {
+                ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(f.name).strong());
                     ui.label(format!("({})", f.id));
@@ -997,6 +1019,7 @@ impl GuiApp {
         ui.heading("Updates");
         ui.add_space(4.0);
         ui.group(|ui| {
+            ui.set_min_width(ui.available_width());
             ui.label(&self.update.message);
             if let Some(v) = &self.update.latest_version {
                 ui.label(format!("Latest release: v{}", v));
@@ -1073,6 +1096,7 @@ impl GuiApp {
         if !recs.is_empty() {
             for r in recs {
                 ui.group(|ui| {
+                    ui.set_min_width(ui.available_width());
                     ui.label(
                         egui::RichText::new(format!("Uninstall unused feature: {}?", r.name))
                             .strong(),
@@ -1086,6 +1110,7 @@ impl GuiApp {
             }
         }
         ui.group(|ui| {
+            ui.set_min_width(ui.available_width());
             ui.checkbox(
                 &mut self.rec_enabled,
                 "Recommend uninstalling unused features",
@@ -1185,6 +1210,7 @@ impl eframe::App for GuiApp {
             ui.add_space(2.0);
         });
 
+        let tab_before = self.tab;
         egui::SidePanel::left("mu_nav")
             .resizable(false)
             .exact_width(184.0)
@@ -1200,16 +1226,28 @@ impl eframe::App for GuiApp {
                 ui.selectable_value(&mut self.tab, Tab::Features, "Features");
                 ui.selectable_value(&mut self.tab, Tab::Updates, "Updates");
                 ui.selectable_value(&mut self.tab, Tab::Recommendations, "Recommendations");
+                if self.tab != tab_before {
+                    self.status = None;
+                    self.error = None;
+                }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.add_space(10.0);
+                    let file_name = self
+                        .profile_path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("profile.toml");
+                    let folder = self
+                        .profile_path
+                        .parent()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default();
                     ui.label(
-                        egui::RichText::new(format!(
-                            "Profile and settings:\n{}",
-                            self.profile_path.display()
-                        ))
-                        .small()
-                        .color(egui::Color32::from_gray(130)),
-                    );
+                        egui::RichText::new(format!("Profile: {}", file_name))
+                            .small()
+                            .color(egui::Color32::from_gray(140)),
+                    )
+                    .on_hover_text(format!("Profile and settings folder:\n{}", folder));
                 });
             });
 
@@ -1217,7 +1255,6 @@ impl eframe::App for GuiApp {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.set_max_width(900.0);
                     ui.add_space(6.0);
                     if let Some(err) = &self.error {
                         ui.colored_label(egui::Color32::from_rgb(255, 120, 110), err);

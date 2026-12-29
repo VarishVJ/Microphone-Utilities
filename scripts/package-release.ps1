@@ -14,7 +14,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 if ($Version -notmatch '^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$') {
-    throw "Invalid -Version '$Version': expected semantic version like 0.8.0"
+    throw "Invalid -Version '$Version': expected semantic version like 0.8.1"
 }
 
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {
