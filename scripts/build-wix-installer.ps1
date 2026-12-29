@@ -9,6 +9,12 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+trap {
+    $message = ($_.Exception.Message -replace "`r?`n", " ")
+    Write-Host "::error title=WiX installer build failed::$message"
+    exit 1
+}
+
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 
 if ([string]::IsNullOrWhiteSpace($Version)) {

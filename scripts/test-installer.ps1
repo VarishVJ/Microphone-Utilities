@@ -7,6 +7,12 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+trap {
+    $message = ($_.Exception.Message -replace "`r?`n", " ")
+    Write-Host "::error title=MSI installer test failed::$message"
+    exit 1
+}
+
 $Msi = (Resolve-Path -LiteralPath $Msi).Path
 if ([string]::IsNullOrWhiteSpace($LogDir)) {
     $LogDir = Join-Path $env:TEMP ("mu-msi-test-" + [guid]::NewGuid().ToString("N"))
@@ -121,7 +127,7 @@ if ($browseEvent.Count -ne 1 -or (($browseEvent[0] -split "`t")[0] -ne "DoAction
     throw "Browse button is not wired to MuBrowseForFolder: $($browseEvent -join '; ')"
 }
 
-$props = Query-MsiTable $db "SELECT ``Property``, ``Value`` FROM ``Property`` WHERE ``Property`` IN ('WIXUI_INSTALLDIR','DESKTOP_SHORTCUT','ALLUSERS','MSIINSTALLPERUSER','ProductName','ProductVersion','Manufacturer','ARPNOMODIFY')"
+$props = Query-MsiTable $db "SELECT ``Property``, ``Value`` FROM ``Property`` WHERE ``Property`` IN ('WIXUI_INSTALLDIR','DESKTOP_SHORTCUT','ALLUSERS','ProductName','ProductVersion','Manufacturer','ARPNOMODIFY')"
 $propMap = @{}
 foreach ($row in $props) {
     $parts = $row -split "`t", 2
@@ -129,7 +135,9 @@ foreach ($row in $props) {
 }
 if ($propMap["WIXUI_INSTALLDIR"] -ne "INSTALLFOLDER") { throw "Unexpected WIXUI_INSTALLDIR: $($propMap['WIXUI_INSTALLDIR'])" }
 if ($propMap["DESKTOP_SHORTCUT"] -ne "0") { throw "Unexpected DESKTOP_SHORTCUT default: $($propMap['DESKTOP_SHORTCUT'])" }
-if ($propMap["ALLUSERS"] -ne "2" -or $propMap["MSIINSTALLPERUSER"] -ne "1") { throw "MSI is not per-user scoped" }
+# Scope="perUser" makes the package InstallPrivileges=limited (no ALLUSERS=1). The default
+# install below also proves the per-user location under %LOCALAPPDATA% is used.
+if ($propMap.ContainsKey("ALLUSERS") -and $propMap["ALLUSERS"] -eq "1") { throw "MSI is per-machine (ALLUSERS=1)" }
 if ($propMap["ProductVersion"] -ne $Version) { throw "Unexpected ProductVersion: $($propMap['ProductVersion'])" }
 if ($propMap["ProductName"] -ne "Microphone Utilities") { throw "Unexpected ProductName: $($propMap['ProductName'])" }
 
@@ -182,6 +190,8 @@ if ($null -ne (Find-MsiProduct)) {
     Invoke-Msi @("/x", $Msi, "/qn", "/norestart")
     Wait-PathGone $defaultDir
 }
+
+Write-Output "MSI table checks passed."
 
 # 2) Default silent install (per-user LocalAppData, Start Menu shortcut, no Desktop shortcut), then uninstall.
 Write-Output "Testing default silent install and uninstall"

@@ -120,7 +120,7 @@ The release workflow runs these checks before it publishes the release:
 - Runs `scripts/test-installer.ps1`, which verifies:
   - `MuInstallDirDlg` exists and the legacy `BrowseDlg` does not;
   - `MuBrowseForFolder` is a type-1 custom action using binary `MuBrowseDll`, and the `Browse` button publishes `DoAction` `MuBrowseForFolder`;
-  - per-user scope (`ALLUSERS=2`, `MSIINSTALLPERUSER=1`), `WIXUI_INSTALLDIR=INSTALLFOLDER`, `DESKTOP_SHORTCUT=0` default, product name/version, Start Menu shortcut row, Desktop shortcut row and `DESKTOP_SHORTCUT` component condition;
+  - per-user scope (`Scope="perUser"` / limited privileges, no `ALLUSERS=1`), `WIXUI_INSTALLDIR=INSTALLFOLDER`, `DESKTOP_SHORTCUT=0` default, product name/version, Start Menu shortcut row, Desktop shortcut row and `DESKTOP_SHORTCUT` component condition;
   - default silent install to `%LOCALAPPDATA%\Programs\Microphone Utilities`: files present, Start Menu shortcut present, no Desktop shortcut, Installed apps entry with correct `DisplayVersion` and non-empty `UninstallString`, installed `--version` reports `0.9.1`;
   - uninstall removes the install folder, shortcuts, and Installed apps entry;
   - custom-folder silent install with `INSTALLFOLDER` and `DESKTOP_SHORTCUT=1`: files in the custom folder, Desktop and Start Menu shortcuts present, default folder not created, then clean uninstall.
