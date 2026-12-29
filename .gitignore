@@ -2,3 +2,10 @@
 *.wav
 *.log
 /profile.toml
+installer/customaction/*.dll
+installer/customaction/*.obj
+installer/customaction/*.exp
+installer/customaction/*.lib
+installer/customaction/*.pdb
+installer/obj/
+installer/bin/

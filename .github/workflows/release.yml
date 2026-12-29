@@ -3,6 +3,8 @@ name: Release
 on:
   push:
     branches: [main]
+    tags:
+      - 'v*'
   workflow_dispatch:
 
 permissions:
@@ -27,6 +29,14 @@ jobs:
           $version = $line.Matches[0].Groups[1].Value
           Add-Content -Path $env:GITHUB_ENV -Value "VERSION=$version"
           Write-Host "Release version: $version"
+
+      - name: Verify tag matches Cargo.toml
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          if ("v$env:VERSION" -ne "$env:GITHUB_REF_NAME") {
+            throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version v$env:VERSION"
+          }
 
       - name: Check whether this release already exists
         id: existing
@@ -68,6 +78,21 @@ jobs:
           cargo build --release --locked --features tray
           if ($LASTEXITCODE -ne 0) { throw "Tray release build failed" }
 
+      - name: Set up .NET SDK for WiX
+        if: steps.existing.outputs.exists != 'true'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Build WiX v7 MSI installer
+        if: steps.existing.outputs.exists != 'true'
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-wix-installer.ps1 -Version $env:VERSION -AppExe .\target\release\microphone-utilities.exe
+          if ($LASTEXITCODE -ne 0) { throw "WiX installer build failed" }
+          $msi = ".\target\wix\microphone-utilities-v$env:VERSION-windows-x64.msi"
+          if (-not (Test-Path -LiteralPath $msi)) { throw "Missing built MSI: $msi" }
+
       - name: Package release assets
         if: steps.existing.outputs.exists != 'true'
         shell: pwsh
@@ -80,6 +105,7 @@ jobs:
             "-TrayExe", ".\target\release\microphone-utilities.exe",
             "-LeanExe", "$env:RUNNER_TEMP\mu-release-src\mu-lean.exe",
             "-SetupStub", "$env:RUNNER_TEMP\mu-release-src\mu-setup-stub.exe",
+            "-Msi", ".\target\wix\microphone-utilities-v$env:VERSION-windows-x64.msi",
             "-OutputDir", "$env:RUNNER_TEMP\mu-release"
           )
           pwsh @packageArgs
@@ -224,6 +250,15 @@ jobs:
 
           Write-Host "Setup, startup-mode, and uninstall smoke tests passed for v$env:VERSION."
 
+      - name: Smoke-test WiX MSI installer and uninstaller
+        if: steps.existing.outputs.exists != 'true'
+        shell: pwsh
+        run: |
+          $msi = Join-Path $env:RUNNER_TEMP "mu-release\microphone-utilities-v$env:VERSION-windows-x64.msi"
+          if (-not (Test-Path -LiteralPath $msi)) { throw "Missing MSI in release assets: $msi" }
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-installer.ps1 -Msi $msi -Version $env:VERSION
+          if ($LASTEXITCODE -ne 0) { throw "MSI installer checks failed" }
+
       - name: Publish GitHub release
         if: steps.existing.outputs.exists != 'true'
         shell: pwsh
@@ -232,7 +267,12 @@ jobs:
         run: |
           $releaseDir = Join-Path $env:RUNNER_TEMP "mu-release"
           $assets = Get-ChildItem -LiteralPath $releaseDir -File | Sort-Object Name | ForEach-Object { $_.FullName }
-          if ($assets.Count -lt 3) { throw "Expected packaged release assets in $releaseDir" }
-          gh release create "v$env:VERSION" @assets --target "$env:GITHUB_SHA" --title "Microphone Utilities v$env:VERSION" --notes-file RELEASE_NOTES.md
+          if ($assets.Count -lt 4) { throw "Expected packaged release assets in $releaseDir" }
+          $tag = "v$env:VERSION"
+          $ghArgs = @("release", "create", $tag) + $assets + @("--title", "Microphone Utilities $tag", "--notes-file", "RELEASE_NOTES.md")
+          if ($env:GITHUB_REF_TYPE -ne "tag") {
+            $ghArgs += @("--target", $env:GITHUB_SHA)
+          }
+          gh @ghArgs
           if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
-          Write-Host "Published release v$env:VERSION"
+          Write-Host "Published release $tag"

@@ -1,0 +1,102 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <!--
+    Microphone Utilities MSI installer (WiX v7, per-user scope).
+
+    This project is per-user by design: the app stores its settings under
+    %APPDATA%, uses HKCU for Start with Windows, clears its own tray/helper
+    processes over local IPC, and the built-in updater replaces the EXE in the
+    user's own install folder. Installing under %LOCALAPPDATA%\Programs needs
+    no administrator rights and keeps the updater and auto-start working
+    without elevation.
+  -->
+  <Package Name="Microphone Utilities"
+           Manufacturer="Microphone Utilities"
+           Version="$(var.Version)"
+           UpgradeCode="3bdd4028-6523-44b5-9303-1f9d1a064790"
+           Scope="perUser"
+           Language="1033"
+           InstallerVersion="500"
+           Compressed="yes">
+    <SummaryInformation Description="Microphone Utilities installer (per-user)"
+                        Manufacturer="Microphone Utilities" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <!-- The custom WixUI-based dialog set (UI.wxs) uses WIXUI_INSTALLDIR. -->
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+    <!-- Optional Desktop shortcut checkbox; 0 by default, can be set to 1 on the msiexec command line. -->
+    <Property Id="DESKTOP_SHORTCUT" Value="0" Secure="yes" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/VarishVJ/Microphone-Utilities" />
+
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtfFile)" />
+
+    <UIRef Id="MuInstallDirUI" />
+
+    <Feature Id="MainFeature"
+             Title="Microphone Utilities"
+             Description="Microphone Utilities application files and Start Menu shortcut."
+             Level="1">
+      <ComponentGroupRef Id="AppFiles" />
+      <ComponentRef Id="StartMenuShortcut" />
+      <ComponentRef Id="DesktopShortcut" />
+    </Feature>
+  </Package>
+
+  <!-- Default per-user install path: %LOCALAPPDATA%\Programs\Microphone Utilities -->
+  <Fragment>
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Microphone Utilities" />
+      </Directory>
+    </StandardDirectory>
+  </Fragment>
+
+  <Fragment>
+    <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
+      <Component Id="MainExecutable" Guid="caa7e1f5-7890-430e-9d8e-77f02d6825b3">
+        <File Id="AppExe" Source="$(var.AppExe)" KeyPath="yes" />
+      </Component>
+      <Component Id="ReadmeFile" Guid="e57b7a1f-3c78-429e-a892-01680054b9fc">
+        <File Id="Readme" Source="$(var.ReadmeFile)" />
+      </Component>
+      <Component Id="LicenseFile" Guid="11a9d1ac-a86d-4105-98cb-ceb21f844547">
+        <File Id="License" Source="$(var.LicenseFile)" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+
+  <Fragment>
+    <!-- Start Menu shortcut (always installed with the main feature). -->
+    <Component Id="StartMenuShortcut" Directory="ProgramMenuFolder" Guid="72eb19f7-aca3-4efc-a673-952dd8d92f4b">
+      <Shortcut Id="StartMenuShortcutLnk"
+                Name="Microphone Utilities"
+                Description="Microphone Utilities"
+                Target="[INSTALLFOLDER]microphone-utilities.exe"
+                WorkingDirectory="INSTALLFOLDER" />
+      <RegistryValue Root="HKCU" Key="Software\Microphone Utilities\Installer" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <!-- Optional Desktop shortcut, installed only when DESKTOP_SHORTCUT=1. -->
+    <Component Id="DesktopShortcut" Directory="DesktopFolder" Guid="aff7fab3-afdd-4beb-864b-510eff596f43" Condition="DESKTOP_SHORTCUT = 1">
+      <Shortcut Id="DesktopShortcutLnk"
+                Name="Microphone Utilities"
+                Description="Microphone Utilities"
+                Target="[INSTALLFOLDER]microphone-utilities.exe"
+                WorkingDirectory="INSTALLFOLDER" />
+      <RegistryValue Root="HKCU" Key="Software\Microphone Utilities\Installer" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+  </Fragment>
+
+  <Fragment>
+    <!-- Type 1 MSI custom action that opens the modern Explorer folder picker. -->
+    <Binary Id="MuBrowseDll" SourceFile="$(var.CustomActionDll)" />
+    <CustomAction Id="MuBrowseForFolder"
+                  BinaryRef="MuBrowseDll"
+                  DllEntry="MuBrowseForFolder"
+                  Execute="immediate"
+                  Return="ignore" />
+  </Fragment>
+</Wix>

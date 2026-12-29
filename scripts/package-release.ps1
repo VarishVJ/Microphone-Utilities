@@ -7,6 +7,7 @@ param(
     [string]$LeanExe,
     [Parameter(Mandatory = $true)]
     [string]$SetupStub,
+    [string]$Msi = "",
     [string]$RepoRoot = (Split-Path -Parent $PSScriptRoot),
     [string]$OutputDir = ""
 )
@@ -24,6 +25,9 @@ if ([string]::IsNullOrWhiteSpace($OutputDir)) {
 $TrayExe = (Resolve-Path $TrayExe).Path
 $LeanExe = (Resolve-Path $LeanExe).Path
 $SetupStub = (Resolve-Path $SetupStub).Path
+if (-not [string]::IsNullOrWhiteSpace($Msi)) {
+    $Msi = (Resolve-Path $Msi).Path
+}
 $RepoRoot = (Resolve-Path $RepoRoot).Path
 $readme = Join-Path $RepoRoot "README.md"
 $license = Join-Path $RepoRoot "LICENSE"
@@ -141,6 +145,11 @@ try {
 Remove-Item -Recurse -Force $stageRoot
 
 $assets = @($setupExe, $trayZip, $leanZip)
+if (-not [string]::IsNullOrWhiteSpace($Msi)) {
+    $msiDest = Join-Path $OutputDir "microphone-utilities-v$Version-windows-x64.msi"
+    Copy-Item -LiteralPath $Msi -Destination $msiDest -Force
+    $assets += $msiDest
+}
 $sums = New-Object System.Collections.Generic.List[string]
 foreach ($asset in $assets) {
     $name = Split-Path $asset -Leaf

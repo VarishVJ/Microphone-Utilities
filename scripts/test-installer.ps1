@@ -1,0 +1,206 @@
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$Msi,
+    [string]$Version = "",
+    [string]$LogDir = ""
+)
+
+$ErrorActionPreference = "Stop"
+
+$Msi = (Resolve-Path -LiteralPath $Msi).Path
+if ([string]::IsNullOrWhiteSpace($LogDir)) {
+    $LogDir = Join-Path $env:TEMP ("mu-msi-test-" + [guid]::NewGuid().ToString("N"))
+}
+New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+    $line = Select-String -Path (Join-Path $repoRoot "Cargo.toml") -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+    if (-not $line) { throw "Could not read version from Cargo.toml" }
+    $Version = $line.Matches[0].Groups[1].Value
+}
+
+function Invoke-Msi {
+    param([string[]]$Arguments)
+    $log = Join-Path $LogDir ("msiexec-" + [guid]::NewGuid().ToString("N") + ".log")
+    $argsWithLog = $Arguments + @("/l*v", $log)
+    $proc = Start-Process -FilePath "msiexec.exe" -ArgumentList $argsWithLog -Wait -PassThru
+    $proc.Refresh()
+    $code = $proc.ExitCode
+    if ($code -ne 0 -and $code -ne 3010) {
+        $tail = ""
+        if (Test-Path -LiteralPath $log) { $tail = (Get-Content -LiteralPath $log -Tail 40) -join "`n" }
+        throw "msiexec $($Arguments -join ' ') failed with exit code $code.`n$tail"
+    }
+}
+
+function Wait-PathGone {
+    param([string]$Path, [int]$TimeoutSeconds = 45)
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Test-Path -LiteralPath $Path) -and ((Get-Date) -lt $deadline)) {
+        Start-Sleep -Milliseconds 500
+    }
+    if (Test-Path -LiteralPath $Path) {
+        Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue | Out-Host
+        throw "Path was not removed: $Path"
+    }
+}
+
+function Find-MsiProduct {
+    $roots = @(
+        "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall",
+        "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall",
+        "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"
+    )
+    foreach ($root in $roots) {
+        if (-not (Test-Path $root)) { continue }
+        foreach ($key in Get-ChildItem -Path $root -ErrorAction SilentlyContinue) {
+            $props = Get-ItemProperty -Path $key.PSPath -ErrorAction SilentlyContinue
+            if ($null -ne $props -and $props.DisplayName -eq "Microphone Utilities") {
+                return $props
+            }
+        }
+    }
+    return $null
+}
+
+function Invoke-GuiExe {
+    param([string]$FilePath, [string[]]$ArgumentList = @())
+    $outFile = Join-Path $LogDir ("mu-out-" + [guid]::NewGuid().ToString("N") + ".txt")
+    $errFile = Join-Path $LogDir ("mu-err-" + [guid]::NewGuid().ToString("N") + ".txt")
+    $proc = Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -Wait -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+    $text = ""
+    if (Test-Path -LiteralPath $outFile) { $text += Get-Content -LiteralPath $outFile -Raw -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $errFile) { $text += Get-Content -LiteralPath $errFile -Raw -ErrorAction SilentlyContinue }
+    Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue
+    return [pscustomobject]@{ ExitCode = $proc.ExitCode; Output = $text }
+}
+
+function Query-MsiTable {
+    param($Database, [string]$Sql)
+    $view = $Database.GetType().InvokeMember("OpenView", "InvokeMethod", $null, $Database, @($Sql))
+    $view.GetType().InvokeMember("Execute", "InvokeMethod", $null, $view, $null)
+    $rows = New-Object System.Collections.Generic.List[string]
+    try {
+        while ($true) {
+            $record = $view.GetType().InvokeMember("Fetch", "InvokeMethod", $null, $view, $null)
+            if ($null -eq $record) { break }
+            $count = $record.GetType().InvokeMember("FieldCount", "GetProperty", $null, $record, $null)
+            $values = for ($i = 1; $i -le $count; $i++) {
+                $record.GetType().InvokeMember("StringData", "GetProperty", $null, $record, @($i))
+            }
+            $rows.Add(($values -join "`t"))
+        }
+    } finally {
+        $view.GetType().InvokeMember("Close", "InvokeMethod", $null, $view, $null)
+    }
+    return $rows.ToArray()
+}
+
+# 1) Inspect MSI tables: WiX v7 UI, modern folder picker action, desktop option, shortcuts, per-user scope.
+Write-Output "Checking MSI tables in $Msi"
+$installer = New-Object -ComObject WindowsInstaller.Installer
+$db = $installer.GetType().InvokeMember("OpenDatabase", "InvokeMethod", $null, $installer, @($Msi, 0))
+
+$dialogs = Query-MsiTable $db "SELECT ``Dialog`` FROM ``Dialog`` WHERE ``Dialog`` = 'MuInstallDirDlg'"
+if ($dialogs.Count -ne 1) { throw "Custom destination dialog MuInstallDirDlg is missing" }
+$legacyDialog = Query-MsiTable $db "SELECT ``Dialog`` FROM ``Dialog`` WHERE ``Dialog`` = 'BrowseDlg'"
+if ($legacyDialog.Count -ne 0) { throw "Legacy folder-tree BrowseDlg should not be in the MSI" }
+
+$ca = Query-MsiTable $db "SELECT ``Action``, ``Type``, ``Source``, ``Target`` FROM ``CustomAction`` WHERE ``Action`` = 'MuBrowseForFolder'"
+if ($ca.Count -ne 1) { throw "Custom action MuBrowseForFolder is missing" }
+$caFields = $ca[0] -split "`t"
+if ($caFields[1] -ne "1" -or $caFields[2] -ne "MuBrowseDll" -or $caFields[3] -ne "MuBrowseForFolder") {
+    throw "Unexpected MuBrowseForFolder custom action row: $($ca[0])"
+}
+$caBinary = Query-MsiTable $db "SELECT ``Name`` FROM ``Binary`` WHERE ``Name`` = 'MuBrowseDll'"
+if ($caBinary.Count -ne 1) { throw "Custom action DLL binary stream MuBrowseDll is missing" }
+
+$browseEvent = Query-MsiTable $db "SELECT ``Event``, ``Argument`` FROM ``ControlEvent`` WHERE ``Dialog_`` = 'MuInstallDirDlg' AND ``Control_`` = 'Browse'"
+if ($browseEvent.Count -ne 1 -or (($browseEvent[0] -split "`t")[0] -ne "DoAction") -or (($browseEvent[0] -split "`t")[1] -ne "MuBrowseForFolder")) {
+    throw "Browse button is not wired to MuBrowseForFolder: $($browseEvent -join '; ')"
+}
+
+$props = Query-MsiTable $db "SELECT ``Property``, ``Value`` FROM ``Property`` WHERE ``Property`` IN ('WIXUI_INSTALLDIR','DESKTOP_SHORTCUT','ALLUSERS','MSIINSTALLPERUSER','ProductName','ProductVersion','Manufacturer','ARPNOMODIFY')"
+$propMap = @{}
+foreach ($row in $props) {
+    $parts = $row -split "`t", 2
+    $propMap[$parts[0]] = $parts[1]
+}
+if ($propMap["WIXUI_INSTALLDIR"] -ne "INSTALLFOLDER") { throw "Unexpected WIXUI_INSTALLDIR: $($propMap['WIXUI_INSTALLDIR'])" }
+if ($propMap["DESKTOP_SHORTCUT"] -ne "0") { throw "Unexpected DESKTOP_SHORTCUT default: $($propMap['DESKTOP_SHORTCUT'])" }
+if ($propMap["ALLUSERS"] -ne "2" -or $propMap["MSIINSTALLPERUSER"] -ne "1") { throw "MSI is not per-user scoped" }
+if ($propMap["ProductVersion"] -ne $Version) { throw "Unexpected ProductVersion: $($propMap['ProductVersion'])" }
+if ($propMap["ProductName"] -ne "Microphone Utilities") { throw "Unexpected ProductName: $($propMap['ProductName'])" }
+
+$shortcuts = Query-MsiTable $db "SELECT ``Shortcut``, ``Directory_``, ``Name``, ``Target`` FROM ``Shortcut``"
+$startShortcut = @($shortcuts | Where-Object { ($_ -split "`t")[1] -eq "ProgramMenuFolder" -and ($_ -split "`t")[2] -eq "Microphone Utilities" })
+$desktopShortcut = @($shortcuts | Where-Object { ($_ -split "`t")[1] -eq "DesktopFolder" -and ($_ -split "`t")[2] -eq "Microphone Utilities" })
+if ($startShortcut.Count -ne 1) { throw "Start Menu shortcut row is missing: $($shortcuts -join '; ')" }
+if ($desktopShortcut.Count -ne 1) { throw "Desktop shortcut row is missing: $($shortcuts -join '; ')" }
+$desktopComponents = Query-MsiTable $db "SELECT ``Component``, ``Condition`` FROM ``Component`` WHERE ``Component`` = 'DesktopShortcut'"
+if ($desktopComponents.Count -ne 1 -or $desktopComponents[0] -notmatch "DESKTOP_SHORTCUT") {
+    throw "Desktop shortcut component is not conditional on DESKTOP_SHORTCUT: $($desktopComponents -join '; ')"
+}
+
+$startMenuDir = [Environment]::GetFolderPath("Programs")
+$desktopDir = [Environment]::GetFolderPath("Desktop")
+$startMenuLink = Join-Path $startMenuDir "Microphone Utilities.lnk"
+$desktopLink = Join-Path $desktopDir "Microphone Utilities.lnk"
+$defaultDir = Join-Path $env:LOCALAPPDATA "Programs\Microphone Utilities"
+
+function Assert-Installed {
+    param([string]$Dir, [bool]$ExpectDesktop)
+    foreach ($name in @("microphone-utilities.exe", "README.md", "LICENSE")) {
+        if (-not (Test-Path -LiteralPath (Join-Path $Dir $name))) { throw "Installed file missing: $Dir\$name" }
+    }
+    if (-not (Test-Path -LiteralPath $startMenuLink)) { throw "Start Menu shortcut missing: $startMenuLink" }
+    if ($ExpectDesktop) {
+        if (-not (Test-Path -LiteralPath $desktopLink)) { throw "Desktop shortcut missing: $desktopLink" }
+    } elseif (Test-Path -LiteralPath $desktopLink) {
+        throw "Desktop shortcut exists but DESKTOP_SHORTCUT was not enabled: $desktopLink"
+    }
+    $arp = Find-MsiProduct
+    if ($null -eq $arp) { throw "Microphone Utilities is not registered in Installed apps / Add or Remove Programs" }
+    if ($arp.DisplayVersion -ne $Version) { throw "ARP DisplayVersion mismatch: $($arp.DisplayVersion)" }
+    if ([string]::IsNullOrWhiteSpace($arp.UninstallString)) { throw "ARP entry has no UninstallString" }
+    $versionResult = Invoke-GuiExe -FilePath (Join-Path $Dir "microphone-utilities.exe") -ArgumentList @("--version")
+    if ($versionResult.ExitCode -ne 0) { throw "Installed executable --version failed with exit code $($versionResult.ExitCode)" }
+    if (-not $versionResult.Output.Contains($Version)) { throw "Installed executable reported an unexpected version: $($versionResult.Output)" }
+}
+
+function Assert-Uninstalled {
+    param([string]$Dir)
+    if (Test-Path -LiteralPath $Dir) { throw "Install directory still exists after uninstall: $Dir" }
+    if (Test-Path -LiteralPath $startMenuLink) { throw "Start Menu shortcut still exists after uninstall" }
+    if (Test-Path -LiteralPath $desktopLink) { throw "Desktop shortcut still exists after uninstall" }
+    if ($null -ne (Find-MsiProduct)) { throw "Installed apps entry still exists after uninstall" }
+}
+
+# Clean any previous per-user install from an earlier failed run.
+if ($null -ne (Find-MsiProduct)) {
+    Invoke-Msi @("/x", $Msi, "/qn", "/norestart")
+    Wait-PathGone $defaultDir
+}
+
+# 2) Default silent install (per-user LocalAppData, Start Menu shortcut, no Desktop shortcut), then uninstall.
+Write-Output "Testing default silent install and uninstall"
+Invoke-Msi @("/i", "`"$Msi`"", "/qn", "/norestart")
+Assert-Installed -Dir $defaultDir -ExpectDesktop $false
+Invoke-Msi @("/x", "`"$Msi`"", "/qn", "/norestart")
+Wait-PathGone $defaultDir
+Assert-Uninstalled -Dir $defaultDir
+
+# 3) Custom install directory + optional Desktop shortcut, then uninstall.
+$customDir = Join-Path $env:TEMP "mu-msi-custom-install"
+if (Test-Path -LiteralPath $customDir) { Remove-Item -LiteralPath $customDir -Recurse -Force }
+Write-Output "Testing custom install directory and Desktop shortcut option"
+Invoke-Msi @("/i", "`"$Msi`"", "/qn", "/norestart", "INSTALLFOLDER=`"$customDir`"", "DESKTOP_SHORTCUT=1")
+Assert-Installed -Dir $customDir -ExpectDesktop $true
+if (Test-Path -LiteralPath $defaultDir) { throw "Default directory was created during a custom-directory install: $defaultDir" }
+Invoke-Msi @("/x", "`"$Msi`"", "/qn", "/norestart")
+Wait-PathGone $customDir
+Assert-Uninstalled -Dir $customDir
+
+Remove-Item -LiteralPath $LogDir -Recurse -Force -ErrorAction SilentlyContinue
+Write-Output "MSI installer checks passed for v$Version."

@@ -30,3 +30,27 @@ jobs:
       - name: Test tray build
         if: runner.os == 'Windows'
         run: cargo test --locked --features tray
+
+  installer:
+    name: Windows MSI installer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Build tray release
+        run: cargo build --release --locked --features tray
+      - name: Build and test WiX v7 MSI installer
+        shell: pwsh
+        run: |
+          $line = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $line) { throw "Could not read version from Cargo.toml" }
+          $version = $line.Matches[0].Groups[1].Value
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-wix-installer.ps1 -Version $version -AppExe .\target\release\microphone-utilities.exe
+          if ($LASTEXITCODE -ne 0) { throw "WiX installer build failed" }
+          $msi = ".\target\wix\microphone-utilities-v$version-windows-x64.msi"
+          if (-not (Test-Path -LiteralPath $msi)) { throw "Missing built MSI: $msi" }
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-installer.ps1 -Msi $msi -Version $version
+          if ($LASTEXITCODE -ne 0) { throw "MSI installer checks failed" }
