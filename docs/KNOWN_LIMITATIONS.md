@@ -1,6 +1,6 @@
-# Known limitations (v1.0.3)
+# Known limitations (v1.1.0)
 
-v1.0.3 polishes and fixes the feature-complete v1.0.0 release; "complete" does not mean every
+v1.1.0 is a UI/UX release on the feature-complete v1.0.x line; "complete" does not mean every
 part is equally validated on every platform. This page states the exact
 support boundaries so expectations stay honest.
 

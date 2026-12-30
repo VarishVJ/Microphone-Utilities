@@ -1,6 +1,6 @@
 # Release checklist
 
-Use this checklist before tagging or publishing a release. The v1.0.3 release
+Use this checklist before tagging or publishing a release. The v1.1.0 release
 workflow (`.github/workflows/release.yml`) automates the Windows build, tests,
 packaging, smoke tests, and publish steps; this list covers the checks that need
 human review.

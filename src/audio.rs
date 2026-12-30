@@ -3,7 +3,7 @@ use crate::config::Config;
 use crate::dsp::{soft_limit, Processor};
 use crate::noise_profile;
 use crate::profile::{read_wav_mono, write_wav_mono, VoiceProfile};
-use crate::{AudioTelemetry, Cli, SharedState};
+use crate::{AudioTelemetry, SharedState};
 use anyhow::{anyhow, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::Mutex;
@@ -777,6 +777,87 @@ struct InputChain {
     ref_pos: usize,
 }
 
+/// Handle to a running listening test (processed microphone -> default playback
+/// device). Dropping or calling [`Self::stop`] ends the test and closes the
+/// audio streams.
+pub struct MonitorHandle {
+    state: Arc<SharedState>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MonitorHandle {
+    /// Stop the listening test and wait for its audio thread to close the
+    /// streams. Safe to call more than once.
+    pub fn stop(&mut self) {
+        self.state.running.store(false, Ordering::SeqCst);
+        self.state.audio_restart.store(true, Ordering::SeqCst);
+        self.state.loopback_stop.store(true, Ordering::SeqCst);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+        // The loopback thread observes loopback_stop and exits on its own; do
+        // not join here so a slow WASAPI read cannot block the UI thread.
+    }
+}
+
+impl Drop for MonitorHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Start a listening test using the same capture -> DSP -> output path as the
+/// live processor, but routed to the default playback device instead of the
+/// configured virtual-cable output. This lets the user hear the processed
+/// microphone while tuning isolation and other settings.
+#[cfg_attr(not(all(windows, feature = "gui")), allow(dead_code))]
+pub fn start_monitor(
+    profile_path: PathBuf,
+    mut cfg: Config,
+    profile: VoiceProfile,
+) -> Result<MonitorHandle> {
+    cfg.output = None;
+    cfg.sanitize();
+    // Check the hardware before spawning so an unavailable device reaches the
+    // UI as a normal error instead of starting a silent retry loop.
+    {
+        let host = cpal::default_host();
+        pick_input(&host, cfg.input.as_deref())?;
+        pick_output(&host, None)?;
+    }
+    let want_loopback = cfg.aec_enabled || cfg.loopback_reference;
+    let processor = Arc::new(Mutex::new(Processor::new(cfg, profile)));
+    let state = SharedState::new(profile_path.clone());
+    // AEC and loopback learning need the system-audio reference, just like the
+    // normal processor. On non-Windows spawn_loopback is a no-op.
+    if want_loopback && !state.loopback_started.swap(true, Ordering::SeqCst) {
+        if crate::loopback::spawn_loopback(
+            state.far_end.clone(),
+            state.far_history.clone(),
+            state.input_rate.clone(),
+            state.loopback_stop.clone(),
+        )
+        .is_none()
+        {
+            state.loopback_started.store(false, Ordering::SeqCst);
+        }
+    }
+    let thread_state = state.clone();
+    let join = std::thread::Builder::new()
+        .name("mu-monitor-audio".into())
+        .spawn(move || {
+            if let Err(e) = run_live(false, profile_path, processor, thread_state.clone()) {
+                eprintln!("[Microphone Utilities] listening test audio error: {:#}", e);
+                thread_state.running.store(false, Ordering::SeqCst);
+            }
+        })
+        .map_err(|e| anyhow!("failed to start listening test thread: {e}"))?;
+    Ok(MonitorHandle {
+        state,
+        join: Some(join),
+    })
+}
+
 /// Run the live input->process->output loop. Supervises the stream lifecycle so
 /// stream errors / unplugged devices trigger a reopen with backoff, and queued
 /// live config changes (FFT/hop geometry or input/output device switch) are
@@ -784,7 +865,7 @@ struct InputChain {
 /// Per-input-device adaptive noise-floor snapshots are loaded on start/switch
 /// and saved when leaving a device.
 pub fn run_live(
-    cli: Cli,
+    stats: bool,
     profile_path: PathBuf,
     processor: Arc<Mutex<Processor>>,
     state: Arc<SharedState>,
@@ -879,7 +960,7 @@ pub fn run_live(
         // stream while preserving the (possibly just imported) noise floor.
         processor.lock().reset_stream_state();
         let started = Instant::now();
-        match run_live_once(&cli, &cfg, &processor, &state) {
+        match run_live_once(stats, &cfg, &processor, &state) {
             Ok(()) => {
                 backoff = Duration::from_millis(250);
                 // If a stream failed immediately, avoid a tight reopen loop.
@@ -922,7 +1003,7 @@ fn sleep_interruptible(state: &SharedState, dur: Duration) {
 /// requested (`state.audio_restart`). Streams are dropped before returning so
 /// the caller can safely reconfigure the processor geometry.
 fn run_live_once(
-    cli: &Cli,
+    stats: bool,
     cfg: &Config,
     processor: &Arc<Mutex<Processor>>,
     state: &Arc<SharedState>,
@@ -1136,7 +1217,7 @@ fn run_live_once(
     let mut prev_status = last_status;
     while state.running.load(Ordering::SeqCst) && !state.audio_restart.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(100));
-        let interval = if cli.stats { Duration::from_secs(1) } else { Duration::from_secs(5) };
+        let interval = if stats { Duration::from_secs(1) } else { Duration::from_secs(5) };
         if last_status.elapsed() >= interval {
             // Snapshot under the lock, print after releasing it so the audio
             // callback is never blocked on stderr I/O.

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Microphone Utilities · UI test preview (v1.0.3)</title>
+  <title>Microphone Utilities · UI test preview (v1.1.0)</title>
   <link rel="icon" href="data:," />
   <link rel="stylesheet" href="styles.css" />
 </head>
@@ -13,7 +13,7 @@
       <div class="titlebar-brand">
         <img class="titlebar-icon" src="icon.png" alt="" />
         <span class="titlebar-name">Microphone Utilities</span>
-        <span class="version-pill">v1.0.3</span>
+        <span class="version-pill">v1.1.0</span>
       </div>
       <button class="caption" type="button" aria-label="Minimize" data-action="caption">
         <svg viewBox="0 0 14 14"><path d="M2 7h10" /></svg>
@@ -32,11 +32,15 @@
         <div class="nav-divider" role="separator"></div>
         <nav class="nav" id="nav-system" aria-label="System"></nav>
         <div class="sidebar-spacer"></div>
+        <button class="test-btn" id="test-btn" type="button" title="Plays the processed microphone through your default speakers or headphones so you can hear it.">Test microphone</button>
         <div class="proc-card" id="proc-card">
           <span class="status-dot" id="side-dot"></span>
           <span class="proc-text" id="side-proc">Processor stopped</span>
         </div>
-        <div class="profile-line" title="Profile and settings folder">Profile: profile.toml</div>
+        <div class="profile-pill" title="Profile and settings folder">
+          <span class="profile-label">Profile</span>
+          <span class="profile-name" id="profile-name-line">profile.toml</span>
+        </div>
       </aside>
 
       <main class="main">

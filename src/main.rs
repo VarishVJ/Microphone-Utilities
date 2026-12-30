@@ -1561,7 +1561,7 @@ fn run_processor_with(
     let audio_handle = thread::Builder::new()
         .name("mic-audio".into())
         .spawn(move || {
-            if let Err(e) = audio::run_live(audio_cli, audio_profile, audio_processor, audio_state.clone()) {
+            if let Err(e) = audio::run_live(audio_cli.stats, audio_profile, audio_processor, audio_state.clone()) {
                 eprintln!("[Microphone Utilities] audio error: {:#}", e);
                 audio_state.running.store(false, Ordering::SeqCst);
             }

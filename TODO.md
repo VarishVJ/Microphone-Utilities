@@ -2,6 +2,19 @@
 
 Tracking board for **Microphone Utilities**. See [README.md](README.md) for usage and [AGENTS.md](AGENTS.md) for agent notes, architecture, invariants, and verification recipes.
 
+## v1.1.0 UI/UX release (complete)
+
+v1.1.0 is a focused UI/UX update for the native Windows app and its web preview. It adds a microphone listening-test mode, moves all neural/audio-intelligence controls to the Features page, and fixes tooltip delay, alignment, wrapping, settings-card overflow, autoscroll speed and click swallowing, the close-button hover overlay, the maximized top edge, and the active-profile label.
+
+- [x] **Instant tooltips and cleaner typography:** hover descriptions show immediately; tooltip spacing and wrapping tuned; Tip bubble matches the compact button height; fractional font sizes removed; device rows use centered aligned rows.
+- [x] **Neural controls on Features:** neural speaker isolation, neural VAD, echo cancellation, loopback reference, neural strength, and echo-canceller length are rendered inside their matching Features cards; the Settings Audio intelligence card is removed.
+- [x] **Updates and Settings layout:** removed the tiny inline latest-release label next to Update status; wrapped long text and locked card widths so Settings cards keep rounded corners and fit inside the window.
+- [x] **Autoscroll:** faster ceiling and responsiveness; removed the "autoscroll active" hint; a full-window guard stays active during autoscroll so the first click only stops it, and the next click interacts normally. Web preview mirrors speed and click swallowing.
+- [x] **Window chrome:** the window border is skipped when maximized and while caption buttons are hovered, removing the close-button line overlay and the maximized top line.
+- [x] **Listening test:** new sidebar button starts/stops a processed-microphone monitor routed to the default speakers/headphones; settings apply live while testing; test stops before processor start or enrollment and on window close.
+- [x] **Sidebar polish:** styled active-profile pill with folder tooltip; status text and test button aligned.
+- [x] **Docs and release:** version 1.1.0 across Cargo, lockfile, WiX project, README, docs, issue template, web preview, and release notes; Linux tests and Windows cross-target check pass; release workflow publishes the full asset set and checksums.
+
 ## v1.0.3 polish and bug-fix release (complete)
 
 v1.0.3 is a full-project polish and bug-fix update. It fixes setup/installer/uninstaller edge cases, updater and settings-lock races, tray/startup-mode bugs, GUI/localization/web-preview issues, and audio/DSP/loopback/ML edge cases, then publishes the MSI, setup EXE, zips, checksums, and manifests. All items are complete; unscheduled ideas live in [docs/IDEAS.md](docs/IDEAS.md).
@@ -50,7 +63,7 @@ your desktop — see [docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md)).
 
 ## Remaining product / feature TODO
 
-Nothing open. Every action item on this board is complete as of v1.0.3. Unscheduled ideas are kept separately in [docs/IDEAS.md](docs/IDEAS.md), not on the TODO board.
+Nothing open. Every action item on this board is complete as of v1.1.0. Unscheduled ideas are kept separately in [docs/IDEAS.md](docs/IDEAS.md), not on the TODO board.
 
 ### Core audio quality
 - [x] **Neural speaker isolation (`--ml`):** self-contained quantized int8 MLP runtime (`src/ml.rs`, `MUML1` format with CRC-32) with embedded `assets/models/speaker_mask.muml` (30 → 18 → 25, 1,200 bytes), `--ml`/`--no-ml`, `--ml-strength`, `--ml-model <path>`, feature gate `neural-isolation`, and automatic DSP fallback on any model error. Trained by `scripts/train_ai_models.py` (stdlib only). This replaces ONNX/`ort` (unavailable in the offline build environment) — documented honestly.

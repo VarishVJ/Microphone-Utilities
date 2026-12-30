@@ -1,5 +1,5 @@
 /*
- * Test-only visual prototype for the native Microphone Utilities GUI (v1.0.3).
+ * Test-only visual prototype for the native Microphone Utilities GUI (v1.1.0).
  * This file is NOT shipped in the app or installers. It mirrors the native
  * layout, colors, typography, themes, icons, scrollbar, tooltips, Settings,
  * Updates, Features, Recommendations, Calibration, Windows accent, profiles,
@@ -84,7 +84,8 @@ const state = {
   enrollRemaining: 12,
   autoUpdate: true,
   updateMode: 'next-launch',
-  updateMessage: 'You are running v1.0.3, the latest release.',
+  updateMessage: 'You are running v1.1.0, the latest release.',
+  testMode: false,
   recEnabled: true,
   recDays: 30,
   recNever: {},
@@ -735,27 +736,6 @@ function renderSettings() {
       ${state.themePref === 'monochrome' ? '<div class="mono-note">The Monochrome theme ignores the accent color and uses grays only.</div>' : ''}
     </div>
     <div class="card">
-      <div class="card-title">Audio intelligence</div>
-      <div class="card-sub">Optional neural and echo-cancellation stages. Changes save to settings.toml and apply live to a running processor.</div>
-      <div class="switch-row ${featureInstalled('neural-isolation') ? '' : 'disabled'}" data-switch="mlEnabled" role="switch" tabindex="${featureInstalled('neural-isolation') ? '0' : '-1'}" aria-checked="${state.mlEnabled}" aria-disabled="${featureInstalled('neural-isolation') ? 'false' : 'true'}">
-        <div class="switch-text"><strong>Neural speaker isolation</strong><span>Blends a compact quantized neural mask with the DSP pipeline.</span></div>
-        <span class="switch ${state.mlEnabled ? 'on' : ''}"></span>
-      </div>
-      <div class="switch-row ${featureInstalled('neural-vad') ? '' : 'disabled'}" data-switch="neuralVad" role="switch" tabindex="${featureInstalled('neural-vad') ? '0' : '-1'}" aria-checked="${state.neuralVad}" aria-disabled="${featureInstalled('neural-vad') ? 'false' : 'true'}">
-        <div class="switch-text"><strong>Neural voice activity detection</strong><span>Blends a compact neural VAD probability with the DSP voice detector.</span></div>
-        <span class="switch ${state.neuralVad ? 'on' : ''}"></span>
-      </div>
-      <div class="switch-row ${featureInstalled('echo-cancellation') ? '' : 'disabled'}" data-switch="aec" role="switch" tabindex="${featureInstalled('echo-cancellation') ? '0' : '-1'}" aria-checked="${state.aec}" aria-disabled="${featureInstalled('echo-cancellation') ? 'false' : 'true'}">
-        <div class="switch-text"><strong>Echo cancellation (AEC)</strong><span>NLMS adaptive echo canceller using the Windows loopback reference.</span></div>
-        <span class="switch ${state.aec ? 'on' : ''}"></span>
-      </div>
-      <div class="switch-row ${featureInstalled('loopback-reference') ? '' : 'disabled'}" data-switch="loopback" role="switch" tabindex="${featureInstalled('loopback-reference') ? '0' : '-1'}" aria-checked="${state.loopback}" aria-disabled="${featureInstalled('loopback-reference') ? 'false' : 'true'}">
-        <div class="switch-text"><strong>WASAPI loopback reference</strong><span>Learns system audio as not-me so speaker playback is rejected.</span></div>
-        <span class="switch ${state.loopback ? 'on' : ''}"></span>
-      </div>
-      ${['neural-isolation', 'neural-vad', 'echo-cancellation', 'loopback-reference'].every(featureInstalled) ? '' : '<div class="mono-note">Not installed yet (enable on the Features page): install missing audio-intelligence modules to change these switches.</div>'}
-    </div>
-    <div class="card">
       <div class="card-title">Language</div>
       <div class="card-sub">Language for navigation, tray labels, and key status messages. Other text stays in English.</div>
       <div class="inline-actions">
@@ -804,11 +784,31 @@ function renderSettings() {
     </div>
     <div class="card">
       <div class="card-title">About</div>
-      <div class="card-sub">Microphone Utilities v1.0.3. Background voice isolation, neural AI, echo cancellation, auto-leveling, and stereo presence.</div>
+      <div class="card-sub">Microphone Utilities v1.1.0. Background voice isolation, neural AI, echo cancellation, auto-leveling, and stereo presence.</div>
       <div class="about-folder mono">Profile and settings folder: C:\\Users\\you\\AppData\\Roaming\\Microphone Utilities\\Microphone Utilities\\config</div>
       <div class="tip" style="margin-top:10px">Shortcuts: Ctrl+1..6 switch pages, F5 refreshes, Esc cancels color picking or autoscroll. Middle-click the page to start autoscroll; click again to stop.</div>
     </div>
     <div class="footer-space"></div>`;
+}
+
+function featureAiControls(f) {
+  const installed = featureInstalled(f.id);
+  const rows = {
+    'neural-isolation': ['mlEnabled', 'Neural speaker isolation', 'Blends a compact quantized neural mask with the DSP pipeline.'],
+    'neural-vad': ['neuralVad', 'Neural voice activity detection', 'Blends a compact neural VAD probability with the DSP voice detector.'],
+    'echo-cancellation': ['aec', 'Echo cancellation (AEC)', 'NLMS adaptive echo canceller using the Windows loopback reference.'],
+    'loopback-reference': ['loopback', 'WASAPI loopback reference', 'Learns system audio as not-me so speaker playback is rejected.'],
+  };
+  const row = rows[f.id];
+  if (!row || !installed) return '';
+  const [key, title, desc] = row;
+  return `
+          <div class="feature-controls">
+            <div class="switch-row" data-switch="${key}" role="switch" tabindex="0" aria-checked="${state[key]}" aria-disabled="false">
+              <div class="switch-text"><strong>${title}</strong><span>${desc}</span></div>
+              <span class="switch ${state[key] ? 'on' : ''}"></span>
+            </div>
+          </div>`;
 }
 
 function renderFeatures() {
@@ -831,6 +831,7 @@ function renderFeatures() {
           </div>
           <div class="feature-badges">${badges}</div>
           <div class="feature-desc">${f.desc}</div>
+          ${featureAiControls(f)}
           <div class="feature-divider"></div>
           <div class="feature-foot">
             <span class="feature-age">${f.installed ? `${f.age}.` : 'Not installed yet.'}</span>
@@ -952,6 +953,10 @@ function render() {
   document.getElementById('side-dot').classList.toggle('on', state.running);
   document.getElementById('proc-card').classList.toggle('on', state.running);
   document.getElementById('side-proc').textContent = state.running ? 'Processor running' : 'Processor stopped';
+  document.getElementById('profile-name-line').textContent = state.activeProfile || 'profile.toml';
+  const testBtn = document.getElementById('test-btn');
+  testBtn.classList.toggle('on', state.testMode);
+  testBtn.textContent = state.testMode ? 'Stop test' : 'Test microphone';
 
   const page = document.getElementById('page');
   const views = {
@@ -1043,7 +1048,7 @@ function bindPage() {
         render();
       } else if (a === 'check') {
         if (!featureInstalled('auto-update')) return;
-        state.updateMessage = 'Update check complete. You are running v1.0.3, the latest release.';
+        state.updateMessage = 'Update check complete. You are running v1.1.0, the latest release.';
         render();
       } else if (a === 'label-me') {
         if (!featureInstalled('voice-isolation')) return;
@@ -1415,19 +1420,37 @@ rail.addEventListener('pointerdown', (e) => {
    stops it. */
 let autoScroll = null;
 let autoRaf = 0;
-function stopAutoScroll() {
-  if (!autoScroll) return;
+let autoGuard = null;
+function removeAutoGuard() {
+  if (autoGuard) { autoGuard.remove(); autoGuard = null; }
+}
+function stopAutoScroll(keepGuard = false) {
+  if (!autoScroll) {
+    if (!keepGuard) removeAutoGuard();
+    return;
+  }
   autoScroll.ring.remove();
+  if (!keepGuard) removeAutoGuard();
   autoScroll = null;
   cancelAnimationFrame(autoRaf);
   document.removeEventListener('pointermove', onAutoMove, true);
-  document.removeEventListener('pointerdown', onAutoStop, true);
   document.removeEventListener('keydown', onAutoKey, true);
 }
 function onAutoMove(e) {
   if (autoScroll) autoScroll.pointer = { x: e.clientX, y: e.clientY };
 }
-function onAutoStop() { stopAutoScroll(); }
+function onAutoStop(e) {
+  if (e) { e.preventDefault(); e.stopPropagation(); }
+  if (!autoScroll) return;
+  // Keep the full-window guard through pointerup/click so the stopping click
+  // lands on the guard, never on the control underneath. It is removed just
+  // after the click event, so the next click works normally.
+  const guard = autoGuard;
+  stopAutoScroll(true);
+  document.addEventListener('pointerup', () => {
+    setTimeout(() => { if (autoGuard === guard) removeAutoGuard(); }, 0);
+  }, { once: true, capture: true });
+}
 function onAutoKey(e) { if (e.key === 'Escape') stopAutoScroll(); }
 function autoStep(now) {
   if (!autoScroll) return;
@@ -1436,8 +1459,8 @@ function autoStep(now) {
   const dy = autoScroll.pointer.y - autoScroll.y;
   const mag = Math.abs(dy);
   let dir = '';
-  if (mag > 16) {
-    const speed = Math.sign(dy) * Math.min((mag - 16) * 14, 2400);
+  if (mag > 10) {
+    const speed = Math.sign(dy) * Math.min((mag - 10) * 34, 6400);
     scrollArea.scrollTop += speed * dt;
     updateScrollbar();
     dir = dy > 0 ? 'down' : 'up';
@@ -1455,9 +1478,17 @@ scrollArea.addEventListener('pointerdown', (e) => {
   ring.style.left = `${e.clientX - host.left - 17}px`;
   ring.style.top = `${e.clientY - host.top - 17}px`;
   document.querySelector('.window').appendChild(ring);
+  autoGuard = document.createElement('div');
+  autoGuard.className = 'autoscroll-guard';
+  document.querySelector('.window').appendChild(autoGuard);
+  autoGuard.addEventListener('pointerdown', (e) => {
+    if (autoGuard) {
+      try { autoGuard.setPointerCapture(e.pointerId); } catch (_) { /* ignore */ }
+    }
+    onAutoStop(e);
+  }, true);
   autoScroll = { x: e.clientX, y: e.clientY, pointer: { x: e.clientX, y: e.clientY }, ring, last: performance.now() };
   document.addEventListener('pointermove', onAutoMove, true);
-  document.addEventListener('pointerdown', onAutoStop, true);
   document.addEventListener('keydown', onAutoKey, true);
   autoRaf = requestAnimationFrame(autoStep);
 });
@@ -1468,6 +1499,12 @@ document.querySelectorAll('.caption[data-action="caption"]').forEach((el) => {
     setToast(`${el.getAttribute('aria-label')} is handled by the native window in the desktop app.`);
     render();
   });
+});
+
+document.getElementById('test-btn').addEventListener('click', () => {
+  state.testMode = !state.testMode;
+  setToast(state.testMode ? 'Listening test started (preview only).' : 'Listening test stopped.');
+  render();
 });
 
 render();

@@ -901,6 +901,12 @@ fn apply_style_spacing(style: &mut egui::Style) {
     style.spacing.scroll.interact_background_opacity = 0.14;
     style.spacing.window_margin = egui::Margin::same(14);
     style.spacing.menu_margin = egui::Margin::same(8);
+    style.spacing.tooltip_width = 320.0;
+    // Show hover descriptions immediately instead of waiting for the pointer
+    // to rest for half a second.
+    style.interaction.tooltip_delay = 0.0;
+    style.interaction.tooltip_grace_time = 0.0;
+    style.interaction.show_tooltips_only_when_still = false;
 }
 
 fn configure_egui(ctx: &egui::Context) {
@@ -974,6 +980,8 @@ enum Tab {
 enum Action {
     StartProcessor,
     StopProcessor,
+    StartMonitor,
+    StopMonitor,
     ApplySound,
     Command(Vec<String>),
     RefreshDevices,
@@ -1052,9 +1060,9 @@ struct AutoScroll {
     origin: egui::Pos2,
 }
 
-const AUTOSCROLL_DEADZONE: f32 = 16.0;
-const AUTOSCROLL_GAIN: f32 = 14.0;
-const AUTOSCROLL_MAX_SPEED: f32 = 2400.0;
+const AUTOSCROLL_DEADZONE: f32 = 10.0;
+const AUTOSCROLL_GAIN: f32 = 34.0;
+const AUTOSCROLL_MAX_SPEED: f32 = 6400.0;
 
 /// Signed scroll speed in points per second for a vertical cursor offset from
 /// the autoscroll anchor. Positive means scroll down (pointer below the anchor).
@@ -1123,6 +1131,8 @@ struct GuiApp {
     pick_color: Option<egui::Color32>,
     /// Active middle-click autoscroll anchor, if any.
     autoscroll: Option<AutoScroll>,
+    /// Active listening test (processed mic to default playback), if any.
+    monitor: Option<crate::audio::MonitorHandle>,
     /// Last resolved Windows accent hex (for live updates when accent = "windows").
     win_accent_hex: String,
     autoscroll_eat_click: bool,
@@ -1213,6 +1223,7 @@ impl GuiApp {
             pick_wait_release: false,
             pick_color: None,
             autoscroll: None,
+            monitor: None,
             win_accent_hex,
             autoscroll_eat_click: false,
             last_win_accent_refresh: Instant::now(),
@@ -1684,6 +1695,7 @@ impl GuiApp {
             match self.ensure_tray_helper() {
                 Ok(()) => {
                     // No CancelClose: eframe closes this window and frees UI memory.
+                    self.stop_monitor_silent();
                     self.allow_close = true;
                 }
                 Err(e) => {
@@ -1694,7 +1706,37 @@ impl GuiApp {
                 }
             }
         } else {
+            self.stop_monitor_silent();
             self.allow_close = true;
+        }
+    }
+
+    /// Start a listening test so the processed microphone is played through the
+    /// default output device.
+    fn start_monitor_session(&mut self) -> Result<()> {
+        if self.monitor.is_some() {
+            return Ok(());
+        }
+        if self.enroll.is_some() {
+            return Err(anyhow!(
+                "Voice enrollment is still recording. Wait for it to finish before testing."
+            ));
+        }
+        let profile = VoiceProfile::load_or_default(&self.profile_path)?;
+        let mut cfg = self.cfg.clone();
+        // The listening test must play through normal speakers/headphones, not
+        // the virtual cable configured for app routing.
+        cfg.output = None;
+        cfg.sanitize();
+        features::apply_gates(&mut cfg, &self.state);
+        let handle = crate::audio::start_monitor(self.profile_path.clone(), cfg, profile)?;
+        self.monitor = Some(handle);
+        Ok(())
+    }
+
+    fn stop_monitor_silent(&mut self) {
+        if let Some(mut handle) = self.monitor.take() {
+            handle.stop();
         }
     }
 
@@ -1704,6 +1746,7 @@ impl GuiApp {
                 "Voice enrollment is still recording. Wait for it to finish before starting the processor."
             ));
         }
+        self.stop_monitor_silent();
         if crate::instance::exists(crate::instance::INSTANCE_MUTEX_NAME) {
             return Ok("Microphone Utilities is already running.".to_string());
         }
@@ -1733,9 +1776,18 @@ impl GuiApp {
 
     fn apply_sound(&mut self) -> Result<String> {
         self.save_merged_ui_cfg()?;
+        let had_monitor = self.monitor.is_some();
+        if had_monitor {
+            self.stop_monitor_silent();
+            self.start_monitor_session()?;
+        }
         let cfg = self.cfg.clone();
         if !self.live_running {
-            return Ok("Settings saved. Start the processor to use them.".to_string());
+            return Ok(if had_monitor {
+                "Settings saved and applied to the listening test.".to_string()
+            } else {
+                "Settings saved. Start the processor to use them.".to_string()
+            });
         }
         if !self.state.is_installed("ipc-control") {
             return Ok(
@@ -1787,7 +1839,11 @@ impl GuiApp {
                 ))
             }
         });
-        Ok("Settings saved; applying live controls...".to_string())
+        Ok(if had_monitor {
+            "Settings saved and applied to the listening test; applying live controls...".to_string()
+        } else {
+            "Settings saved; applying live controls...".to_string()
+        })
     }
 
     fn live_command(&mut self, cmd: Vec<String>) -> Result<String> {
@@ -1820,6 +1876,8 @@ impl GuiApp {
         if self.enroll.is_some() {
             return Ok("Voice enrollment is already recording.".to_string());
         }
+        // Enrollment needs the microphone, so end a listening test first.
+        self.stop_monitor_silent();
         // Save the currently selected microphone (merged with the newest file)
         // before the enrollment thread reloads settings from disk.
         self.save_merged_ui_cfg()?;
@@ -1879,9 +1937,30 @@ impl GuiApp {
             cmd.first().map(String::as_str),
             Some("me" | "not-me" | "profile" | "profile-save" | "auto-level" | "presence" | "noise-reset")
         ));
+        let resync_monitor = self.monitor.is_some()
+            && matches!(
+                &action,
+                Action::SetMl(_)
+                    | Action::SetMlStrength(_)
+                    | Action::SetNeuralVad(_)
+                    | Action::SetAec(_)
+                    | Action::SetAecTaps(_)
+                    | Action::SetLoopback(_)
+            );
         let result: Result<String> = match action {
             Action::StartProcessor => self.start_processor(),
             Action::StopProcessor => self.stop_processor(),
+            Action::StartMonitor => (|| {
+                self.start_monitor_session()?;
+                Ok("Listening test started. You are hearing the processed microphone through your default output device.".to_string())
+            })(),
+            Action::StopMonitor => (|| {
+                if self.monitor.is_none() {
+                    return Ok("The listening test is not running.".to_string());
+                }
+                self.stop_monitor_silent();
+                Ok("Listening test stopped.".to_string())
+            })(),
             Action::ApplySound => self.apply_sound(),
             Action::Command(cmd) => self.live_command(cmd),
             Action::RefreshDevices => {
@@ -2136,6 +2215,21 @@ impl GuiApp {
                     }
                 })
             })(),
+        };
+        // Neural/AEC/loopback controls save automatically, so apply them to a
+        // running listening test immediately instead of waiting for Apply.
+        let result = match result {
+            Ok(msg) if resync_monitor => {
+                self.stop_monitor_silent();
+                match self.start_monitor_session() {
+                    Ok(()) => Ok(msg),
+                    Err(e) => Err(anyhow!(
+                        "The listening test stopped and could not restart: {:#}",
+                        e
+                    )),
+                }
+            }
+            other => other,
         };
         match result {
             Ok(msg) => {
@@ -2421,9 +2515,10 @@ impl GuiApp {
         }
     }
 
-    fn draw_titlebar(&mut self, ctx: &egui::Context, p: &Palette) {
+    fn draw_titlebar(&mut self, ctx: &egui::Context, p: &Palette) -> bool {
         let lang = self.cfg.language.clone();
         let icon_id = self.icon_tex.id();
+        let mut caption_hovered = false;
         egui::TopBottomPanel::top("mu_titlebar")
             .exact_height(50.0)
             .show_separator_line(false)
@@ -2527,7 +2622,7 @@ impl GuiApp {
                     )
                 };
                 let close_rect = button_rect(1.0);
-                if caption_button(
+                let close_resp = caption_button(
                     ui,
                     p,
                     CaptionIcon::Close,
@@ -2535,9 +2630,9 @@ impl GuiApp {
                     p.close_hover,
                     p.close_hover_fg,
                 )
-                .on_hover_text(i18n::t(&lang, "window.close"))
-                .clicked()
-                {
+                .on_hover_text(i18n::t(&lang, "window.close"));
+                caption_hovered |= close_resp.hovered();
+                if close_resp.clicked() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 let maximized = self.window_is_maximized();
@@ -2547,10 +2642,10 @@ impl GuiApp {
                     (CaptionIcon::Maximize, i18n::t(&lang, "window.maximize"))
                 };
                 let max_rect = button_rect(2.0);
-                if caption_button(ui, p, icon, max_rect, p.hover, p.text)
-                    .on_hover_text(tip)
-                    .clicked()
-                {
+                let max_resp = caption_button(ui, p, icon, max_rect, p.hover, p.text)
+                    .on_hover_text(tip);
+                caption_hovered |= max_resp.hovered();
+                if max_resp.clicked() {
                     self.toggle_maximize();
                 }
                 let min_tip = if self.cfg.close_to_tray && self.tray_available() {
@@ -2559,17 +2654,18 @@ impl GuiApp {
                     i18n::t(&lang, "window.minimize")
                 };
                 let min_rect = button_rect(3.0);
-                if caption_button(ui, p, CaptionIcon::Minimize, min_rect, p.hover, p.text)
-                    .on_hover_text(min_tip)
-                    .clicked()
-                {
+                let min_resp = caption_button(ui, p, CaptionIcon::Minimize, min_rect, p.hover, p.text)
+                    .on_hover_text(min_tip);
+                caption_hovered |= min_resp.hovered();
+                if min_resp.clicked() {
                     self.minimize_window(ctx);
                 }
 
             });
+        caption_hovered
     }
 
-    fn draw_sidebar(&mut self, ctx: &egui::Context, p: &Palette) {
+    fn draw_sidebar(&mut self, ctx: &egui::Context, p: &Palette, actions: &mut Vec<Action>) {
         egui::SidePanel::left("mu_nav")
             .resizable(false)
             .exact_width(236.0)
@@ -2601,7 +2697,7 @@ impl GuiApp {
                 }
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.add_space(4.0);
+                    ui.add_space(2.0);
                     let file_name = if self.cfg.profile_name.is_empty() {
                         self.profile_path
                             .file_name()
@@ -2616,32 +2712,54 @@ impl GuiApp {
                         .parent()
                         .map(|p| p.display().to_string())
                         .unwrap_or_default();
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{}: {}",
-                            i18n::t(&lang, "home.profile_name"),
-                            file_name
-                        ))
-                        .size(12.0)
-                        .color(p.muted),
-                    )
-                    .on_hover_text(i18n::fmt(
+                    // Match the status card with a compact profile pill so the
+                    // active profile looks intentional instead of floating text.
+                    let profile_pill = egui::Frame::new()
+                        .fill(p.input)
+                        .stroke(egui::Stroke::new(1.0_f32, p.border))
+                        .corner_radius(egui::CornerRadius::same(11))
+                        .inner_margin(egui::Margin::symmetric(11, 9))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(
+                                    egui::RichText::new(i18n::t(&lang, "home.profile_name"))
+                                        .size(12.0)
+                                        .color(p.muted),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&file_name)
+                                                    .font(display_font(13.0))
+                                                    .color(p.text),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
+                                );
+                            });
+                        });
+                    profile_pill.response.on_hover_text(i18n::fmt(
                         &lang,
                         "settings.folder",
                         &[("path", &format!("\n{}", folder))],
                     ));
-                    ui.add_space(10.0);
+                    ui.add_space(8.0);
                     egui::Frame::new()
                         .fill(p.card)
                         .stroke(egui::Stroke::new(1.0_f32, p.border))
                         .corner_radius(egui::CornerRadius::same(13))
-                        .inner_margin(egui::Margin::symmetric(12, 11))
+                        .inner_margin(egui::Margin::symmetric(12, 10))
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 let (rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(12.0, 14.0),
+                                    egui::vec2(12.0, 16.0),
                                     egui::Sense::hover(),
                                 );
                                 let color = if self.live_running {
@@ -2666,11 +2784,30 @@ impl GuiApp {
                                             "status.stopped"
                                         },
                                     ))
-                                    .size(13.0)
+                                    .font(display_font(13.0))
                                     .color(if self.live_running { p.text } else { p.muted }),
                                 );
                             });
                         });
+                    ui.add_space(10.0);
+                    let test_active = self.monitor.is_some();
+                    let test_label = i18n::t(
+                        &lang,
+                        if test_active {
+                            "home.test_mode_stop"
+                        } else {
+                            "home.test_mode"
+                        },
+                    );
+                    let test_resp = sidebar_test_button(ui, p, test_label, test_active)
+                        .on_hover_text(i18n::t(&lang, "home.test_mode_hint"));
+                    if test_resp.clicked() {
+                        actions.push(if test_active {
+                            Action::StopMonitor
+                        } else {
+                            Action::StartMonitor
+                        });
+                    }
                 });
             });
     }
@@ -2945,84 +3082,28 @@ impl GuiApp {
             let outputs = self.devices_out.clone();
             let mut cfg_input = self.cfg.input.clone();
             let mut cfg_output = self.cfg.output.clone();
-            let combo_w = (ui.available_width() - 200.0).clamp(240.0, 500.0);
 
-            egui::Grid::new("mu_device_grid")
-                .num_columns(2)
-                .spacing([18.0, 14.0])
-                .show(ui, |ui| {
-                    ui.label(
-                        egui::RichText::new(i18n::t(&lang, "home.input_device"))
-                            .size(14.0)
-                            .color(p.text),
-                    );
-                    let label = cfg_input
-                        .clone()
-                        .unwrap_or_else(|| i18n::t(&lang, "home.system_default").to_string());
-                    egui::ComboBox::from_id_salt("mu_input_device")
-                        .width(combo_w)
-                        .selected_text(label)
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_label(cfg_input.is_none(), i18n::t(&lang, "home.system_default"))
-                                .clicked()
-                            {
-                                cfg_input = None;
-                            }
-                            for name in &inputs {
-                                let selected = cfg_input.as_deref() == Some(name.as_str());
-                                if ui.selectable_label(selected, name).clicked() {
-                                    cfg_input = Some(name.clone());
-                                }
-                            }
-                            if let Some(cur) = &cfg_input {
-                                if !inputs.iter().any(|n| n == cur) {
-                                    ui.label(i18n::fmt(
-                                        &lang,
-                                        "home.custom_device",
-                                        &[("name", cur)],
-                                    ));
-                                }
-                            }
-                        });
-                    ui.end_row();
-                    ui.label(
-                        egui::RichText::new(i18n::t(&lang, "home.output_device"))
-                            .size(14.0)
-                            .color(p.text),
-                    );
-                    let label = cfg_output
-                        .clone()
-                        .unwrap_or_else(|| i18n::t(&lang, "home.system_default").to_string());
-                    egui::ComboBox::from_id_salt("mu_output_device")
-                        .width(combo_w)
-                        .selected_text(label)
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_label(cfg_output.is_none(), i18n::t(&lang, "home.system_default"))
-                                .clicked()
-                            {
-                                cfg_output = None;
-                            }
-                            for name in &outputs {
-                                let selected =
-                                    cfg_output.as_deref() == Some(name.as_str());
-                                if ui.selectable_label(selected, name).clicked() {
-                                    cfg_output = Some(name.clone());
-                                }
-                            }
-                            if let Some(cur) = &cfg_output {
-                                if !outputs.iter().any(|n| n == cur) {
-                                    ui.label(i18n::fmt(
-                                        &lang,
-                                        "home.custom_device",
-                                        &[("name", cur)],
-                                    ));
-                                }
-                            }
-                        });
-                    ui.end_row();
-                });
+            // Two centered rows instead of a Grid: fixed-width label columns
+            // keep the labels and combo boxes vertically centered and aligned.
+            device_combo_row(
+                ui,
+                p,
+                &lang,
+                i18n::t(&lang, "home.input_device"),
+                "mu_input_device",
+                &mut cfg_input,
+                &inputs,
+            );
+            ui.add_space(12.0);
+            device_combo_row(
+                ui,
+                p,
+                &lang,
+                i18n::t(&lang, "home.output_device"),
+                "mu_output_device",
+                &mut cfg_output,
+                &outputs,
+            );
             ui.add_space(16.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
@@ -3289,7 +3370,7 @@ impl GuiApp {
                     ui.label(title_text(f.name, 17.0, p.heading));
                     ui.label(
                         egui::RichText::new(format!("({})", f.id))
-                            .size(12.5)
+                            .size(13.0)
                             .color(p.faint),
                     );
                 });
@@ -3319,11 +3400,20 @@ impl GuiApp {
                     }
                 });
                 ui.add_space(14.0);
-                ui.label(
-                    egui::RichText::new(f.description)
-                        .size(14.0)
-                        .color(p.muted),
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(f.description)
+                            .size(14.0)
+                            .color(p.muted),
+                    )
+                    .wrap(),
                 );
+                if installed && matches!(f.id, "neural-isolation" | "neural-vad" | "echo-cancellation" | "loopback-reference") {
+                    ui.add_space(14.0);
+                    ui.separator();
+                    ui.add_space(14.0);
+                    feature_audio_controls(ui, p, &lang, f.id, &mut self.cfg, actions);
+                }
                 ui.add_space(18.0);
                 ui.separator();
                 ui.add_space(16.0);
@@ -3395,25 +3485,19 @@ impl GuiApp {
             i18n::t(&lang, "updates.subtitle"),
         );
         card(ui, p, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(title_text(i18n::t(&lang, "updates.status"), 17.0, p.heading));
-                if let Some(v) = &self.update.latest_version {
-                    ui.label(
-                        egui::RichText::new(i18n::fmt(&lang, "updates.latest", &[("v", v)]))
-                            .size(13.0)
-                            .color(p.muted),
-                    );
-                }
-            });
-            ui.add_space(6.0);
+            ui.label(title_text(i18n::t(&lang, "updates.status"), 17.0, p.heading));
+            ui.add_space(12.0);
             ui.horizontal(|ui| {
                 if self.update.busy() {
                     ui.spinner();
                 }
-                ui.label(
-                    egui::RichText::new(&self.update.message)
-                        .size(14.0)
-                        .color(if self.update.busy() { p.accent } else { p.text }),
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&self.update.message)
+                            .size(14.0)
+                            .color(if self.update.busy() { p.accent } else { p.text }),
+                    )
+                    .wrap(),
                 );
             });
             if let Some(v) = &self.update.pending_version {
@@ -3837,149 +3921,6 @@ impl GuiApp {
                         .color(p.warning),
                 );
             }
-        });
-
-        ui.add_space(18.0);
-        card(ui, p, |ui| {
-            ui.label(title_text(i18n::t(&lang, "settings.ai_title"), 17.0, p.heading));
-            ui.add_space(5.0);
-            ui.label(
-                egui::RichText::new(i18n::t(&lang, "settings.ai_desc"))
-                    .size(14.0)
-                    .color(p.muted),
-            );
-            ui.add_space(14.0);
-            if toggle_row(
-                ui,
-                p,
-                self.cfg.ml_enabled,
-                self.state.is_installed("neural-isolation"),
-                i18n::t(&lang, "settings.ai_ml"),
-                i18n::t(&lang, "settings.ai_ml_desc"),
-            )
-            .clicked()
-            {
-                actions.push(Action::SetMl(!self.cfg.ml_enabled));
-            }
-            ui.add_space(8.0);
-            if toggle_row(
-                ui,
-                p,
-                self.cfg.neural_vad,
-                self.state.is_installed("neural-vad"),
-                i18n::t(&lang, "settings.ai_vad"),
-                i18n::t(&lang, "settings.ai_vad_desc"),
-            )
-            .clicked()
-            {
-                actions.push(Action::SetNeuralVad(!self.cfg.neural_vad));
-            }
-            ui.add_space(8.0);
-            if toggle_row(
-                ui,
-                p,
-                self.cfg.aec_enabled,
-                self.state.is_installed("echo-cancellation"),
-                i18n::t(&lang, "settings.ai_aec"),
-                i18n::t(&lang, "settings.ai_aec_desc"),
-            )
-            .clicked()
-            {
-                actions.push(Action::SetAec(!self.cfg.aec_enabled));
-            }
-            ui.add_space(8.0);
-            if toggle_row(
-                ui,
-                p,
-                self.cfg.loopback_reference,
-                self.state.is_installed("loopback-reference"),
-                i18n::t(&lang, "settings.ai_loopback"),
-                i18n::t(&lang, "settings.ai_loopback_desc"),
-            )
-            .clicked()
-            {
-                actions.push(Action::SetLoopback(!self.cfg.loopback_reference));
-            }
-            let missing: Vec<&str> = [
-                ("neural-isolation", "Neural speaker isolation"),
-                ("neural-vad", "Neural VAD"),
-                ("echo-cancellation", "Echo cancellation"),
-                ("loopback-reference", "Loopback reference"),
-            ]
-            .iter()
-            .filter(|(id, _)| !self.state.is_installed(id))
-            .map(|(_, name)| *name)
-            .collect();
-            if !missing.is_empty() {
-                ui.add_space(10.0);
-                ui.label(
-                    egui::RichText::new(i18n::fmt(
-                        &lang,
-                        "settings.missing_features",
-                        &[("names", &missing.join(", "))],
-                    ))
-                    .size(13.0)
-                    .color(p.warning),
-                );
-            }
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
-                ui.allocate_ui_with_layout(
-                    egui::vec2(156.0, 34.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.label(
-                            egui::RichText::new(i18n::t(&lang, "settings.neural_strength"))
-                                .size(14.0)
-                                .color(p.text),
-                        );
-                    },
-                );
-                let ml_installed = self.state.is_installed("neural-isolation");
-                let resp = ui.add_enabled(
-                    ml_installed,
-                    egui::Slider::new(&mut self.cfg.ml_strength, 0.0..=1.0).fixed_decimals(2),
-                );
-                if ml_installed && (resp.drag_stopped() || (resp.changed() && !resp.dragged())) {
-                    actions.push(Action::SetMlStrength(self.cfg.ml_strength));
-                }
-                ui.label(
-                    egui::RichText::new(i18n::t(&lang, "settings.neural_strength_hint"))
-                        .size(12.0)
-                        .color(p.muted),
-                );
-            });
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
-                ui.allocate_ui_with_layout(
-                    egui::vec2(156.0, 34.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.label(
-                            egui::RichText::new(i18n::t(&lang, "settings.aec_taps"))
-                                .size(14.0)
-                                .color(p.text),
-                        );
-                    },
-                );
-                let aec_installed = self.state.is_installed("echo-cancellation");
-                let resp = ui.add_enabled(
-                    aec_installed,
-                    egui::Slider::new(&mut self.cfg.aec_taps, 64..=2048)
-                        .logarithmic(true)
-                        .fixed_decimals(0),
-                );
-                if aec_installed && (resp.drag_stopped() || (resp.changed() && !resp.dragged())) {
-                    actions.push(Action::SetAecTaps(self.cfg.aec_taps));
-                }
-                ui.label(
-                    egui::RichText::new(i18n::t(&lang, "settings.aec_taps_hint"))
-                        .size(12.0)
-                        .color(p.muted),
-                );
-            });
         });
 
         ui.add_space(18.0);
@@ -4550,12 +4491,13 @@ fn meter_bar(
 }
 
 /// Draw the middle-click autoscroll ring at the anchor plus direction chevrons.
+/// No text popup is shown: the ring is enough, and the first click stops the
+/// autoscroll without activating anything under the pointer.
 fn draw_autoscroll_overlay(
     ctx: &egui::Context,
     p: &Palette,
     origin: egui::Pos2,
     pointer: egui::Pos2,
-    hint: &str,
 ) {
     let painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Tooltip,
@@ -4564,20 +4506,6 @@ fn draw_autoscroll_overlay(
     painter.circle_filled(origin, 17.0, alpha(p.bg, 210));
     painter.circle_stroke(origin, 17.0, egui::Stroke::new(2.0_f32, p.accent));
     painter.circle_filled(origin, 4.5, p.accent);
-    let hint_font = egui::FontId::new(12.0, egui::FontFamily::Proportional);
-    let galley = painter.layout_no_wrap(hint.to_string(), hint_font, p.text);
-    let pill = egui::Rect::from_min_size(
-        egui::pos2(origin.x + 22.0, origin.y - 14.0),
-        egui::vec2(galley.size().x + 16.0, galley.size().y + 10.0),
-    );
-    painter.rect(
-        pill,
-        egui::CornerRadius::same(9),
-        alpha(p.card, 238),
-        egui::Stroke::new(1.0_f32, p.border_strong),
-        egui::StrokeKind::Inside,
-    );
-    painter.galley(pill.min + egui::vec2(8.0, 5.0), galley, p.text);
     let dy = pointer.y - origin.y;
     let dir = if dy > AUTOSCROLL_DEADZONE {
         1.0_f32
@@ -4600,11 +4528,11 @@ fn draw_autoscroll_overlay(
 }
 
 fn tip_bubble(ui: &mut egui::Ui, p: &Palette, tip: &str) -> egui::Response {
-    let font = display_font(12.0);
+    let font = display_font(13.0);
     let galley = ui
         .painter()
         .layout_no_wrap("Tip".to_string(), font.clone(), p.muted);
-    let size = egui::vec2(24.0 + galley.size().x + 12.0, 28.0);
+    let size = egui::vec2(26.0 + galley.size().x + 14.0, 34.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
     let hovered = resp.hovered();
     let fill = if hovered { p.accent_soft } else { p.input };
@@ -4613,20 +4541,20 @@ fn tip_bubble(ui: &mut egui::Ui, p: &Palette, tip: &str) -> egui::Response {
     let painter = ui.painter();
     painter.rect(
         rect,
-        egui::CornerRadius::same(14),
+        egui::CornerRadius::same(17),
         fill,
         egui::Stroke::new(1.0_f32, stroke_color),
         egui::StrokeKind::Inside,
     );
-    let ic = egui::pos2(rect.min.x + 13.0, rect.center().y);
-    painter.circle_stroke(ic, 6.2, egui::Stroke::new(1.4_f32, fg));
-    painter.circle_filled(egui::pos2(ic.x, ic.y - 2.8), 0.95, fg);
+    let ic = egui::pos2(rect.min.x + 15.0, rect.center().y);
+    painter.circle_stroke(ic, 6.4, egui::Stroke::new(1.5_f32, fg));
+    painter.circle_filled(egui::pos2(ic.x, ic.y - 2.9), 0.95, fg);
     painter.line_segment(
-        [egui::pos2(ic.x, ic.y - 0.7), egui::pos2(ic.x, ic.y + 2.9)],
-        egui::Stroke::new(1.4_f32, fg),
+        [egui::pos2(ic.x, ic.y - 0.7), egui::pos2(ic.x, ic.y + 3.0)],
+        egui::Stroke::new(1.5_f32, fg),
     );
     painter.text(
-        egui::pos2(rect.min.x + 24.0, rect.center().y),
+        egui::pos2(rect.min.x + 28.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         "Tip",
         font,
@@ -4635,11 +4563,14 @@ fn tip_bubble(ui: &mut egui::Ui, p: &Palette, tip: &str) -> egui::Response {
     let tip = tip.to_string();
     let text_color = p.text;
     resp.on_hover_ui(move |ui| {
-        ui.set_max_width(310.0);
-        ui.label(
-            egui::RichText::new(&tip)
-                .size(13.0)
-                .color(text_color),
+        ui.set_max_width(300.0);
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(&tip)
+                    .size(14.0)
+                    .color(text_color),
+            )
+            .wrap(),
         );
     })
 }
@@ -4652,7 +4583,10 @@ fn card<R>(ui: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::Ui) -> R)
         .inner_margin(egui::Margin::symmetric(24, 22))
         .shadow(p.card_shadow())
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
+            // Lock the inner width to the card's own content area so a wide
+            // child cannot stretch the frame past the right window edge.
+            let inner_w = ui.available_width();
+            ui.set_width(inner_w);
             add(ui)
         })
         .inner
@@ -4661,10 +4595,13 @@ fn card<R>(ui: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::Ui) -> R)
 fn page_heading(ui: &mut egui::Ui, p: &Palette, title: &str, subtitle: &str) {
     ui.label(title_text(title, 27.0, p.heading));
     ui.add_space(5.0);
-    ui.label(
-        egui::RichText::new(subtitle)
-            .size(15.0)
-            .color(p.muted),
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(subtitle)
+                .size(15.0)
+                .color(p.muted),
+        )
+        .wrap(),
     );
     ui.add_space(22.0);
 }
@@ -4913,6 +4850,210 @@ fn styled_button_sized(
     resp
 }
 
+/// Neural/audio-intelligence controls rendered inside their matching feature
+/// cards on the Features page. The Settings page no longer hosts these.
+fn feature_audio_controls(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    lang: &str,
+    feature_id: &str,
+    cfg: &mut Config,
+    actions: &mut Vec<Action>,
+) {
+    match feature_id {
+        "neural-isolation" => {
+            if toggle_row(
+                ui,
+                p,
+                cfg.ml_enabled,
+                true,
+                i18n::t(lang, "settings.ai_ml"),
+                i18n::t(lang, "settings.ai_ml_desc"),
+            )
+            .clicked()
+            {
+                actions.push(Action::SetMl(!cfg.ml_enabled));
+            }
+            ui.add_space(12.0);
+            let mut resp = None;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(156.0, 34.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(
+                            egui::RichText::new(i18n::t(lang, "settings.neural_strength"))
+                                .size(14.0)
+                                .color(p.text),
+                        );
+                    },
+                );
+                ui.spacing_mut().slider_width = 210.0;
+                resp = Some(ui.add(
+                    egui::Slider::new(&mut cfg.ml_strength, 0.0..=1.0).fixed_decimals(2),
+                ));
+            });
+            if let Some(resp) = resp {
+                if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                    actions.push(Action::SetMlStrength(cfg.ml_strength));
+                }
+            }
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(i18n::t(lang, "settings.neural_strength_hint"))
+                        .size(13.0)
+                        .color(p.muted),
+                )
+                .wrap(),
+            );
+        }
+        "neural-vad" => {
+            if toggle_row(
+                ui,
+                p,
+                cfg.neural_vad,
+                true,
+                i18n::t(lang, "settings.ai_vad"),
+                i18n::t(lang, "settings.ai_vad_desc"),
+            )
+            .clicked()
+            {
+                actions.push(Action::SetNeuralVad(!cfg.neural_vad));
+            }
+        }
+        "echo-cancellation" => {
+            if toggle_row(
+                ui,
+                p,
+                cfg.aec_enabled,
+                true,
+                i18n::t(lang, "settings.ai_aec"),
+                i18n::t(lang, "settings.ai_aec_desc"),
+            )
+            .clicked()
+            {
+                actions.push(Action::SetAec(!cfg.aec_enabled));
+            }
+            ui.add_space(12.0);
+            let mut resp = None;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(156.0, 34.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(
+                            egui::RichText::new(i18n::t(lang, "settings.aec_taps"))
+                                .size(14.0)
+                                .color(p.text),
+                        );
+                    },
+                );
+                ui.spacing_mut().slider_width = 210.0;
+                resp = Some(ui.add(
+                    egui::Slider::new(&mut cfg.aec_taps, 64..=2048)
+                        .logarithmic(true)
+                        .fixed_decimals(0),
+                ));
+            });
+            if let Some(resp) = resp {
+                if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                    actions.push(Action::SetAecTaps(cfg.aec_taps));
+                }
+            }
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(i18n::t(lang, "settings.aec_taps_hint"))
+                        .size(13.0)
+                        .color(p.muted),
+                )
+                .wrap(),
+            );
+        }
+        "loopback-reference" => {
+            if toggle_row(
+                ui,
+                p,
+                cfg.loopback_reference,
+                true,
+                i18n::t(lang, "settings.ai_loopback"),
+                i18n::t(lang, "settings.ai_loopback_desc"),
+            )
+            .clicked()
+            {
+                actions.push(Action::SetLoopback(!cfg.loopback_reference));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Centered label + device combo row. The label column has a shared width so
+/// the input and output rows line up, and the combo width always fits inside
+/// the card instead of overflowing to the right.
+fn device_combo_row(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    lang: &str,
+    label: &str,
+    id_salt: &str,
+    selected: &mut Option<String>,
+    options: &[String],
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 14.0;
+        let avail = ui.available_width();
+        let label_w = (avail * 0.36).clamp(132.0, 196.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(label_w, 34.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(label)
+                            .size(14.0)
+                            .color(p.text),
+                    )
+                    .truncate(),
+                );
+            },
+        );
+        let combo_w = (avail - label_w - 14.0).clamp(140.0, 520.0);
+        let selected_label = selected
+            .clone()
+            .unwrap_or_else(|| i18n::t(lang, "home.system_default").to_string());
+        egui::ComboBox::from_id_salt(id_salt)
+            .width(combo_w)
+            .selected_text(selected_label)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(selected.is_none(), i18n::t(lang, "home.system_default"))
+                    .clicked()
+                {
+                    *selected = None;
+                }
+                for name in options {
+                    let is_selected = selected.as_deref() == Some(name.as_str());
+                    if ui.selectable_label(is_selected, name).clicked() {
+                        *selected = Some(name.clone());
+                    }
+                }
+                if let Some(cur) = selected {
+                    if !options.iter().any(|n| n == cur) {
+                        ui.label(i18n::fmt(
+                            lang,
+                            "home.custom_device",
+                            &[("name", cur)],
+                        ));
+                    }
+                }
+            });
+    });
+}
+
 fn sidebar_divider(ui: &mut egui::Ui, p: &Palette) {
     ui.horizontal(|ui| {
         ui.add_space(8.0);
@@ -4922,6 +5063,78 @@ fn sidebar_divider(ui: &mut egui::Ui, p: &Palette) {
         ui.painter()
             .rect_filled(rect, egui::CornerRadius::ZERO, p.border);
     });
+}
+
+/// Standalone sidebar listening-test button. Shows a headphone glyph and
+/// switches to the soft accent style while the test is active.
+fn sidebar_test_button(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    label: &str,
+    active: bool,
+) -> egui::Response {
+    let height = 38.0;
+    let width = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+    let hovered = resp.hovered();
+    let fill = if active {
+        p.accent_soft
+    } else if hovered {
+        p.hover
+    } else {
+        p.input
+    };
+    let stroke = if active || hovered {
+        p.accent
+    } else {
+        p.border_strong
+    };
+    let fg = if active {
+        p.nav_active_fg
+    } else if hovered {
+        p.text
+    } else {
+        p.text
+    };
+    let icon_color = if active { p.nav_active_fg } else { p.muted };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        egui::CornerRadius::same(11),
+        fill,
+        egui::Stroke::new(1.0_f32, stroke),
+        egui::StrokeKind::Inside,
+    );
+    let c = egui::pos2(rect.min.x + 20.0, rect.center().y);
+    let stroke_pen = egui::Stroke::new(1.6_f32, icon_color);
+    // Headphone arc and ear cups.
+    let mut arc = Vec::with_capacity(13);
+    for i in 0..=12 {
+        let a = std::f32::consts::PI + std::f32::consts::PI * (i as f32 / 12.0);
+        arc.push(c + egui::vec2(a.cos() * 7.0, a.sin() * 6.6 + 0.6));
+    }
+    painter.add(egui::Shape::line(arc, stroke_pen));
+    painter.rect_filled(
+        egui::Rect::from_min_size(egui::pos2(c.x - 7.8, c.y + 1.2), egui::vec2(3.2, 6.0)),
+        egui::CornerRadius::same(1),
+        icon_color,
+    );
+    painter.rect_filled(
+        egui::Rect::from_min_size(egui::pos2(c.x + 4.6, c.y + 1.2), egui::vec2(3.2, 6.0)),
+        egui::CornerRadius::same(1),
+        icon_color,
+    );
+    painter.text(
+        egui::pos2(rect.min.x + 38.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        display_font(13.0),
+        fg,
+    );
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
 }
 
 #[derive(Clone, Copy)]
@@ -5382,10 +5595,10 @@ fn toggle_row(
     let pad_x = 16.0;
     let switch_w = 42.0;
     let switch_h = 24.0;
-    let text_w = (width - pad_x * 2.0 - switch_w - 20.0).max(140.0);
+    let text_w = (width - pad_x * 2.0 - switch_w - 20.0).max(40.0);
     let title_galley = ui
         .painter()
-        .layout_no_wrap(title.to_string(), display_font(14.0), p.text);
+        .layout(title.to_string(), display_font(14.0), p.text, text_w);
     let desc_galley = ui.painter().layout(
         desc.to_string(),
         egui::FontId::new(13.0, egui::FontFamily::Proportional),
@@ -5466,7 +5679,22 @@ fn choice_row(
     desc: &str,
 ) -> egui::Response {
     let width = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 68.0), egui::Sense::click());
+    let text_left = 42.0;
+    let text_w = (width - text_left - 16.0).max(40.0);
+    let title_galley = ui
+        .painter()
+        .layout(title.to_string(), display_font(14.0), p.text, text_w);
+    let desc_galley = ui.painter().layout(
+        desc.to_string(),
+        egui::FontId::new(13.0, egui::FontFamily::Proportional),
+        p.muted,
+        text_w,
+    );
+    let title_h = title_galley.size().y;
+    let desc_h = desc_galley.size().y;
+    let content_h = title_h + 4.0 + desc_h;
+    let height = (content_h + 24.0).max(60.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
     let hovered = resp.hovered();
     let fill = if selected {
         p.accent_soft
@@ -5499,18 +5727,15 @@ fn choice_row(
     if selected {
         painter.circle_filled(center, 4.4, p.accent);
     }
-    painter.text(
-        egui::pos2(rect.min.x + 42.0, rect.center().y - 10.5),
-        egui::Align2::LEFT_CENTER,
-        title,
-        display_font(14.0),
+    let ty = rect.min.y + (height - content_h) * 0.5;
+    painter.galley(
+        egui::pos2(rect.min.x + text_left, ty),
+        title_galley,
         p.text,
     );
-    painter.text(
-        egui::pos2(rect.min.x + 42.0, rect.center().y + 10.5),
-        egui::Align2::LEFT_CENTER,
-        desc,
-        egui::FontId::new(13.0, egui::FontFamily::Proportional),
+    painter.galley(
+        egui::pos2(rect.min.x + text_left, ty + title_h + 4.0),
+        desc_galley,
         p.muted,
     );
     if hovered {
@@ -5537,7 +5762,10 @@ fn draw_banner(ui: &mut egui::Ui, p: &Palette, text: &str, error: bool) {
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(10.0, 14.0), egui::Sense::hover());
                 ui.painter().circle_filled(rect.center(), 4.5, color);
-                ui.label(egui::RichText::new(text).size(14.0).color(p.text));
+                ui.add(
+                    egui::Label::new(egui::RichText::new(text).size(14.0).color(p.text))
+                        .wrap(),
+                );
             });
         });
 }
@@ -5884,7 +6112,11 @@ impl eframe::App for GuiApp {
             }
         }
 
-        if self.autoscroll_eat_click {
+        // Keep the full-window click guard in place during the whole autoscroll
+        // session, not only after the stopping click. That way the first click
+        // lands on the guard (because hit-testing uses the previous frame) and
+        // cannot press a button, toggle, or slider underneath.
+        if self.autoscroll.is_some() || self.autoscroll_eat_click {
             let screen = ctx.screen_rect();
             egui::Area::new(egui::Id::new("mu_autoscroll_click_guard"))
                 .order(egui::Order::Foreground)
@@ -5912,10 +6144,10 @@ impl eframe::App for GuiApp {
                     );
                 });
         }
-        self.draw_titlebar(ctx, &p);
+        let caption_hovered = self.draw_titlebar(ctx, &p);
 
         let tab_before = self.tab;
-        self.draw_sidebar(ctx, &p);
+        self.draw_sidebar(ctx, &p, &mut actions);
         if self.tab != tab_before {
             self.finish_tab_change(tab_before, enrollment_finished_this_frame);
         }
@@ -6012,35 +6244,28 @@ impl eframe::App for GuiApp {
         }
 
         // Rounded border around the floating window. Maximized or snapped
-        // windows use square corners to match the work area.
+        // windows use square corners to match the work area and must not show
+        // a top edge line. Skip the overlay while a caption button is hovered
+        // so the red close fill and its X stay clean.
         self.update_window_shape(ctx);
         let screen = ctx.screen_rect();
-        let painter = ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Foreground,
-            egui::Id::new("mu_window_border"),
-        ));
-        let border_radius = if self.window_is_maximized() {
-            0
-        } else {
-            WINDOW_CORNER_RADIUS.round() as u8
-        };
-        painter.rect_stroke(
-            screen.shrink(0.5),
-            egui::CornerRadius::same(border_radius),
-            egui::Stroke::new(1.0_f32, p.border_strong),
-            egui::StrokeKind::Inside,
-        );
+        let maximized = self.window_is_maximized();
+        if !maximized && !caption_hovered {
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("mu_window_border"),
+            ));
+            painter.rect_stroke(
+                screen.shrink(0.5),
+                egui::CornerRadius::same(WINDOW_CORNER_RADIUS.round() as u8),
+                egui::Stroke::new(1.0_f32, p.border_strong),
+                egui::StrokeKind::Inside,
+            );
+        }
 
         if let Some(scroll) = self.autoscroll {
             if let Some(pos) = ctx.input(|i| i.pointer.latest_pos()) {
-                let lang = self.cfg.language.clone();
-                draw_autoscroll_overlay(
-                    ctx,
-                    &p,
-                    scroll.origin,
-                    pos,
-                    i18n::t(&lang, "autoscroll.hint"),
-                );
+                draw_autoscroll_overlay(ctx, &p, scroll.origin, pos);
                 ctx.set_cursor_icon(egui::CursorIcon::AllScroll);
             }
         }

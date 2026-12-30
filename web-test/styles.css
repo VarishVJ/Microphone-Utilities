@@ -93,6 +93,7 @@ body {
 }
 
 .window {
+  position: relative;
   width: min(1120px, 100%);
   height: min(820px, calc(100vh - 36px));
   min-height: 560px;
@@ -233,10 +234,41 @@ body {
 .status-dot.on { background: var(--success); box-shadow: 0 0 0 3px var(--success-bg); }
 .proc-text { font-size: 13px; color: var(--muted); font-weight: 600; }
 .proc-card.on .proc-text { color: var(--text); }
-.profile-line {
-  margin: 12px 2px 2px;
-  font-size: 12px;
-  color: var(--faint);
+.test-btn {
+  height: 38px;
+  width: 100%;
+  margin-bottom: 10px;
+  padding: 0 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: 11px;
+  background: var(--input);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+.test-btn:hover { background: var(--hover); border-color: var(--accent); }
+.test-btn.on { background: var(--accent-soft); border-color: var(--accent); color: var(--nav-active-fg); }
+.profile-pill {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  padding: 9px 11px;
+  background: var(--input);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+}
+.profile-label { font-size: 12px; color: var(--muted); flex: 0 0 auto; }
+.profile-name {
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -332,6 +364,7 @@ body {
 }
 
 .card {
+  min-width: 0;
   background: var(--card);
   border: 1px solid var(--border);
   border-radius: 16px;
@@ -765,6 +798,19 @@ body {
   border-radius: 50%;
   background: var(--accent);
   transform: translate(-50%, -50%);
+}
+.feature-controls {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+.feature-controls .switch-row { margin-top: 0; }
+
+.autoscroll-guard {
+  position: absolute;
+  inset: 0;
+  z-index: 55;
+  cursor: all-scroll;
 }
 .autoscroll-ring[data-dir="down"] { box-shadow: 0 10px 0 -4px var(--accent-soft), 0 0 0 4px var(--accent-soft); }
 .autoscroll-ring[data-dir="up"] { box-shadow: 0 -10px 0 -4px var(--accent-soft), 0 0 0 4px var(--accent-soft); }
