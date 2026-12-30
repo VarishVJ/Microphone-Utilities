@@ -192,6 +192,7 @@ jobs:
         if: steps.existing.outputs.complete != 'true'
         shell: pwsh
         run: |
+          trap { Write-Host "::error::Setup smoke test failed: $_"; throw }
           $setup = Join-Path $env:RUNNER_TEMP "mu-release\microphone-utilities-v$env:VERSION-windows-x64-setup.exe"
           if (-not (Test-Path -LiteralPath $setup)) { throw "Missing setup EXE: $setup" }
 
