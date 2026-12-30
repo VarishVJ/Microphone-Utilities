@@ -61,12 +61,9 @@
         <Control Id="StartMenuNote" Type="Text" X="20" Y="166" Width="320" Height="17" NoPrefix="yes" Text="A Start Menu shortcut is always created." />
       </Dialog>
 
-      <!-- Interactive startup: show WelcomeDlg for fresh installs and patches,
-           and MaintenanceWelcomeDlg for maintenance/repair of an installed product. -->
-      <InstallUISequence>
-        <Show Dialog="WelcomeDlg" Before="ProgressDlg" Overridable="yes" Condition="NOT Installed OR PATCH" />
-        <Show Dialog="MaintenanceWelcomeDlg" Before="ProgressDlg" Overridable="yes" Condition="Installed AND NOT PATCH" />
-      </InstallUISequence>
+      <!-- Interactive startup sequence (WelcomeDlg / MaintenanceWelcomeDlg)
+           comes from the standard WixToolset.UI.wixext dialogs; the WelcomeDlg
+           Next transitions below choose the install, maintenance, or patch path. -->
 
       <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
 
