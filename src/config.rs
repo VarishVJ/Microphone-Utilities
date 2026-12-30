@@ -216,7 +216,19 @@ impl Config {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        let text = toml::to_string_pretty(self).context("failed to serialize settings")?;
+        // Preserve unknown top-level keys written by newer versions so an older
+        // executable does not silently drop settings it does not understand.
+        let known_text = toml::to_string(self).context("failed to serialize settings")?;
+        let known: toml::Table =
+            toml::from_str(&known_text).context("failed to read serialized settings")?;
+        let mut merged: toml::Table = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| text.parse::<toml::Table>().ok())
+            .unwrap_or_default();
+        for (key, value) in known {
+            merged.insert(key, value);
+        }
+        let text = toml::to_string_pretty(&merged).context("failed to serialize settings")?;
         write_atomic(path, &text)
     }
 
@@ -644,6 +656,20 @@ mod tests {
         let mut cfg = Config { fft_len: 1024, hop: 1024, ..Config::default() };
         cfg.sanitize();
         assert_eq!(cfg.hop, 256);
+    }
+
+    #[test]
+    fn save_preserves_unknown_settings_keys() {
+        let path = std::env::temp_dir().join(format!("mu_settings_unknown_{}.toml", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, "gain_db = 2.0\nfuture_option = \"keep-me\"\n").unwrap();
+        let mut cfg = Config::load(&path).unwrap();
+        cfg.gain_db = -3.0;
+        cfg.save(&path).unwrap();
+        let saved: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert_eq!(saved.get("future_option").and_then(|v| v.as_str()), Some("keep-me"));
+        assert_eq!(saved.get("gain_db").and_then(|v| v.as_float()), Some(-3.0));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

@@ -82,6 +82,16 @@
         <File Id="License" Source="$(var.LicenseFile)" />
         <RegistryValue Root="HKCU" Key="Software\Microphone Utilities\Installer" Name="LicenseFile" Type="integer" Value="1" KeyPath="yes" />
       </Component>
+      <!-- Installation marker so the app recognizes MSI-installed copies.
+           Also remove legacy setup-only files and registration on install so a
+           legacy setup copy cannot leave duplicate uninstall entries behind. -->
+      <Component Id="InstallMarker" Guid="6f5a4e2d-7c1b-4f3a-9e2d-1a2b3c4d5e6f">
+        <File Id="InstallMarkerFile" Source="$(var.InstallMarkerFile)" Name=".mu-install" />
+        <RegistryValue Root="HKCU" Key="Software\Microphone Utilities\Installer" Name="InstallMarker" Type="integer" Value="1" KeyPath="yes" />
+        <RemoveFile Name="uninstall.cmd" Directory="INSTALLFOLDER" On="both" />
+        <RemoveFile Name="uninstall.ps1" Directory="INSTALLFOLDER" On="both" />
+        <RemoveRegistryKey Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\Microphone Utilities" Action="removeOnInstall" />
+      </Component>
     </ComponentGroup>
   </Fragment>
 
@@ -115,5 +125,22 @@
                   DllEntry="MuBrowseForFolder"
                   Execute="immediate"
                   Return="ignore" />
+    <!-- On uninstall, ask the installed app to clear its HKCU Run entry, hidden
+         VBS launcher, and staged update files. Runs deferred in the user context;
+         skipped during a major upgrade where the new version owns those settings. -->
+    <CustomAction Id="MuCleanupAutostart"
+                  FileRef="AppExe"
+                  ExeCommand="--cleanup-autostart"
+                  Execute="deferred"
+                  Impersonate="yes"
+                  Return="ignore" />
+  </Fragment>
+
+  <Fragment>
+    <InstallExecuteSequence>
+      <Custom Action="MuCleanupAutostart"
+              Before="RemoveFiles"
+              Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
   </Fragment>
 </Wix>

@@ -7,17 +7,47 @@ on:
       - 'v*'
   workflow_dispatch:
 
+# Least privilege: the repository token is read-only by default. Write access is
+# granted only to the publish job, and the checkout action does not persist the
+# token into the repository Git config where build scripts and tests could read it.
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  # Serialize all release runs so a tag push and a main push for the same
+  # version cannot publish at the same time.
+  group: release
+  cancel-in-progress: false
 
 jobs:
   publish:
     name: Build and publish Windows release
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate release ref and commit
+        shell: pwsh
+        env:
+          MU_EVENT: ${{ github.event_name }}
+          MU_REF: ${{ github.ref }}
+          MU_REF_TYPE: ${{ github.ref_type }}
+        run: |
+          if ($env:MU_EVENT -eq "workflow_dispatch" -and $env:MU_REF -ne "refs/heads/main") {
+            throw "Manual release runs are allowed only from refs/heads/main (got $env:MU_REF)."
+          }
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if ($LASTEXITCODE -ne 0) { throw "Could not fetch origin/main to validate the release commit." }
+          git merge-base --is-ancestor $env:GITHUB_SHA refs/remotes/origin/main
+          if ($LASTEXITCODE -ne 0) {
+            throw "Commit $env:GITHUB_SHA is not reachable from main; refusing to build or publish it."
+          }
+          Write-Host "Release commit $env:GITHUB_SHA is on main (event: $env:MU_EVENT, ref: $env:MU_REF)."
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -38,31 +68,70 @@ jobs:
             throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version v$env:VERSION"
           }
 
-      - name: Check whether this release already exists
+      - name: Check existing release and tag
         id: existing
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $found = $false
-          gh release view "v$env:VERSION" --json tagName 2>$null | Out-Null
-          if ($LASTEXITCODE -eq 0) { $found = $true }
-          Add-Content -Path $env:GITHUB_OUTPUT -Value "exists=$($found.ToString().ToLower())"
-          Write-Host "Release v$env:VERSION already exists: $found"
+          $tag = "v$env:VERSION"
+          git fetch --tags --force origin
+          if ($LASTEXITCODE -ne 0) { throw "Could not fetch release tags." }
+          git rev-parse -q --verify "refs/tags/$tag^{commit}" | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            $tagCommit = (git rev-parse "refs/tags/$tag^{commit}").Trim()
+            if ($tagCommit -ne $env:GITHUB_SHA) {
+              throw "Tag $tag points to $tagCommit, not the workflow commit $env:GITHUB_SHA."
+            }
+          }
+          $required = @(
+            "microphone-utilities-v$env:VERSION-windows-x64-setup.exe",
+            "microphone-utilities-v$env:VERSION-windows-x64-setup.exe.sha256",
+            "microphone-utilities-v$env:VERSION-windows-x64-tray.zip",
+            "microphone-utilities-v$env:VERSION-windows-x64-tray.zip.sha256",
+            "microphone-utilities-v$env:VERSION-windows-x64-lean.zip",
+            "microphone-utilities-v$env:VERSION-windows-x64-lean.zip.sha256",
+            "microphone-utilities-v$env:VERSION-windows-x64.msi",
+            "microphone-utilities-v$env:VERSION-windows-x64.msi.sha256",
+            "SHA256SUMS.txt",
+            "VarishVJ.MicrophoneUtilities.yaml",
+            "VarishVJ.MicrophoneUtilities.installer.yaml",
+            "VarishVJ.MicrophoneUtilities.locale.en-US.yaml",
+            "microphone-utilities.json"
+          )
+          $exists = $false
+          $complete = $false
+          $view = gh release view $tag --json tagName,assets 2>$null
+          if ($LASTEXITCODE -eq 0 -and $view) {
+            $exists = $true
+            $rel = $view | ConvertFrom-Json
+            $have = @($rel.assets | ForEach-Object { $_.name })
+            $missing = @($required | Where-Object { $have -notcontains $_ })
+            if ($missing.Count -eq 0) {
+              $complete = $true
+            } else {
+              Write-Host "Release $tag exists but is missing assets: $($missing -join ', ')"
+            }
+          } else {
+            Write-Host "Release $tag does not exist yet."
+          }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "exists=$($exists.ToString().ToLower())"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "complete=$($complete.ToString().ToLower())"
+          Write-Host "Release $tag exists: $exists; complete: $complete"
           # `gh release view` sets LASTEXITCODE=1 when the release is absent;
           # the runner wrapper would turn that into a failed step.
           exit 0
 
       - name: Run tests (default features)
-        if: steps.existing.outputs.exists != 'true'
+        if: steps.existing.outputs.complete != 'true'
         run: cargo test --locked
 
       - name: Run tests (tray features)
-        if: steps.existing.outputs.exists != 'true'
+        if: steps.existing.outputs.complete != 'true'
         run: cargo test --locked --features tray
 
       - name: Build lean release and setup stub
-        if: steps.existing.outputs.exists != 'true'
+        if: steps.existing.outputs.complete != 'true'
         shell: pwsh
         run: |
           cargo build --release --locked
@@ -72,20 +141,20 @@ jobs:
           Copy-Item -LiteralPath .\target\release\mu-setup.exe -Destination "$env:RUNNER_TEMP\mu-release-src\mu-setup-stub.exe" -Force
 
       - name: Build tray release
-        if: steps.existing.outputs.exists != 'true'
+        if: steps.existing.outputs.complete != 'true'
         shell: pwsh
         run: |
           cargo build --release --locked --features tray
           if ($LASTEXITCODE -ne 0) { throw "Tray release build failed" }
 
       - name: Set up .NET SDK for WiX
-        if: steps.existing.outputs.exists != 'true'
+        if: steps.existing.outputs.complete != 'true'
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
 
       - name: Build WiX v7 MSI installer
-        if: steps.existing.outputs.exists != 'true'
+        if: steps.existing.outputs.complete != 'true'
         shell: pwsh
         run: |
           pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-wix-installer.ps1 -Version $env:VERSION -AppExe .\target\release\microphone-utilities.exe
@@ -94,7 +163,7 @@ jobs:
           if (-not (Test-Path -LiteralPath $msi)) { throw "Missing built MSI: $msi" }
 
       - name: Package release assets
-        if: steps.existing.outputs.exists != 'true'
+        if: steps.existing.outputs.complete != 'true'
         shell: pwsh
         run: |
           $packageArgs = @(
@@ -112,7 +181,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Release packaging failed" }
 
       - name: Generate winget and Scoop manifests
-        if: steps.existing.outputs.exists != 'true'
+        if: steps.existing.outputs.complete != 'true'
         shell: pwsh
         run: |
           $trayZip = Join-Path $env:RUNNER_TEMP "mu-release\microphone-utilities-v$env:VERSION-windows-x64-tray.zip"
@@ -120,7 +189,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Manifest generation failed" }
 
       - name: Smoke-test setup EXE and uninstallers
-        if: steps.existing.outputs.exists != 'true'
+        if: steps.existing.outputs.complete != 'true'
         shell: pwsh
         run: |
           $setup = Join-Path $env:RUNNER_TEMP "mu-release\microphone-utilities-v$env:VERSION-windows-x64-setup.exe"
@@ -259,7 +328,7 @@ jobs:
           Write-Host "Setup, startup-mode, and uninstall smoke tests passed for v$env:VERSION."
 
       - name: Smoke-test WiX MSI installer and uninstaller
-        if: steps.existing.outputs.exists != 'true'
+        if: steps.existing.outputs.complete != 'true'
         shell: pwsh
         run: |
           $msi = Join-Path $env:RUNNER_TEMP "mu-release\microphone-utilities-v$env:VERSION-windows-x64.msi"
@@ -268,19 +337,72 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "MSI installer checks failed" }
 
       - name: Publish GitHub release
-        if: steps.existing.outputs.exists != 'true'
+        if: steps.existing.outputs.complete != 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $releaseDir = Join-Path $env:RUNNER_TEMP "mu-release"
-          $assets = Get-ChildItem -LiteralPath $releaseDir -File | Sort-Object Name | ForEach-Object { $_.FullName }
-          if ($assets.Count -lt 8) { throw "Expected packaged release assets and manifests in $releaseDir" }
           $tag = "v$env:VERSION"
-          $ghArgs = @("release", "create", $tag) + $assets + @("--title", "Microphone Utilities $tag", "--notes-file", "RELEASE_NOTES.md")
+          $mainAssets = @(
+            "microphone-utilities-v$env:VERSION-windows-x64-setup.exe",
+            "microphone-utilities-v$env:VERSION-windows-x64-tray.zip",
+            "microphone-utilities-v$env:VERSION-windows-x64-lean.zip",
+            "microphone-utilities-v$env:VERSION-windows-x64.msi"
+          )
+          $required = @()
+          foreach ($name in $mainAssets) { $required += $name; $required += "$name.sha256" }
+          $required += @(
+            "SHA256SUMS.txt",
+            "VarishVJ.MicrophoneUtilities.yaml",
+            "VarishVJ.MicrophoneUtilities.installer.yaml",
+            "VarishVJ.MicrophoneUtilities.locale.en-US.yaml",
+            "microphone-utilities.json"
+          )
+          foreach ($name in $required) {
+            if (-not (Test-Path -LiteralPath (Join-Path $releaseDir $name))) {
+              throw "Missing required release asset: $name"
+            }
+          }
+          # A retry may find an existing release that is missing assets (for
+          # example after a failed upload). Upload only the missing files.
+          $existingNames = @()
+          $view = gh release view $tag --json assets 2>$null
+          if ($LASTEXITCODE -eq 0 -and $view) {
+            $rel = $view | ConvertFrom-Json
+            $existingNames = @($rel.assets | ForEach-Object { $_.name })
+          }
+          if ($existingNames.Count -gt 0) {
+            $missingFiles = @($required | Where-Object { $existingNames -notcontains $_ } | ForEach-Object { Join-Path $releaseDir $_ })
+            if ($missingFiles.Count -eq 0) {
+              Write-Host "Release $tag already has all required assets."
+              exit 0
+            }
+            gh release upload $tag @missingFiles
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed while repairing release $tag" }
+            Write-Host "Uploaded missing assets to release $tag"
+            exit 0
+          }
+          $all = @($required | ForEach-Object { Join-Path $releaseDir $_ })
+          $ghArgs = @("release", "create", $tag) + $all + @("--title", "Microphone Utilities $tag", "--notes-file", "RELEASE_NOTES.md")
           if ($env:GITHUB_REF_TYPE -ne "tag") {
             $ghArgs += @("--target", $env:GITHUB_SHA)
           }
           gh @ghArgs
-          if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+          if ($LASTEXITCODE -ne 0) {
+            # Handle a release created concurrently by another run.
+            $view = gh release view $tag --json assets 2>$null
+            if ($LASTEXITCODE -eq 0 -and $view) {
+              $rel = $view | ConvertFrom-Json
+              $have = @($rel.assets | ForEach-Object { $_.name })
+              $missingFiles = @($required | Where-Object { $have -notcontains $_ } | ForEach-Object { Join-Path $releaseDir $_ })
+              if ($missingFiles.Count -gt 0) {
+                gh release upload $tag @missingFiles
+                if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+              }
+              Write-Host "Release $tag was created concurrently; missing assets uploaded."
+              exit 0
+            }
+            throw "gh release create failed"
+          }
           Write-Host "Published release $tag"

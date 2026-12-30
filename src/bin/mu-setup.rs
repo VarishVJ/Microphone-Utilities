@@ -918,50 +918,73 @@ fn run_setup_wizard(
     }
 }
 
-fn uninstall_script(install_dir: &Path) -> String {
-    let dir = batch_escape_path(install_dir);
-    // The PowerShell snippet runs inside a .cmd line, so `%` must also be
-    // doubled for cmd's environment expansion before PowerShell sees it.
-    let ps_dir = ps_escape(&batch_escape_path(install_dir));
+/// Batch launcher for uninstall. It deliberately does not expand command-line
+/// arguments: `%~1` parsing in a .cmd file can be broken out of with quotes and
+/// command separators. The companion PowerShell script reads the original
+/// launcher command line safely instead.
+fn uninstall_cmd_script() -> String {
+    "@echo off\r\n\
+     setlocal\r\n\
+     powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%~dp0uninstall.ps1\"\r\n\
+     exit /b %ERRORLEVEL%\r\n"
+        .to_string()
+}
+
+/// PowerShell uninstall helper written beside `uninstall.cmd`. Switches are
+/// classified from the parent cmd.exe command line with regex matching only.
+/// In ask mode the fallback shows a native Yes/No prompt and never deletes
+/// files without consent.
+fn uninstall_ps1_script(install_dir: &Path) -> String {
+    let dir = ps_escape(&install_dir.to_string_lossy());
+    let marker_text = format!("{}\n", env!("CARGO_PKG_VERSION"));
+    let marker = ps_escape(marker_text.trim());
+    let cleanup = format!(
+        "Start-Sleep -Milliseconds 800; $d = '{dir}'; for ($i = 0; $i -lt 60; $i++) {{ if (-not (Test-Path -LiteralPath $d)) {{ break }}; $m = Get-Content -LiteralPath (Join-Path $d '.mu-install') -Raw -ErrorAction SilentlyContinue; if ($null -eq $m -or $m.Trim() -ne '{marker}') {{ break }}; Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500 }}"
+    );
     format!(
-        "@echo off\r\n\
-         setlocal\r\n\
-         cd /d \"%TEMP%\"\r\n\
-         set \"MODE=ask\"\r\n\
-         if /I \"%~1\"==\"/S\" set \"MODE=remove\"\r\n\
-         if /I \"%~1\"==\"/SILENT\" set \"MODE=remove\"\r\n\
-         if /I \"%~1\"==\"--silent\" set \"MODE=remove\"\r\n\
-         if /I \"%~1\"==\"/REMOVE\" set \"MODE=remove\"\r\n\
-         if /I \"%~1\"==\"--remove-files\" set \"MODE=remove\"\r\n\
-         if /I \"%~1\"==\"/KEEP\" set \"MODE=keep\"\r\n\
-         if /I \"%~1\"==\"--keep-files\" set \"MODE=keep\"\r\n\
-         if not exist \"{dir}\\microphone-utilities.exe\" goto :fallback\r\n\
-         if \"%MODE%\"==\"remove\" goto :run_remove\r\n\
-         if \"%MODE%\"==\"keep\" goto :run_keep\r\n\
-         \"{dir}\\microphone-utilities.exe\" --uninstall\r\n\
-         if not errorlevel 1 goto :done\r\n\
-         goto :fallback\r\n\
-         :run_remove\r\n\
-         \"{dir}\\microphone-utilities.exe\" --uninstall --remove-files\r\n\
-         if not errorlevel 1 goto :done\r\n\
-         goto :fallback\r\n\
-         :run_keep\r\n\
-         \"{dir}\\microphone-utilities.exe\" --uninstall --keep-files\r\n\
-         if not errorlevel 1 goto :done\r\n\
-         :fallback\r\n\
-         echo The app executable could not run uninstall; removing startup, registration, and shortcuts directly.\r\n\
-         reg delete \"{RUN_KEY}\" /v \"{RUN_VALUE}\" /f >nul 2>&1\r\n\
-         reg delete \"{UNINSTALL_KEY}\" /f >nul 2>&1\r\n\
-         powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"Remove-Item -LiteralPath (Join-Path ([Environment]::GetFolderPath('Programs')) 'Microphone Utilities.lnk') -Force -ErrorAction SilentlyContinue; Remove-Item -LiteralPath (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Microphone Utilities.lnk') -Force -ErrorAction SilentlyContinue; Remove-Item -LiteralPath (Join-Path $env:APPDATA 'Microphone Utilities\\Microphone Utilities\\config\\autostart-hidden.vbs') -Force -ErrorAction SilentlyContinue\" >nul 2>&1\r\n\
-         if \"%MODE%\"==\"keep\" goto :kept\r\n\
-         echo Removed Microphone Utilities. Your voice profile and settings were kept.\r\n\
-         start \"\" /b powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Command \"Start-Sleep -Milliseconds 500; for ($i = 0; $i -lt 60; $i++) {{ if (-not (Test-Path -LiteralPath '{ps_dir}')) {{ break }}; Remove-Item -LiteralPath '{ps_dir}' -Recurse -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500 }}\" >nul 2>&1\r\n\
-         goto :done\r\n\
-         :kept\r\n\
-         echo Removed Microphone Utilities shortcuts, startup entry, and registration. Program files were kept in the install folder.\r\n\
-         :done\r\n\
-         exit /b 0\r\n"
+        "$ErrorActionPreference = 'SilentlyContinue'\r\n\
+         $dir = '{dir}'\r\n\
+         $exe = Join-Path $dir 'microphone-utilities.exe'\r\n\
+         $mode = 'ask'\r\n\
+         try {{\r\n\
+           $me = Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\" -ErrorAction Stop\r\n\
+           $parent = Get-CimInstance Win32_Process -Filter \"ProcessId=$($me.ParentProcessId)\" -ErrorAction Stop\r\n\
+           $line = [string]$parent.CommandLine\r\n\
+           if ($line -match '(?i)(?:^|\\s)\"?((/S)|(/SILENT)|(--silent)|(/REMOVE)|(--remove-files))\"?(?:\\s|$)') {{ $mode = 'remove' }}\r\n\
+           elseif ($line -match '(?i)(?:^|\\s)\"?((/KEEP)|(--keep-files))\"?(?:\\s|$)') {{ $mode = 'keep' }}\r\n\
+         }} catch {{ }}\r\n\
+         if (Test-Path -LiteralPath $exe) {{\r\n\
+           $exeArgs = @('--uninstall')\r\n\
+           if ($mode -eq 'remove') {{ $exeArgs = @('--uninstall', '--remove-files') }}\r\n\
+           elseif ($mode -eq 'keep') {{ $exeArgs = @('--uninstall', '--keep-files') }}\r\n\
+           $p = Start-Process -FilePath $exe -ArgumentList $exeArgs -Wait -PassThru\r\n\
+           if ($p -and $p.ExitCode -eq 0) {{ exit 0 }}\r\n\
+         }}\r\n\
+         Write-Host 'The app executable could not run uninstall; removing startup, registration, and shortcuts directly.'\r\n\
+         Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name '{RUN_VALUE}' -ErrorAction SilentlyContinue\r\n\
+         Remove-Item -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Microphone Utilities' -Recurse -Force -ErrorAction SilentlyContinue\r\n\
+         Remove-Item -LiteralPath (Join-Path ([Environment]::GetFolderPath('Programs')) 'Microphone Utilities.lnk') -Force -ErrorAction SilentlyContinue\r\n\
+         Remove-Item -LiteralPath (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Microphone Utilities.lnk') -Force -ErrorAction SilentlyContinue\r\n\
+         Remove-Item -LiteralPath (Join-Path $env:APPDATA 'Microphone Utilities\\Microphone Utilities\\config\\autostart-hidden.vbs') -Force -ErrorAction SilentlyContinue\r\n\
+         if ($mode -eq 'ask') {{\r\n\
+           Add-Type -AssemblyName System.Windows.Forms\r\n\
+           $answer = [System.Windows.Forms.MessageBox]::Show(\"Microphone Utilities could not run its own uninstaller. Remove the program folder?`n`n$dir\", 'Uninstall Microphone Utilities', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question, [System.Windows.Forms.MessageBoxDefaultButton]::Button2)\r\n\
+           if ($answer -eq [System.Windows.Forms.DialogResult]::Yes) {{ $mode = 'remove' }} else {{ $mode = 'keep' }}\r\n\
+         }}\r\n\
+         if ($mode -eq 'keep') {{\r\n\
+           Write-Host 'Removed Microphone Utilities shortcuts, startup entry, and registration. Program files were kept in the install folder.'\r\n\
+           exit 0\r\n\
+         }}\r\n\
+         Write-Host 'Removed Microphone Utilities. Your voice profile and settings were kept.'\r\n\
+         Start-Process -FilePath 'powershell' -WindowStyle Hidden -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-Command', '{cleanup}') | Out-Null\r\n\
+         exit 0\r\n",
+        cleanup = ps_escape(&cleanup)
     )
+}
+
+#[cfg(test)]
+fn uninstall_script(install_dir: &Path) -> String {
+    format!("{}\n{}", uninstall_cmd_script(), uninstall_ps1_script(install_dir))
 }
 
 fn civil_from_days(days: i64) -> (i32, u32, u32) {
@@ -1041,6 +1064,18 @@ fn install(opts: &Options, entries: Vec<PayloadEntry>) -> Result<()> {
         }
     }
     let console_interactive = !opts.silent && (opts.no_ui || wizard.is_none());
+    // A double-clicked GUI launch with no console must not silently fall back
+    // to console prompts (which would treat EOF as "Yes"). Fail with a clear
+    // message when the wizard failed and stdin is not a terminal.
+    if !opts.silent && !opts.no_ui && wizard.is_none() && !{
+        use std::io::IsTerminal;
+        std::io::stdin().is_terminal()
+    } {
+        let msg = "The graphical setup window could not start. Run setup from a terminal, or use /NOUI or /S for scripted installs.";
+        #[cfg(windows)]
+        show_message("Microphone Utilities Setup", msg, true);
+        bail!("{}", msg);
+    }
     let install_dir = if let Some(w) = &wizard {
         w.dir
             .clone()
@@ -1055,6 +1090,18 @@ fn install(opts: &Options, entries: Vec<PayloadEntry>) -> Result<()> {
             "install path exists and is not a directory: {}",
             install_dir.display()
         );
+    }
+    let has_marker = install_dir.join(INSTALL_MARKER).is_file();
+    if install_dir.is_dir() {
+        let non_empty = std::fs::read_dir(&install_dir)
+            .map(|mut it| it.next().is_some())
+            .unwrap_or(false);
+        if non_empty && !has_marker {
+            bail!(
+                "install folder is not empty and is not an existing Microphone Utilities installation: {}. Choose an empty folder or an existing installation folder.",
+                install_dir.display()
+            );
+        }
     }
 
     if console_interactive {
@@ -1104,8 +1151,11 @@ fn install(opts: &Options, entries: Vec<PayloadEntry>) -> Result<()> {
         }
     }
     let uninstall_path = install_dir.join("uninstall.cmd");
-    std::fs::write(&uninstall_path, uninstall_script(&install_dir))
+    std::fs::write(&uninstall_path, uninstall_cmd_script())
         .with_context(|| format!("failed to write {}", uninstall_path.display()))?;
+    let uninstall_ps1_path = install_dir.join("uninstall.ps1");
+    std::fs::write(&uninstall_ps1_path, uninstall_ps1_script(&install_dir))
+        .with_context(|| format!("failed to write {}", uninstall_ps1_path.display()))?;
     let marker_path = install_dir.join(INSTALL_MARKER);
     std::fs::write(&marker_path, format!("{}\n", version))
         .with_context(|| format!("failed to write {}", marker_path.display()))?;
@@ -1463,24 +1513,26 @@ mod tests {
 
     #[test]
     fn uninstall_script_removes_metadata_and_schedules_cleanup() {
-        let script = uninstall_script(Path::new(r"C:\Users\Test User\AppData\Local\Programs\Microphone Utilities"));
-        assert!(script.contains("cd /d \"%TEMP%\""));
-        assert!(script.contains(r#""C:\Users\Test User\AppData\Local\Programs\Microphone Utilities\microphone-utilities.exe" --uninstall"#));
-        assert!(script.contains("--uninstall --remove-files"));
-        assert!(script.contains("--uninstall --keep-files"));
-        assert!(script.contains("if /I \"%~1\"==\"/S\" set \"MODE=remove\""));
-        assert!(script.contains("if /I \"%~1\"==\"/KEEP\" set \"MODE=keep\""));
-        assert!(script.contains("if \"%MODE%\"==\"keep\" goto :kept"));
-        assert!(script.contains("goto :fallback"));
-        assert!(script.contains("reg delete \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\""));
-        assert!(script.contains("Remove-Item -LiteralPath 'C:\\Users\\Test User\\AppData\\Local\\Programs\\Microphone Utilities' -Recurse"));
+        let dir = Path::new(r"C:\Users\Test User\AppData\Local\Programs\Microphone Utilities");
+        let cmd = uninstall_cmd_script();
+        let script = uninstall_script(dir);
+        assert!(cmd.contains("uninstall.ps1"));
+        // The batch file never expands user arguments into its command line.
+        assert!(!cmd.contains("%~1"));
+        assert!(!cmd.contains("%*"));
+        assert!(script.contains("$dir = 'C:\\Users\\Test User\\AppData\\Local\\Programs\\Microphone Utilities'"));
+        assert!(script.contains("Join-Path $dir 'microphone-utilities.exe'"));
+        assert!(script.contains("@('--uninstall', '--remove-files')"));
+        assert!(script.contains("@('--uninstall', '--keep-files')"));
+        assert!(script.contains("ParentProcessId"));
+        assert!(script.contains("MessageBox"));
+        assert!(script.contains("Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'"));
         assert!(script.contains("autostart-hidden.vbs"));
-        assert!(script.contains("for ($i = 0; $i -lt 60; $i++)"));
-        assert!(script.contains(":done"));
-        // Paths containing `%` are doubled for both cmd and PowerShell quoting.
-        let percent_script = uninstall_script(Path::new(r"C:\Users\A%T\App Data\Micro'phone Utilities"));
-        assert!(percent_script.contains(r"C:\Users\A%%T\App Data\Micro''phone Utilities"));
-        assert!(!percent_script.contains(r"A%T"));
+        assert!(script.contains(".mu-install"));
+        assert!(!script.contains("%~1"));
+        // Single quotes in paths are doubled for PowerShell.
+        let quoted = uninstall_ps1_script(Path::new(r"C:\Users\O'Brien\AppData\Local\Programs\Microphone Utilities"));
+        assert!(quoted.contains("O''Brien"));
     }
 
     #[test]

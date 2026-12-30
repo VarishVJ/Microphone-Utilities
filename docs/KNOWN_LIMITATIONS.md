@@ -1,6 +1,6 @@
-# Known limitations (v1.0.1)
+# Known limitations (v1.0.2)
 
-v1.0.1 polishes the feature-complete v1.0.0 release; "complete" does not mean every
+v1.0.2 polishes the feature-complete v1.0.0 release; "complete" does not mean every
 part is equally validated on every platform. This page states the exact
 support boundaries so expectations stay honest.
 
@@ -70,9 +70,14 @@ support boundaries so expectations stay honest.
   workflow. The interactive installer wizard and native GUI rendering were not
   viewed on a Windows desktop in this environment.
 
+
+- The MSI and legacy setup share the same default install folder. MSI install
+  removes legacy setup uninstall files and registration; installing legacy setup
+  over an MSI copy is not supported and leaves the MSI registration in place.
+
 ## Cross-platform support
 
-- Automated unit tests pass on Linux x64 (92 main + 6 setup stub in the release
+- Automated unit tests pass on Linux x64 (93 main + 6 setup stub in the release
   environment).
 - Windows builds are compile-checked with `--features tray --bins --tests` and
   built/tested by the Windows CI workflow.

@@ -2,6 +2,18 @@
 
 Tracking board for **Microphone Utilities**. See [README.md](README.md) for usage and [AGENTS.md](AGENTS.md) for agent notes, architecture, invariants, and verification recipes.
 
+## v1.0.2 security, reliability, and review-fix release (complete)
+
+v1.0.2 fixes the findings from the Sourcery AI reviews of earlier pull requests and merges, tightens installer/updater/release security, and completes the remaining hardening TODO list.
+
+- [x] **Release workflow security:** read-only default token, `persist-credentials: false` on checkout, write permission only on the publish job, `GH_TOKEN` only on `gh` steps; manual runs restricted to `main`; tags and commits must be on `main`; tag must match `Cargo.toml`; all release runs serialized with a global concurrency group; existing release verified against the commit and the explicit 13 asset filenames; retries repair only missing assets; concurrent creation handled.
+- [x] **Setup/uninstaller security:** removed `%~1` batch argument injection (generated `uninstall.cmd` launches a PowerShell helper that reads switches safely); rejects non-empty unmarked install folders; MSI/manual uninstall requires `.mu-install`; cleanup aborts if the live processor does not exit and stops deleting if the marker changes; portable copies never touch shared shortcuts/startup/registration/updates; MSI copies delegate to `msiexec /x` and clean startup/updates through `--cleanup-autostart`; setup does not silently install without a terminal; ask-mode batch fallback does not delete files without consent.
+- [x] **MSI installer:** added `InstallUISequence` (Welcome dialog and maintenance flow), `.mu-install` marker component, legacy setup cleanup on install, uninstall custom action; folder picker runs on a dedicated STA thread; installer test matches the exact MSI ProductCode.
+- [x] **Updater:** child-process timeouts and kill; cross-process check/stage/discard locks; atomic version-specific staging that keeps the previous stage on failure and rechecks the feature; startup/exit timing honors `update_mode` and CLI override; arguments preserved across restarts; schedule state resets on failure; swap failures logged and pending update kept for retry; update status persisted across processes; `auto-update` usage marked on check/save; all available non-core features installed by state migration; settings hot-reload signature race fixed; `ipc-control` removal stops the processor; `update install` stops the live processor; standalone Feature Manager and tray honor update availability/timing.
+- [x] **GUI, tray, and preview fixes:** contrast picks black/white by actual contrast (midtones) and enforces readable text/accents/nav rows for all themes and custom colors; picker rejects invalid pixel reads and blocks control clicks; GUI settings saves merge latest disk state; enrollment saves the selected device; recommendations submit only changed fields and flush on tab change; gated sliders disabled and not persisted; IPC polling/start/stop/apply run off the UI thread; snapped/maximized window shape uses `IsZoomed` and only caches successful regions; legacy `--mode tray` shortcuts migrate on GUI startup; GUI runs automatic update checks without a processor and applies immediate updates; web preview enrollment completes/cancels and contrast matches.
+- [x] **Settings:** `Config::save` preserves unknown top-level keys for forward compatibility; add test coverage.
+- [x] **Tests/docs/release:** added contrast, picker, settings-merge, heading/scroll, unknown-key, and updater/uninstaller script tests; version 1.0.2 in Cargo, lockfile, WiX project, docs, issue template, README, and web preview; refreshed `RELEASE_NOTES.md`; release workflow publishes MSI, setup EXE, tray/lean zips, checksums, winget, and Scoop manifests. Native Windows interactive installer/GUI behavior remains a manual check on Windows hardware; legacy setup over an MSI copy is unsupported (MSI removes legacy setup files/registration on install).
+
 ## v1.0.1 polish and bug-fix release (complete)
 
 v1.0.1 fixes bugs found after v1.0.0, adds visual polish, completes localization of the main pages and tray, and keeps the release assets (MSI, setup EXE, zips, checksums, manifests).
@@ -28,7 +40,25 @@ your desktop — see [docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md)).
 
 ## Remaining product / feature TODO
 
-Nothing open. Every item below is implemented in v1.0.0.
+Nothing open. Every item below is implemented in v1.0.0. New ideas are listed in the ideas backlog below.
+
+## Ideas backlog (brainstormed, not scheduled)
+
+- [ ] **Signed installers and updates:** Authenticode-sign the MSI/setup/EXE and verify signatures in the updater; add optional SHA-256 pinning for update checks.
+- [ ] **Delta/incremental updates:** download only changed blocks or compressed executables to cut update size, with rollback to the previous version.
+- [ ] **Stable/beta update channels:** let users pick a release channel and pin or skip a version.
+- [ ] **Per-application audio routing:** remember input/output/settings per calling app or game and switch profiles automatically.
+- [ ] **Virtual microphone driver:** optional native virtual audio device so users do not need a third-party cable.
+- [ ] **Global push-to-talk / push-to-mute / push-to-bypass hotkeys:** system-wide shortcuts with configurable key combinations.
+- [ ] **Scene noise profiles:** named noise-floor and EQ presets for rooms, headsets, and noisy environments.
+- [ ] **Opt-in production speech models:** downloadable quantized ONNX/ML speech-isolation and VAD models with local verification and fallback.
+- [ ] **Accessibility pass:** screen-reader labels for all controls, high-contrast theme, full keyboard navigation, and reduced-motion mode.
+- [ ] **More localizations:** French, Italian, Portuguese (Brazil), Japanese, Korean, and Chinese, plus RTL layout support.
+- [ ] **Encrypted profile export/import UI:** passphrase-protected backup files and optional profile sync between devices.
+- [ ] **Local quality dashboard:** chart latency, underruns, AEC ERLE, and CPU over time with CSV export; opt-in crash/diagnostic bundle (never uploaded automatically).
+- [ ] **UI and installer snapshot tests in Windows CI:** capture and compare rendered GUI screens, MSI wizard pages, and tray menus.
+- [ ] **Adaptive latency/power mode:** automatically pick ultra-low latency when plugged in and lower CPU when on battery.
+- [ ] **Automation API:** documented local CLI/IPC scripting recipes and a small Rust/Python client library.
 
 ### Core audio quality
 - [x] **Neural speaker isolation (`--ml`):** self-contained quantized int8 MLP runtime (`src/ml.rs`, `MUML1` format with CRC-32) with embedded `assets/models/speaker_mask.muml` (30 → 18 → 25, 1,200 bytes), `--ml`/`--no-ml`, `--ml-strength`, `--ml-model <path>`, feature gate `neural-isolation`, and automatic DSP fallback on any model error. Trained by `scripts/train_ai_models.py` (stdlib only). This replaces ONNX/`ort` (unavailable in the offline build environment) — documented honestly.
@@ -41,7 +71,7 @@ Nothing open. Every item below is implemented in v1.0.0.
 - [x] **Multi-profile support:** named profile storage, CLI save/use/list/remove, live IPC switching/saving, tray Profiles submenu, and GUI controls; `--profile` still selects a custom profile file.
 - [x] **Diagnostics recorder:** `--record-debug` with `--debug-max-files` and `--debug-seconds`; see above.
 - [x] **Packaging:** winget and Scoop manifest templates in `packaging/` filled with real version/hashes at release time by `scripts/write-package-manifests.ps1` and uploaded with the release; Windows Service support via `service install|uninstall|status` (`sc.exe`) and hidden `--service-run` dispatcher (`src/service.rs`); WiX v7 MSI, setup EXE, and portable zips still ship.
-- [x] **Cross-platform verification:** Linux unit tests and ALSA build verified (92 main + 6 setup stub); Windows compile check (`--target x86_64-pc-windows-gnu --features tray --bins --tests`) and Windows CI build/test pass; per-platform boundaries documented in `docs/KNOWN_LIMITATIONS.md`. Real CoreAudio/PulseAudio/PipeWire hardware runs remain manual.
+- [x] **Cross-platform verification:** Linux unit tests and ALSA build verified (93 main + 6 setup stub); Windows compile check (`--target x86_64-pc-windows-gnu --features tray --bins --tests`) and Windows CI build/test pass; per-platform boundaries documented in `docs/KNOWN_LIMITATIONS.md`. Real CoreAudio/PulseAudio/PipeWire hardware runs remain manual.
 - [x] **Localization & accessibility:** English/Spanish/German navigation, tray labels, and key status strings (`src/i18n.rs`), language selector in Settings, localized tray helper; tooltips and documented keyboard/middle-click shortcuts.
 
 ### Security, reliability & performance
@@ -62,7 +92,7 @@ Nothing open. Every item below is implemented in v1.0.0.
 - [x] **IPC:** per-user Windows named pipe with protected DACL and token auth, TCP fallback on Windows/non-Windows, `profile NAME`, `profile-save NAME`, `profiles`, and richer `status` fields (all parsed by `LiveStatus` for GUI/tray).
 - [x] **GUI/tray:** Calibration tab, Windows accent option, middle-click autoscroll with overlay and velocity curve, AI toggles, language selector, named-profile controls, live meters and chips, keyboard shortcuts, localized tray helper with Profiles submenu.
 - [x] **Docs & packaging:** `fixtures/` + `scripts/generate_fixtures.py`, `scripts/train_ai_models.py`, `docs/AUDIO_QUALITY.md`, `docs/KNOWN_LIMITATIONS.md`, `docs/RELEASE_CHECKLIST.md`, `.github/ISSUE_TEMPLATE/bug_report.yml`, `packaging/winget` + `packaging/scoop` templates + `scripts/write-package-manifests.ps1` wired into the release workflow.
-- [x] **Tests:** 92 main + 6 setup stub tests pass on Linux; Windows tray/default target checks pass; release workflow builds MSI, setup EXE, zips, checksums, and manifests.
+- [x] **Tests:** 93 main + 6 setup stub tests pass on Linux; Windows tray/default target checks pass; release workflow builds MSI, setup EXE, zips, checksums, and manifests.
 
 ### v0.9.1 WiX v7 MSI installer
 - [x] **MSI package:** SDK-style `installer/MicrophoneUtilities.wixproj` (`WixToolset.Sdk/7.0.1`, `WixToolset.UI.wixext/7.0.1`, WiX v4+ schema, `<AcceptEula>wix7</AcceptEula>`), `installer/MicrophoneUtilities.wxs` (per-user scope, UpgradeCode + MajorUpgrade, embedded CAB, LocalAppData default path, app/README/LICENSE components, Start Menu shortcut, conditional Desktop shortcut, ARP metadata), and `installer/UI.wxs` (custom WixUI dialog set with standard dialogs and `MuInstallDirDlg`, path validation via `WixUIValidatePath_X64`).
@@ -160,7 +190,7 @@ Nothing open. Every item below is implemented in v1.0.0.
 - [x] `ControlMsg` channel drained on a dedicated thread in both background and tray modes.
 - [x] Unified feature extraction (`Processor::learn_frame`) for live, enrollment, offline labeling, and offline processing.
 - [x] Tray migrated to `ApplicationHandler` / `run_app`.
-- [x] Unit test suite (was **58 tests** at v0.4; now **98 tests**: 92 main + 6 `mu-setup` stub at v1.0.1; originally 55 main + 3 `mu-setup` stub across pitch, scratch parity, feature extraction, profile scoring/corruption/schema handling and v2 checksums, unity gain across frame geometries, limiter, true-peak limiting, transient suppression preservation, raw RMS, AGC disable reset, isolation gate, per-band adaptive floor strength/attack/reset, noise-profile state round-trip and device store, reconfigure/stream-reset preservation, speech-preservation fixture sweeps, batch output path non-overwrite, resamplers, monotonic spatial widening/zero-ITD delay/live ITD, capture partial-channel carry, drift servo, offline WAV length/tail, 8-bit/16-bit/float WAV, config sanitize/FFT-hop validation, IPC parsing/token, option-aware argument/VBS quoting and autostart self-heal detection, single-instance mutex, feature catalog/install/uninstall/gates/recommendations, usage-tracker merge under concurrent CLI writes, Feature Manager HTTP actions, and setup payload parsing/CRC/flags/uninstaller generation).
+- [x] Unit test suite (was **58 tests** at v0.4; now **99 tests**: 93 main + 6 `mu-setup` stub at v1.0.2; originally 55 main + 3 `mu-setup` stub across pitch, scratch parity, feature extraction, profile scoring/corruption/schema handling and v2 checksums, unity gain across frame geometries, limiter, true-peak limiting, transient suppression preservation, raw RMS, AGC disable reset, isolation gate, per-band adaptive floor strength/attack/reset, noise-profile state round-trip and device store, reconfigure/stream-reset preservation, speech-preservation fixture sweeps, batch output path non-overwrite, resamplers, monotonic spatial widening/zero-ITD delay/live ITD, capture partial-channel carry, drift servo, offline WAV length/tail, 8-bit/16-bit/float WAV, config sanitize/FFT-hop validation, IPC parsing/token, option-aware argument/VBS quoting and autostart self-heal detection, single-instance mutex, feature catalog/install/uninstall/gates/recommendations, usage-tracker merge under concurrent CLI writes, Feature Manager HTTP actions, and setup payload parsing/CRC/flags/uninstaller generation).
 
 ---
 

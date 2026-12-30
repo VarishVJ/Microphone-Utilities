@@ -27,8 +27,20 @@ pub const DEFAULT_REPO: &str = "VarishVJ/Microphone-Utilities";
 const USER_AGENT: &str = concat!("Microphone-Utilities/", env!("CARGO_PKG_VERSION"));
 const UPDATE_EXE_NAME: &str = "microphone-utilities.exe";
 const PENDING_FILE: &str = "pending.json";
+const STATUS_FILE: &str = "update-status.toml";
+const APPLY_LOCK_FILE: &str = "apply-update.lock";
+const APPLY_LOG_FILE: &str = "apply-update.log";
+const UPDATE_CHECK_LOCK: &str = "Local\\Microphone Utilities update check";
+const UPDATE_STAGE_LOCK: &str = "Local\\Microphone Utilities update stage";
+const UPDATE_APPLY_LOCK: &str = "Local\\Microphone Utilities update apply";
+const UPDATE_SETTINGS_LOCK: &str = "Local\\Microphone Utilities settings";
+const CHILD_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_UPDATE_BYTES: &str = "209715200";
 const AUTO_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long a scheduled swap lock file is treated as active. The helper
+/// inherits the file at start so a second app launch does not schedule a
+/// duplicate swap while the first one is starting.
+const APPLY_LOCK_GRACE: Duration = Duration::from_secs(45);
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -89,11 +101,15 @@ impl UpdateMode {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 struct UpdateStatus {
+    #[serde(default)]
     state: String,
+    #[serde(default)]
     message: String,
+    #[serde(default)]
     latest_version: Option<String>,
+    #[serde(default)]
     last_checked: Option<u64>,
 }
 
@@ -136,6 +152,46 @@ fn set_status(state: &str, message: String, latest_version: Option<String>, last
 
 pub fn is_busy() -> bool {
     CHECKING.load(Ordering::SeqCst)
+}
+
+/// Clears `CHECKING` on every exit path, including panics and early returns.
+struct CheckFlagGuard;
+impl Drop for CheckFlagGuard {
+    fn drop(&mut self) {
+        CHECKING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Persist the status beside the staged update so a separately launched GUI
+/// or tray process can show the latest version and last-checked time.
+fn save_status(profile_path: &Path, status: &UpdateStatus) {
+    let dir = updates_dir(profile_path);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    if let Ok(text) = toml::to_string_pretty(status) {
+        let _ = config::write_atomic(&dir.join(STATUS_FILE), &text);
+    }
+}
+
+fn load_persisted_status(profile_path: &Path) -> Option<UpdateStatus> {
+    let text = std::fs::read_to_string(updates_dir(profile_path).join(STATUS_FILE)).ok()?;
+    toml::from_str(&text).ok()
+}
+
+/// Local process status when it has real information; otherwise fall back to
+/// the persisted status written by another process (for example the live
+/// processor or tray helper).
+fn effective_status(profile_path: &Path) -> UpdateStatus {
+    let local = status_snapshot();
+    if local.state.is_empty() || (local.state == "idle" && local.last_checked.is_none()) {
+        if let Some(saved) = load_persisted_status(profile_path) {
+            if !saved.state.is_empty() {
+                return saved;
+            }
+        }
+    }
+    local
 }
 
 pub fn auto_check_interval() -> Duration {
@@ -200,7 +256,6 @@ pub fn has_newer_staged_update(profile_path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(windows)]
 fn update_feature_installed(profile_path: &Path) -> bool {
     features::FeatureState::load_or_default(profile_path, features::now_unix())
         .map(|s| s.is_installed("auto-update"))
@@ -208,11 +263,30 @@ fn update_feature_installed(profile_path: &Path) -> bool {
 }
 
 /// Remove a staged update (used when the auto-update feature is uninstalled).
+/// Takes the cross-process stage lock so an in-flight download cannot publish
+/// after cleanup, and removes every staged executable variant.
 pub fn discard_pending(profile_path: &Path) {
+    let _lock = crate::instance::lock_wait(UPDATE_STAGE_LOCK, 5000).ok().flatten();
     let dir = updates_dir(profile_path);
     let _ = std::fs::remove_file(dir.join(PENDING_FILE));
-    let _ = std::fs::remove_file(dir.join(UPDATE_EXE_NAME));
     let _ = std::fs::remove_file(dir.join("apply-update.ps1"));
+    let _ = std::fs::remove_file(dir.join(APPLY_LOCK_FILE));
+    let _ = std::fs::remove_file(dir.join(APPLY_LOG_FILE));
+    let _ = std::fs::remove_file(dir.join(STATUS_FILE));
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let is_staged_exe = name.starts_with("microphone-utilities") && name.ends_with(".exe");
+            let is_temp = name.starts_with("download-") || name.ends_with(".tmp");
+            if path.is_dir() && is_temp {
+                let _ = std::fs::remove_dir_all(&path);
+            } else if path.is_file() && (is_staged_exe || is_temp) {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -605,18 +679,67 @@ fn command_hidden(program: &str, args: &[String]) -> std::process::Command {
     cmd
 }
 
+/// Read a child's stdout/stderr while it runs, enforcing a hard deadline so a
+/// hung PowerShell or curl cannot stall the update worker forever.
 fn run_capture(program: &str, args: &[String]) -> Result<Vec<u8>> {
-    let output = command_hidden(program, args)
-        .output()
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut cmd = command_hidden(program, args);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
         .with_context(|| format!("failed to run {}", program))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = out_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = err_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + CHILD_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_reader.join();
+                    let _ = err_reader.join();
+                    bail!("{} timed out after {} s", program, CHILD_TIMEOUT.as_secs());
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_reader.join();
+                let _ = err_reader.join();
+                return Err(anyhow!("failed while waiting for {}: {}", program, e));
+            }
+        }
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&stdout).trim().to_string();
         let detail = if !stderr.is_empty() { stderr } else { stdout };
         let last_line = detail.lines().last().unwrap_or("").to_string();
-        bail!("{} failed ({}): {}", program, output.status, last_line);
+        bail!("{} failed ({}): {}", program, status, last_line);
     }
-    Ok(output.stdout)
+    Ok(stdout)
 }
 
 fn fetch_release_json() -> Result<String> {
@@ -727,6 +850,21 @@ fn download_and_stage(
     sums_url: &str,
 ) -> Result<StagedUpdate> {
     let _ = sums_name;
+    // Serialize staging across processes (live processor, tray helper, GUI,
+    // CLI). The old staged executable and metadata stay intact until the new
+    // pair is fully downloaded, verified and published atomically.
+    let _stage_lock = crate::instance::lock_wait(UPDATE_STAGE_LOCK, 10_000)?
+        .ok_or_else(|| anyhow!("another update is already being downloaded"))?;
+    if !update_feature_installed(profile_path) {
+        bail!("the auto-update feature is not installed; refusing to stage an update");
+    }
+    let safe_version: String = version
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
+        .collect();
+    if safe_version.is_empty() || safe_version != version {
+        bail!("release version '{}' is not safe for a file name", version);
+    }
     let dir = updates_dir(profile_path);
     std::fs::create_dir_all(&dir)
         .with_context(|| format!("failed to create update directory {}", dir.display()))?;
@@ -759,21 +897,45 @@ fn download_and_stage(
                 UPDATE_EXE_NAME
             );
         }
-        let dest_exe = dir.join(UPDATE_EXE_NAME);
-        if dest_exe.exists() {
-            let _ = std::fs::remove_file(&dest_exe);
+        // Re-check right before publishing: uninstalling auto-update while the
+        // download ran must not leave a staged update behind.
+        if !update_feature_installed(profile_path) {
+            bail!("the auto-update feature was uninstalled during the download");
         }
-        std::fs::rename(&new_exe, &dest_exe)
+        let exe_name = format!("microphone-utilities-v{}-{}.exe", safe_version, &actual[..12]);
+        let dest_exe = dir.join(&exe_name);
+        let tmp_exe = dir.join(format!("{}.tmp", exe_name));
+        let _ = std::fs::remove_file(&tmp_exe);
+        std::fs::rename(&new_exe, &tmp_exe)
             .with_context(|| format!("failed to stage {}", dest_exe.display()))?;
+        let _ = std::fs::remove_file(&dest_exe);
+        if let Err(e) = std::fs::rename(&tmp_exe, &dest_exe) {
+            let _ = std::fs::remove_file(&tmp_exe);
+            return Err(e).with_context(|| format!("failed to stage {}", dest_exe.display()));
+        }
         let staged = StagedUpdate {
             version: version.to_string(),
             tag: tag.to_string(),
-            exe: UPDATE_EXE_NAME.to_string(),
+            exe: exe_name.clone(),
             sha256: actual,
             downloaded_at: features::now_unix(),
         };
         let text = toml::to_string_pretty(&staged).context("failed to serialize pending update")?;
-        config::write_atomic(&pending_path(profile_path), &text)?;
+        if let Err(e) = config::write_atomic(&pending_path(profile_path), &text) {
+            // Keep the previous stage valid if publishing the new metadata fails.
+            let _ = std::fs::remove_file(&dest_exe);
+            return Err(e);
+        }
+        // Publication succeeded: remove older staged executables now.
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with("microphone-utilities") && name.ends_with(".exe") && name != exe_name {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
         Ok(staged)
     })();
     let _ = std::fs::remove_dir_all(&temp);
@@ -851,6 +1013,8 @@ fn check_and_store(profile_path: &Path) -> Result<String> {
     if let Err(e) = &result {
         set_status("error", format!("{:#}", e), None, None);
     }
+    let status = status_snapshot();
+    save_status(profile_path, &status);
     result
 }
 
@@ -862,9 +1026,10 @@ pub fn check_blocking(profile_path: &Path) -> Result<String> {
     if CHECKING.swap(true, Ordering::SeqCst) {
         bail!("an update check is already running");
     }
-    let result = check_and_store(profile_path);
-    CHECKING.store(false, Ordering::SeqCst);
-    result
+    let _flag = CheckFlagGuard;
+    let _lock = crate::instance::lock_wait(UPDATE_CHECK_LOCK, 2000)?
+        .ok_or_else(|| anyhow!("another Microphone Utilities process is already checking for updates"))?;
+    check_and_store(profile_path)
 }
 
 /// Start a background check/download. Returns immediately.
@@ -876,15 +1041,39 @@ pub fn request_check(profile_path: &Path) -> Result<String> {
         return Ok("An update check is already running.".to_string());
     }
     set_status("checking", "Checking for updates...".to_string(), None, None);
+    let starting = status_snapshot();
+    save_status(profile_path, &starting);
     let path = profile_path.to_path_buf();
     let spawned = std::thread::Builder::new()
         .name("mu-update".into())
         .spawn(move || {
+            let _flag = CheckFlagGuard;
+            let _lock = match crate::instance::lock_wait(UPDATE_CHECK_LOCK, 2000) {
+                Ok(Some(lock)) => lock,
+                Ok(None) => {
+                    set_status(
+                        "checking",
+                        "Another Microphone Utilities process is already checking for updates."
+                            .to_string(),
+                        None,
+                        None,
+                    );
+                    let status = status_snapshot();
+                    save_status(&path, &status);
+                    return;
+                }
+                Err(e) => {
+                    let msg = format!("{:#}", e);
+                    set_status("error", msg, None, None);
+                    let status = status_snapshot();
+                    save_status(&path, &status);
+                    return;
+                }
+            };
             let result = check_and_store(&path);
             if let Err(e) = result {
                 eprintln!("[Microphone Utilities] update check failed: {:#}", e);
             }
-            CHECKING.store(false, Ordering::SeqCst);
         });
     if let Err(e) = spawned {
         CHECKING.store(false, Ordering::SeqCst);
@@ -894,6 +1083,8 @@ pub fn request_check(profile_path: &Path) -> Result<String> {
             None,
             None,
         );
+        let status = status_snapshot();
+        save_status(profile_path, &status);
         return Err(anyhow!("failed to start update thread: {}", e));
     }
     Ok("Checking for updates...".to_string())
@@ -933,20 +1124,45 @@ fn quote_win_arg(arg: &str) -> String {
     out
 }
 
-/// Arguments used when relaunching the app after an update: keep global flags
-/// before a `run`/`update` subcommand and drop the subcommand itself.
-#[cfg(windows)]
-fn restart_args() -> String {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let stop = args
-        .iter()
-        .position(|a| a == "run" || a == "update")
-        .unwrap_or(args.len());
-    args[..stop]
+/// Filter arguments for relaunch after an update: drop only the `run` or
+/// `update [install]` subcommand tokens while keeping every global option,
+/// including options written after the subcommand.
+#[cfg(any(windows, test))]
+fn restart_args_kept(args: &[String]) -> Vec<String> {
+    let mut kept = Vec::new();
+    let mut dropped_subcommand = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if !dropped_subcommand && (arg == "run" || arg == "update") {
+            dropped_subcommand = true;
+            if arg == "update" && args.get(i + 1).map(String::as_str) == Some("install") {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        kept.push(arg.clone());
+        i += 1;
+    }
+    kept
+}
+
+#[cfg(any(windows, test))]
+fn restart_args_string(args: &[String]) -> String {
+    restart_args_kept(args)
         .iter()
         .map(|a| quote_win_arg(a))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Arguments used when relaunching the app after an update.
+#[cfg(windows)]
+fn restart_args() -> String {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    restart_args_string(&args)
 }
 
 #[cfg(any(windows, test))]
@@ -974,8 +1190,25 @@ fn build_swap_script(
         "$dst = {}\r\n",
         ps_quote(&target.to_string_lossy())
     ));
+    let updates = pending
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| std::env::temp_dir());
+    let lock = updates.join(APPLY_LOCK_FILE);
+    let log = updates.join(APPLY_LOG_FILE);
+    s.push_str(&format!(
+        "$log = {}\r\n",
+        ps_quote(&log.to_string_lossy())
+    ));
+    s.push_str(&format!(
+        "$lock = {}\r\n",
+        ps_quote(&lock.to_string_lossy())
+    ));
+    s.push_str(&format!("$staged = {}\r\n", ps_quote(&source.to_string_lossy())));
+    s.push_str("if (-not (Test-Path -LiteralPath $src)) { Add-Content -LiteralPath $log -Value ((Get-Date).ToString('o') + ' update swap failed: staged executable is missing'); Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue; exit 0 }\r\n");
     s.push_str("$ok = $false\r\n");
-    s.push_str("for ($i = 0; $i -lt 120; $i++) { try { Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop; $ok = $true; break } catch { Start-Sleep -Milliseconds 250 } }\r\n");
+    s.push_str("$lastError = ''\r\n");
+    s.push_str("for ($i = 0; $i -lt 120; $i++) { try { Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop; $ok = $true; break } catch { $lastError = $_.Exception.Message; Start-Sleep -Milliseconds 250 } }\r\n");
     s.push_str("if ($ok) {\r\n");
     s.push_str(&format!(
         "  Remove-Item -LiteralPath {} -Force -ErrorAction SilentlyContinue\r\n",
@@ -989,12 +1222,28 @@ fn build_swap_script(
         ));
     }
     s.push_str("  Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue\r\n");
-    s.push_str("}\r\n");
+    s.push_str("  Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue\r\n");
     s.push_str(&format!(
-        "Remove-Item -LiteralPath {} -Force -ErrorAction SilentlyContinue\r\n",
+        "  Remove-Item -LiteralPath {} -Force -ErrorAction SilentlyContinue\r\n",
         ps_quote(&script_path.to_string_lossy())
     ));
+    s.push_str("} else {\r\n");
+    s.push_str("  Add-Content -LiteralPath $log -Value ((Get-Date).ToString('o') + ' update swap failed: could not replace ' + $dst + ': ' + $lastError) -ErrorAction SilentlyContinue\r\n");
+    s.push_str("  Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue\r\n");
+    s.push_str("}\r\n");
     s
+}
+
+/// Age of the scheduled-swap lock file, when present.
+fn apply_lock_age(profile_path: &Path) -> Option<Duration> {
+    let meta = std::fs::metadata(updates_dir(profile_path).join(APPLY_LOCK_FILE)).ok()?;
+    meta.modified().ok()?.elapsed().ok()
+}
+
+fn apply_lock_recent(profile_path: &Path) -> bool {
+    apply_lock_age(profile_path)
+        .map(|age| age < APPLY_LOCK_GRACE)
+        .unwrap_or(false)
 }
 
 #[cfg(windows)]
@@ -1026,6 +1275,13 @@ fn spawn_swap_script(
     );
     std::fs::write(&script_path, script)
         .with_context(|| format!("failed to write {}", script_path.display()))?;
+    // Write the cross-process lock file before spawning the helper; the script
+    // removes it on success or failure, and other processes skip scheduling
+    // while a fresh lock exists.
+    let lock_path = updates_dir(profile_path).join(APPLY_LOCK_FILE);
+    let lock_text = format!("pid={}\nstarted={}\n", std::process::id(), features::now_unix());
+    std::fs::write(&lock_path, lock_text)
+        .with_context(|| format!("failed to write {}", lock_path.display()))?;
     let args = vec![
         "-NoProfile".to_string(),
         "-NonInteractive".to_string(),
@@ -1036,9 +1292,10 @@ fn spawn_swap_script(
         "-File".to_string(),
         script_path.to_string_lossy().into_owned(),
     ];
-    command_hidden("powershell", &args)
-        .spawn()
-        .context("failed to launch the update installer script")?;
+    if let Err(e) = command_hidden("powershell", &args).spawn() {
+        let _ = std::fs::remove_file(&lock_path);
+        return Err(e).context("failed to launch the update installer script");
+    }
     Ok(())
 }
 
@@ -1065,14 +1322,32 @@ pub fn apply_pending_after_exit(profile_path: &Path, restart: bool) -> Result<bo
         if APPLY_SCHEDULED.swap(true, Ordering::SeqCst) {
             return Ok(false);
         }
-        let source = updates_dir(profile_path).join(&staged.exe);
-        let target = std::env::current_exe().context("failed to locate the current executable")?;
-        let args = restart_args();
-        if let Err(e) = spawn_swap_script(profile_path, &source, &target, &args, restart) {
-            APPLY_SCHEDULED.store(false, Ordering::SeqCst);
-            return Err(e);
+        let schedule = (|| -> Result<bool> {
+            let _apply_lock = match crate::instance::lock_wait(UPDATE_APPLY_LOCK, 2000)? {
+                Some(lock) => lock,
+                None => return Ok(false),
+            };
+            if apply_lock_recent(profile_path) {
+                return Ok(false);
+            }
+            let source = updates_dir(profile_path).join(&staged.exe);
+            let target = std::env::current_exe().context("failed to locate the current executable")?;
+            let args = restart_args();
+            spawn_swap_script(profile_path, &source, &target, &args, restart)?;
+            Ok(true)
+        })();
+        match schedule {
+            Ok(scheduled) => {
+                if !scheduled {
+                    APPLY_SCHEDULED.store(false, Ordering::SeqCst);
+                }
+                Ok(scheduled)
+            }
+            Err(e) => {
+                APPLY_SCHEDULED.store(false, Ordering::SeqCst);
+                Err(e)
+            }
         }
-        Ok(true)
     }
 }
 
@@ -1089,12 +1364,30 @@ pub fn apply_pending_on_startup(profile_path: &Path) -> bool {
         if !has_newer_staged_update(profile_path) {
             return false;
         }
-        match apply_pending_after_exit(profile_path, true) {
+        let cfg = Config::load(&config::settings_path(profile_path)).unwrap_or_default();
+        let mode = UpdateMode::from_config(&cfg);
+        // on-exit and background updates wait for the app to close; only
+        // immediate/next-launch updates are installed during startup.
+        if !matches!(mode, UpdateMode::Immediate | UpdateMode::NextLaunch) {
+            return false;
+        }
+        let restart = mode != UpdateMode::OnExit;
+        match apply_pending_after_exit(profile_path, restart) {
             Ok(true) => {
                 eprintln!("[Microphone Utilities] installing staged update and restarting...");
                 true
             }
-            Ok(false) => false,
+            Ok(false) => {
+                // Another launch already scheduled the swap moments ago. Exit
+                // so its helper can replace this executable, unless nothing is
+                // actually being applied.
+                if apply_lock_recent(profile_path) && std::env::args().count() <= 1 {
+                    eprintln!("[Microphone Utilities] update install is already pending; waiting for it.");
+                    true
+                } else {
+                    false
+                }
+            }
             Err(e) => {
                 eprintln!(
                     "[Microphone Utilities] could not schedule staged update: {:#}",
@@ -1130,7 +1423,7 @@ pub fn state_json(profile_path: &Path) -> String {
     let cfg = Config::load(&config::settings_path(profile_path)).unwrap_or_default();
     let mode = UpdateMode::from_config(&cfg);
     let pending = staged_update(profile_path).filter(|s| is_newer(&s.version, CURRENT_VERSION));
-    let s = status_snapshot();
+    let s = effective_status(profile_path);
     let mut out = String::new();
     out.push('{');
     out.push_str(&format!(
@@ -1189,6 +1482,9 @@ pub fn save_preferences(
         None => None,
     };
     let settings = config::settings_path(profile_path);
+    // Best-effort cross-process settings lock; the live control loop uses the
+    // same named mutex for its read-modify-write settings changes.
+    let _settings_lock = crate::instance::lock_wait(UPDATE_SETTINGS_LOCK, 2000).ok().flatten();
     let mut cfg = Config::load(&settings)?;
     if let Some(auto) = auto_update {
         cfg.auto_update = auto;
@@ -1198,6 +1494,8 @@ pub fn save_preferences(
     }
     cfg.sanitize();
     cfg.save(&settings)?;
+    let now = features::now_unix();
+    let _ = features::mark_features_used(profile_path, &["auto-update"], now);
     Ok(format!(
         "Update settings saved: automatic checks {}; install timing '{}'",
         if cfg.auto_update { "on" } else { "off" },
@@ -1232,7 +1530,7 @@ pub fn view(profile_path: &Path) -> UpdateView {
     let cfg = Config::load(&config::settings_path(profile_path)).unwrap_or_default();
     let mode = UpdateMode::from_config(&cfg);
     let pending = staged_update(profile_path).filter(|s| is_newer(&s.version, CURRENT_VERSION));
-    let s = status_snapshot();
+    let s = effective_status(profile_path);
     let modes = [
         UpdateMode::Immediate,
         UpdateMode::Background,
@@ -1258,7 +1556,7 @@ pub fn view(profile_path: &Path) -> UpdateView {
 pub fn format_status(profile_path: &Path) -> String {
     let cfg = Config::load(&config::settings_path(profile_path)).unwrap_or_default();
     let mode = UpdateMode::from_config(&cfg);
-    let s = status_snapshot();
+    let s = effective_status(profile_path);
     let mut out = String::new();
     out.push_str(&format!("Current version: v{}\n", CURRENT_VERSION));
     out.push_str(&format!("Update status  : {}\n", s.message));
@@ -1373,14 +1671,29 @@ mod tests {
 
     #[test]
     fn restart_args_strip_subcommand_and_quote_spaces() {
-        let args = vec!["--mode".to_string(), "tray".to_string(), "update".to_string(), "install".to_string()];
-        let stop = args.iter().position(|a| a == "run" || a == "update").unwrap_or(args.len());
-        let kept = args[..stop]
-            .iter()
-            .map(|a| quote_win_arg(a))
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert_eq!(kept, "--mode tray");
+        let args = vec![
+            "--mode".to_string(),
+            "tray".to_string(),
+            "update".to_string(),
+            "install".to_string(),
+            "--profile".to_string(),
+            "C:\\My Profile\\profile.toml".to_string(),
+        ];
+        assert_eq!(
+            restart_args_string(&args),
+            "--mode tray --profile \"C:\\My Profile\\profile.toml\""
+        );
+        let run_args = vec![
+            "run".to_string(),
+            "--profile".to_string(),
+            "desk.toml".to_string(),
+            "--stats".to_string(),
+        ];
+        assert_eq!(restart_args_string(&run_args), "--profile desk.toml --stats");
+        assert_eq!(
+            restart_args_string(&["--profile".to_string(), "p.toml".to_string()]),
+            "--profile p.toml"
+        );
         assert_eq!(quote_win_arg("C:\\Program Files\\MU"), "\"C:\\Program Files\\MU\"");
         assert_eq!(quote_win_arg("plain"), "plain");
         assert_eq!(quote_win_arg(""), "\"\"");
@@ -1428,8 +1741,26 @@ mod tests {
             true
         )
         .contains("Start-Process"));
+        let script = build_swap_script(
+            42,
+            &updates.join("microphone-utilities.exe"),
+            &dir.join("app.exe"),
+            "--mode tray",
+            &dir,
+            &pending_path(&profile),
+            &updates.join("apply-update.ps1"),
+            false,
+        );
+        assert!(script.contains("apply-update.log"));
+        assert!(script.contains("update swap failed"));
+        assert!(script.contains("apply-update.lock"));
+        assert!(!script.contains("Start-Process"));
         discard_pending(&profile);
         assert!(staged_update(&profile).is_none());
+        // Versioned staged executables are removed too.
+        std::fs::write(updates.join("microphone-utilities-v9.9.9-abcdef.exe"), b"MZ").unwrap();
+        discard_pending(&profile);
+        assert!(!updates.join("microphone-utilities-v9.9.9-abcdef.exe").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -14,12 +14,14 @@ use std::path::Path;
 pub const UNINSTALL_KEY: &str =
     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Microphone Utilities";
 
-/// Only delete the program folder when it looks like a real installation, so
-/// running `--uninstall` from a portable download does not remove unrelated
-/// files from that folder.
+const INSTALL_MARKER: &str = ".mu-install";
+
+/// Only delete the program folder when it has the dedicated `.mu-install`
+/// marker written by the setup EXE or MSI. An unrelated `uninstall.cmd` in a
+/// portable folder is not proof of an installation.
 #[cfg(any(windows, test))]
 pub fn is_installed_dir(dir: &Path) -> bool {
-    dir.join("uninstall.cmd").is_file() || dir.join(".mu-install").is_file()
+    dir.join(INSTALL_MARKER).is_file()
 }
 
 #[cfg(any(windows, test))]
@@ -37,12 +39,23 @@ pub fn cleanup_script(install_dir: &Path, wait_pid: u32, script_path: &Path) -> 
     s.push_str(&format!("$waitPid = {}\r\n", wait_pid));
     s.push_str("for ($i = 0; $i -lt 900; $i++) { if (-not (Get-Process -Id $waitPid -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 100 }\r\n");
     s.push_str("Start-Sleep -Milliseconds 250\r\n");
+    let marker_text = std::fs::read_to_string(install_dir.join(INSTALL_MARKER))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
     s.push_str(&format!(
         "$dir = {}\r\n",
         ps_quote(&install_dir.to_string_lossy())
     ));
+    s.push_str(&format!(
+        "$marker = {}\r\n",
+        ps_quote(&marker_text)
+    ));
     s.push_str("for ($i = 0; $i -lt 240; $i++) {\r\n");
     s.push_str("  if (-not (Test-Path -LiteralPath $dir)) { break }\r\n");
+    // Stop when the folder no longer holds the same installation (for example
+    // a reinstall happened while cleanup was waiting).
+    s.push_str("  $current = (Get-Content -LiteralPath (Join-Path $dir '.mu-install') -Raw -ErrorAction SilentlyContinue);\r\n");
+    s.push_str("  if ($null -eq $current -or $current.Trim() -ne $marker) { break }\r\n");
     s.push_str("  Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue\r\n");
     s.push_str("  Start-Sleep -Milliseconds 250\r\n");
     s.push_str("}\r\n");
@@ -61,6 +74,45 @@ fn hidden_command(program: &str, args: &[String]) -> std::process::Command {
     cmd.args(args);
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
+}
+
+/// Find the Windows Installer product code for an MSI-installed copy whose
+/// install folder matches `dir` (or whose InstallLocation is missing).
+#[cfg(windows)]
+fn find_msi_product_code(dir: &Path) -> Option<String> {
+    let dir_s = dir.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "$d = '{dir_s}'.TrimEnd('\\'); Get-ChildItem 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall' -ErrorAction SilentlyContinue | ForEach-Object {{ $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue; if ($p.DisplayName -eq 'Microphone Utilities' -and $p.WindowsInstaller -eq 1) {{ $loc = [string]$p.InstallLocation; if ([string]::IsNullOrWhiteSpace($loc) -or $loc.TrimEnd('\\') -ieq $d) {{ $_.PSChildName }} }} }} | Select-Object -First 1"
+    );
+    let out = hidden_command(
+        "powershell",
+        &[
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+            "-ExecutionPolicy".to_string(),
+            "Bypass".to_string(),
+            "-Command".to_string(),
+            script,
+        ],
+    )
+    .output()
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let code = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if code.len() >= 38
+        && code.starts_with('{')
+        && code.ends_with('}')
+        && code
+            .trim_matches(['{', '}'])
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || c == '-')
+    {
+        Some(code)
+    } else {
+        None
+    }
 }
 
 #[cfg(windows)]
@@ -161,6 +213,83 @@ pub fn run(profile_path: &Path, mode: RemoveMode) -> Result<()> {
             .map(Path::to_path_buf)
             .ok_or_else(|| anyhow!("could not determine the install directory"))?;
         let installed = is_installed_dir(&install_dir);
+        let msi_code = find_msi_product_code(&install_dir);
+
+        // Portable copies have no installation marker and no MSI registration:
+        // never touch shared registrations, shortcuts, startup, or staged
+        // updates from a portable folder.
+        if !installed && msi_code.is_none() {
+            println!(
+                "Microphone Utilities is running from a portable copy at {}. No installed copy or shared registration was found, so no files or shortcuts were removed.",
+                install_dir.display()
+            );
+            return Ok(());
+        }
+
+        if let Some(product_code) = msi_code {
+            let remove = match mode {
+                RemoveMode::Ask => match ask_remove_choice(&install_dir) {
+                    AskChoice::Remove => true,
+                    AskChoice::Keep => false,
+                    AskChoice::Cancel => {
+                        println!("Uninstall cancelled. Nothing was changed.");
+                        return Ok(());
+                    }
+                },
+                RemoveMode::Remove => true,
+                RemoveMode::Keep => false,
+            };
+            if !remove {
+                let _ = crate::autostart::uninstall_silent();
+                crate::update::discard_pending(profile_path);
+                println!("Removed startup entry and staged updates. Program files and Windows Installer registration were kept.");
+                println!("To remove the MSI installation, use Settings > Apps > Installed apps > Microphone Utilities > Uninstall.");
+                return Ok(());
+            }
+            // Stop the live processor and wait for its mutex before MSI removal.
+            let _ = crate::ipc::send_command(
+                &["quit".to_string()],
+                &crate::config::ipc_token_path(profile_path),
+                None,
+            );
+            let mut guard = None;
+            for _ in 0..50 {
+                if let Ok(Some(g)) = crate::instance::acquire(crate::instance::INSTANCE_MUTEX_NAME) {
+                    guard = Some(g);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if guard.is_none() {
+                return Err(anyhow!(
+                    "Microphone Utilities is still running; uninstall was aborted. Stop the processor and try again."
+                ));
+            }
+            let out = hidden_command(
+                "msiexec",
+                &[
+                    "/x".to_string(),
+                    product_code.clone(),
+                    "/qn".to_string(),
+                    "/norestart".to_string(),
+                ],
+            )
+            .output()
+            .map_err(|e| anyhow!("failed to run msiexec: {e}"))?;
+            drop(guard);
+            if !out.status.success() {
+                return Err(anyhow!(
+                    "Windows Installer uninstall failed with {}. Finish the uninstall from Settings > Apps > Installed apps.",
+                    out.status
+                ));
+            }
+            remove_uninstall_key();
+            let _ = crate::autostart::uninstall_silent();
+            crate::update::discard_pending(profile_path);
+            println!("Removed Microphone Utilities through Windows Installer.");
+            println!("Your voice profile, settings, feature state, and noise profiles were kept.");
+            return Ok(());
+        }
 
         let mode = match mode {
             RemoveMode::Ask if installed => match ask_remove_choice(&install_dir) {
@@ -185,17 +314,19 @@ pub fn run(profile_path: &Path, mode: RemoveMode) -> Result<()> {
             &crate::config::ipc_token_path(profile_path),
             None,
         );
-        let _guard = {
-            let mut guard = None;
-            for _ in 0..50 {
-                if let Ok(Some(g)) = crate::instance::acquire(crate::instance::INSTANCE_MUTEX_NAME) {
-                    guard = Some(g);
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
+        let mut guard = None;
+        for _ in 0..50 {
+            if let Ok(Some(g)) = crate::instance::acquire(crate::instance::INSTANCE_MUTEX_NAME) {
+                guard = Some(g);
+                break;
             }
-            guard
-        };
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if guard.is_none() {
+            return Err(anyhow!(
+                "Microphone Utilities is still running; uninstall was aborted. Stop the processor and try again."
+            ));
+        }
 
         // Auto-start Run entry + hidden VBS (idempotent), Apps & Features key,
         // Start Menu/Desktop shortcuts, and any staged update files.
@@ -262,7 +393,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         assert!(!is_installed_dir(&dir));
+        // An unrelated uninstall.cmd in a portable folder is not an install marker.
         std::fs::write(dir.join("uninstall.cmd"), b"@echo off").unwrap();
+        assert!(!is_installed_dir(&dir));
+        std::fs::write(dir.join(INSTALL_MARKER), b"1.0.2\n").unwrap();
         assert!(is_installed_dir(&dir));
         let _ = std::fs::remove_dir_all(&dir);
 
@@ -284,6 +418,8 @@ mod tests {
         assert!(script.contains(r"'C:\Temp\mu-uninstall.ps1'"));
         assert!(script.contains("for ($i = 0; $i -lt 900; $i++)"));
         assert!(script.contains("for ($i = 0; $i -lt 240; $i++)"));
+        assert!(script.contains("$marker = "));
+        assert!(script.contains("Join-Path $dir '.mu-install'"));
         assert!(UNINSTALL_KEY.ends_with(r"Uninstall\Microphone Utilities"));
         assert_eq!(
             cleanup_script_path(Path::new(r"C:\Temp"), 99),

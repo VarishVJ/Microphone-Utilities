@@ -294,15 +294,18 @@ impl FeatureState {
 
     /// Drop unknown/unavailable entries, fix timestamp maps, clamp settings.
     pub fn normalize(&mut self, now: u64) {
-        // v1 -> v2: features introduced after v0.9.5 are installed for existing
-        // users so upgrades keep the full feature set (users can still remove them).
+        // Older states predate several feature modules (auto-update, autostart,
+        // tray UI, IPC control, offline processing, calibration, neural/AEC/
+        // loopback/debug). Install every available non-core feature for existing
+        // users so upgrades keep automatic updates and the full feature set;
+        // users can still remove any module afterward.
         if self.version < STATE_VERSION {
             let order = catalog();
-            for id in ["neural-isolation", "neural-vad", "echo-cancellation", "loopback-reference", "debug-capture"] {
-                if order.iter().any(|f| f.id == id && f.available) && !self.installed.iter().any(|x| x == id) {
-                    self.installed.push(id.to_string());
-                    self.installed_at.insert(id.to_string(), now);
-                    self.last_used.insert(id.to_string(), now);
+            for def in order.iter().filter(|f| f.available && !f.core) {
+                if !self.installed.iter().any(|x| x == def.id) {
+                    self.installed.push(def.id.to_string());
+                    self.installed_at.insert(def.id.to_string(), now);
+                    self.last_used.insert(def.id.to_string(), now);
                 }
             }
         }

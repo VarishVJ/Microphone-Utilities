@@ -269,6 +269,10 @@ pub struct Cli {
     #[arg(long, global = true, hide = true)]
     pub service_run: bool,
 
+    /// Internal: remove logon auto-start and staged updates (used by MSI uninstall).
+    #[arg(long, global = true, hide = true)]
+    pub cleanup_autostart: bool,
+
 
     #[command(subcommand)]
     pub command: Option<Command>,
@@ -773,6 +777,13 @@ fn main() -> Result<()> {
         return service::run_service();
     }
 
+    if cli.cleanup_autostart {
+        let profile_path = config::resolve_profile_path(cli.profile.clone())?;
+        let _ = autostart::uninstall_silent();
+        update::discard_pending(&profile_path);
+        return Ok(());
+    }
+
     if cli.uninstall {
         let profile_path = config::resolve_profile_path(cli.profile.clone())?;
         let mode = if cli.keep_files {
@@ -1181,6 +1192,10 @@ fn main() -> Result<()> {
                         let msg = update::check_blocking(&profile_path)?;
                         println!("{}", msg);
                     }
+                    // A running processor keeps the executable locked. Ask it
+                    // to quit and wait for its instance mutex before scheduling
+                    // the swap helper.
+                    let _processor_guard = stop_processor_for_update(&profile_path)?;
                     if update::apply_pending_after_exit(&profile_path, true)? {
                         let version = update::staged_update(&profile_path)
                             .map(|s| s.version)
@@ -1189,12 +1204,19 @@ fn main() -> Result<()> {
                     } else {
                         println!("No newer update is ready to install.");
                     }
+                    drop(_processor_guard);
                 }
                 UpdateAction::Status => {
                     print!("{}", update::format_status(&profile_path));
                 }
                 UpdateAction::Mode { mode } => {
                     let settings = config::settings_path(&profile_path);
+                    let _lock = crate::instance::lock_wait(
+                        "Local\\Microphone Utilities settings",
+                        2000,
+                    )
+                    .ok()
+                    .flatten();
                     let mut cfg = Config::load(&settings)?;
                     cfg.update_mode = mode.as_str().to_string();
                     cfg.save(&settings)?;
@@ -1285,7 +1307,7 @@ fn run_feature_ui(profile_path: PathBuf, mode: &'static str, no_open: bool) -> R
     let stop_handler = stop.clone();
     ctrlc::set_handler(move || stop_handler.store(true, Ordering::SeqCst))
         .context("failed to install Ctrl+C handler")?;
-    let server = feature_ui::FeatureUiServer::start(profile_path, mode)?;
+    let server = feature_ui::FeatureUiServer::start(profile_path.clone(), mode)?;
     println!("Feature Manager: {}", server.url());
     if no_open {
         println!("Open the URL above in your browser, then press Ctrl+C here to stop the server.");
@@ -1294,8 +1316,49 @@ fn run_feature_ui(profile_path: PathBuf, mode: &'static str, no_open: bool) -> R
     } else {
         println!("Could not launch a browser automatically; open the URL above. Press Ctrl+C to stop.");
     }
+    let settings_path = config::settings_path(&profile_path);
+    let update_feature = FeatureState::load_or_default(&profile_path, features::now_unix())
+        .map(|s| s.is_installed("auto-update"))
+        .unwrap_or(false);
+    let mut poll = 0u32;
     while !stop.load(Ordering::SeqCst) {
         thread::sleep(Duration::from_millis(100));
+        poll += 1;
+        // The standalone manager has no control loop; honor immediate timing
+        // while it is open by scheduling a swap as soon as an update is staged.
+        if poll % 10 == 0 && update_feature && update::has_newer_staged_update(&profile_path) {
+            let cfg = Config::load(&settings_path).unwrap_or_default();
+            if update::UpdateMode::from_config(&cfg) == update::UpdateMode::Immediate {
+                match update::apply_pending_after_exit(&profile_path, true) {
+                    Ok(true) => {
+                        println!("Installing update v{} and restarting Microphone Utilities...", update::staged_update(&profile_path).map(|s| s.version).unwrap_or_default());
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(e) => eprintln!("Could not schedule update install: {:#}", e),
+                }
+            }
+        }
+    }
+    // On exit, honor background/on-exit timing (next-launch stays staged;
+    // immediate was handled above).
+    if update_feature && update::has_newer_staged_update(&profile_path) {
+        let cfg = Config::load(&settings_path).unwrap_or_default();
+        let restart = match update::UpdateMode::from_config(&cfg) {
+            update::UpdateMode::Immediate | update::UpdateMode::Background => Some(true),
+            update::UpdateMode::OnExit => Some(false),
+            update::UpdateMode::NextLaunch => None,
+        };
+        if let Some(restart) = restart {
+            match update::apply_pending_after_exit(&profile_path, restart) {
+                Ok(true) => println!(
+                    "Staged update will be installed after this window closes{}",
+                    if restart { " and Microphone Utilities restarted" } else { "" }
+                ),
+                Ok(false) => {}
+                Err(e) => eprintln!("Could not schedule staged update: {:#}", e),
+            }
+        }
     }
     Ok(())
 }
@@ -1622,14 +1685,39 @@ fn run_processor_with(
     }
 
     // Install a staged update now when the selected timing asks for it at exit.
+    // Use the effective run config so a --update-mode override is honored.
     apply_update_on_exit(
         &profile_path,
         &settings_path,
         feature_state.is_installed("auto-update"),
+        Some(cfg.update_mode.as_str()),
     );
 
     eprintln!("[Microphone Utilities] Stopped.");
     Ok(())
+}
+
+/// Ask a running processor to stop and wait for its instance mutex before an
+/// update replaces the executable. Returns the guard so the caller keeps the
+/// mutex until the swap helper is scheduled.
+fn stop_processor_for_update(profile_path: &std::path::Path) -> Result<Option<instance::InstanceGuard>> {
+    if !instance::exists(instance::INSTANCE_MUTEX_NAME) {
+        return Ok(None);
+    }
+    let _ = ipc::send_command(
+        &["quit".to_string()],
+        &config::ipc_token_path(profile_path),
+        None,
+    );
+    for _ in 0..80 {
+        if let Ok(Some(guard)) = instance::acquire(instance::INSTANCE_MUTEX_NAME) {
+            return Ok(Some(guard));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    anyhow::bail!(
+        "Microphone Utilities is still running and did not stop; close it (or stop the processor) and run the update again"
+    )
 }
 
 /// Apply a staged update when the app exits, according to `update_mode`.
@@ -1637,12 +1725,18 @@ fn apply_update_on_exit(
     profile_path: &std::path::Path,
     settings_path: &std::path::Path,
     update_feature: bool,
+    mode_override: Option<&str>,
 ) {
     if !update_feature || !update::has_newer_staged_update(profile_path) {
         return;
     }
-    let cfg = Config::load(settings_path).unwrap_or_default();
-    let restart = match update::UpdateMode::from_config(&cfg) {
+    let mode = mode_override
+        .and_then(update::UpdateMode::parse)
+        .unwrap_or_else(|| {
+            let cfg = Config::load(settings_path).unwrap_or_default();
+            update::UpdateMode::from_config(&cfg)
+        });
+    let restart = match mode {
         update::UpdateMode::NextLaunch => return,
         update::UpdateMode::Immediate | update::UpdateMode::Background => true,
         update::UpdateMode::OnExit => false,
@@ -1680,8 +1774,15 @@ fn run_control_loop(
     for id in &startup_used {
         tracker.mark_used(id, start_now);
     }
-    let mut last_settings = std::fs::read_to_string(&settings_path).unwrap_or_default();
-    let mut last_settings_sig = file_signature(&settings_path);
+    // Only cache a settings signature together with a successful read of the
+    // matching text; if the file changes during the read, the stored signature
+    // is the pre-read one so the next tick detects the newer content.
+    let mut last_settings = String::new();
+    let mut last_settings_sig = None;
+    if let Ok(text) = std::fs::read_to_string(&settings_path) {
+        last_settings = text;
+        last_settings_sig = file_signature(&settings_path);
+    }
     let mut last_usage_probe: Option<Instant> = None;
     let mut last_noise_save = Instant::now();
     let mut last_auto_check: Option<Instant> = None;
@@ -1853,7 +1954,11 @@ fn run_control_loop(
                 );
                 let wants_ipc = tracker.state().is_installed("ipc-control");
                 if !wants_ipc && state.ipc_enabled.swap(false, Ordering::SeqCst) {
-                    eprintln!("[Microphone Utilities] 'ipc-control' feature uninstalled; live IPC stopped.");
+                    // With live control removed the app can no longer stop the
+                    // processor. Stop it cleanly instead of leaving it running
+                    // without a stop control; the user can reinstall and start it.
+                    eprintln!("[Microphone Utilities] 'ipc-control' feature uninstalled; live IPC stopped and the processor will now stop. Reinstall live control and start it again.");
+                    state.running.store(false, Ordering::SeqCst);
                 }
                 apply_gates_live(&processor, tracker.state());
             }
@@ -1865,8 +1970,11 @@ fn run_control_loop(
         // first so the control loop does not read the file four times a second.
         let settings_sig = file_signature(&settings_path);
         if settings_sig.is_some() && settings_sig != last_settings_sig {
-            last_settings_sig = settings_sig;
             if let Ok(text) = std::fs::read_to_string(&settings_path) {
+                // Store the pre-read signature: if the file changed while it
+                // was read, the next poll sees a different signature and
+                // reads it again instead of keeping stale settings.
+                last_settings_sig = settings_sig;
                 if text != last_settings {
                     last_settings = text;
                     match toml::from_str::<Config>(&last_settings) {

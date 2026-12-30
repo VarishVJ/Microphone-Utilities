@@ -344,7 +344,18 @@ fn handle_request(
                 );
                 return Ok(());
             }
-            let json = update::state_json(profile_path);
+            let installed = crate::features::FeatureState::load_or_default(
+                profile_path,
+                crate::features::now_unix(),
+            )
+            .map(|s| s.is_installed("auto-update"))
+            .unwrap_or(false);
+            let base = update::state_json(profile_path);
+            let json = format!(
+                "{},\"update_feature_installed\":{}}}",
+                base.trim_end_matches('}'),
+                installed
+            );
             let _ = respond(&mut stream, 200, "OK", "application/json", &json);
         }
         ("POST", "/api/action") => {

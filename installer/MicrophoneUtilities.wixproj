@@ -4,7 +4,7 @@
     <AcceptEula>wix7</AcceptEula>
     <InstallerPlatform>x64</InstallerPlatform>
     <Configuration Condition="'$(Configuration)' == ''">Release</Configuration>
-    <Version Condition="'$(Version)' == ''">1.0.1</Version>
+    <Version Condition="'$(Version)' == ''">1.0.2</Version>
     <OutputName>microphone-utilities-v$(Version)-windows-x64</OutputName>
     <OutputPath>$(MSBuildProjectDirectory)\..\target\wix\</OutputPath>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
@@ -15,8 +15,9 @@
     <ReadmeFile>$(MSBuildProjectDirectory)\..\README.md</ReadmeFile>
     <LicenseFile>$(MSBuildProjectDirectory)\..\LICENSE</LicenseFile>
     <LicenseRtfFile>$(MSBuildProjectDirectory)\License.rtf</LicenseRtfFile>
+    <InstallMarkerFile>$(MSBuildProjectDirectory)\mu-install-marker.txt</InstallMarkerFile>
 
-    <DefineConstants>Version=$(Version);AppExe=$(AppExe);CustomActionDll=$(CustomActionDll);ReadmeFile=$(ReadmeFile);LicenseFile=$(LicenseFile);LicenseRtfFile=$(LicenseRtfFile)</DefineConstants>
+    <DefineConstants>Version=$(Version);AppExe=$(AppExe);CustomActionDll=$(CustomActionDll);ReadmeFile=$(ReadmeFile);LicenseFile=$(LicenseFile);LicenseRtfFile=$(LicenseRtfFile);InstallMarkerFile=$(InstallMarkerFile)</DefineConstants>
   </PropertyGroup>
 
   <ItemGroup>

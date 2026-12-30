@@ -265,6 +265,11 @@ impl ApplicationHandler<UserEvent> for TrayApp {
                         .map(|s| s.is_installed("auto-update"))
                         .unwrap_or(false);
                         if installed {
+                            let _ = features::mark_features_used(
+                                &self.profile_path,
+                                &["auto-update"],
+                                features::now_unix(),
+                            );
                             match crate::update::request_check(&self.profile_path) {
                                 Ok(msg) => eprintln!("[Microphone Utilities] {}", msg),
                                 Err(e) => eprintln!(
@@ -433,6 +438,15 @@ pub fn run_tray(
         Submenu::with_items("Profiles", true, &profile_refs)?
     };
 
+    let update_available = features::FeatureState::load_or_default(&profile_path, features::now_unix())
+        .map(|s| s.is_installed("auto-update"))
+        .unwrap_or(false);
+    let update_check_item = MenuItem::with_id(
+        "update_check",
+        "Check for updates",
+        update_available,
+        None,
+    );
     let menu = Menu::with_items(&[
         &bypass_item,
         &auto_level_item,
@@ -447,7 +461,7 @@ pub fn run_tray(
         &rec_toggle_item,
         &rec_off_item,
         &PredefinedMenuItem::separator(),
-        &MenuItem::with_id("update_check", "Check for updates", true, None),
+        &update_check_item,
         &PredefinedMenuItem::separator(),
         &MenuItem::with_id("quit", "Quit", true, None),
     ])?;
@@ -1019,6 +1033,11 @@ impl ApplicationHandler<UserEvent> for TrayHelperApp {
                     }
                     "helper_update" => {
                         if self.flags.update_installed {
+                            let _ = features::mark_features_used(
+                                &self.profile_path,
+                                &["auto-update"],
+                                features::now_unix(),
+                            );
                             match update::request_check(&self.profile_path) {
                                 Ok(msg) => eprintln!("[Microphone Utilities] {}", msg),
                                 Err(e) => eprintln!(

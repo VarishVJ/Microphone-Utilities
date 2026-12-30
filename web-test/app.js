@@ -1,5 +1,5 @@
 /*
- * Test-only visual prototype for the native Microphone Utilities GUI (v1.0.1).
+ * Test-only visual prototype for the native Microphone Utilities GUI (v1.0.2).
  * This file is NOT shipped in the app or installers. It mirrors the native
  * layout, colors, typography, themes, icons, scrollbar, tooltips, Settings,
  * Updates, Features, Recommendations, Calibration, Windows accent, profiles,
@@ -81,9 +81,10 @@ const state = {
   closeToTray: true,
   startup: 'off',
   enroll: false,
+  enrollRemaining: 12,
   autoUpdate: true,
   updateMode: 'next-launch',
-  updateMessage: 'You are running v1.0.1, the latest release.',
+  updateMessage: 'You are running v1.0.2, the latest release.',
   recEnabled: true,
   recDays: 30,
   recNever: {},
@@ -91,6 +92,8 @@ const state = {
   toast: '',
   features: FEATURES.map((f) => ({ ...f })),
 };
+
+let enrollTimer = null;
 
 const params = new URLSearchParams(location.search);
 if (params.get('tab')) state.tab = params.get('tab');
@@ -170,10 +173,33 @@ function contrast(a, b) {
 
 function ensureContrast(color, bg, minRatio) {
   if (contrast(color, bg) >= minRatio) return color;
-  const target = relLum(bg) < 0.5 ? '#ffffff' : '#000000';
+  const target = contrast('#ffffff', bg) >= contrast('#000000', bg) ? '#ffffff' : '#000000';
   for (let i = 1; i <= 100; i += 1) {
     const candidate = mixHex(color, target, i / 100);
     if (contrast(candidate, bg) >= minRatio) return candidate;
+  }
+  return target;
+}
+
+function ensureContrastAll(color, surfaces, minRatio) {
+  if (surfaces.every((s) => contrast(color, s) >= minRatio)) return color;
+  for (const target of ['#ffffff', '#000000']) {
+    for (let i = 1; i <= 100; i += 1) {
+      const candidate = mixHex(color, target, i / 100);
+      if (surfaces.every((s) => contrast(candidate, s) >= minRatio)) return candidate;
+    }
+  }
+  const worst = (endpoint) => Math.min(...surfaces.map((s) => contrast(endpoint, s)));
+  return worst('#ffffff') >= worst('#000000') ? '#ffffff' : '#000000';
+}
+
+function constrainSurface(color, dark) {
+  const target = dark ? '#000000' : '#ffffff';
+  const limit = dark ? 0.16 : 0.20;
+  if ((dark && relLum(color) <= limit) || (!dark && relLum(color) >= limit)) return color;
+  for (let i = 1; i <= 100; i += 1) {
+    const candidate = mixHex(color, target, i / 100);
+    if ((dark && relLum(candidate) <= limit) || (!dark && relLum(candidate) >= limit)) return candidate;
   }
   return target;
 }
@@ -183,18 +209,20 @@ function bestOn(color) {
 }
 
 function accentVars(requested, bg, card, dark, panel) {
-  const accent = dark
-    ? ensureContrast(requested, bg, 4.5)
-    : ensureContrast(ensureContrast(requested, card, 4.5), bg, 4.5);
+  const input = mixHex(card, dark ? '#f1f5f9' : '#0f172a', dark ? 0.06 : 0.035);
+  const surfaces = [bg, card, input];
+  const softFrac = dark ? 44 / 255 : 26 / 255;
+  const accent = ensureContrastAll(requested, surfaces, 4.5);
   const onAccent = bestOn(accent);
-  const softBg = dark ? mixHex(panel, accent, 46 / 255) : mixHex(card, accent, 26 / 255);
+  const softCard = mixHex(card, accent, softFrac);
+  const softPanel = mixHex(panel, accent, softFrac);
   const nav = dark
-    ? ensureContrast(mixHex(accent, '#ffffff', 0.55), softBg, 4.5)
-    : ensureContrast(accent, softBg, 4.5);
+    ? ensureContrastAll(mixHex(accent, '#ffffff', 0.55), [softPanel, softCard], 4.5)
+    : ensureContrastAll(accent, [softPanel, softCard], 4.5);
   return {
     '--accent': accent,
     '--accent-hover': mixHex(accent, dark ? '#ffffff' : '#000000', 0.12),
-    '--accent-soft': rgba(accent, dark ? 0.18 : 0.10),
+    '--accent-soft': `rgba(${hexRgb(accent).join(', ')}, ${softFrac})`,
     '--accent-softer': rgba(accent, dark ? 0.08 : 0.06),
     '--on-accent': onAccent,
     '--nav-active-fg': nav,
@@ -276,31 +304,45 @@ function applyTheme() {
   if (state.themePref === 'monochrome') {
     vars = monochromeVars(dark);
   } else if (state.themePref === 'custom') {
-    const bg = state.customBg;
+    const bg = constrainSurface(state.customBg, dark);
     let card = state.customCard;
     if (dark && relLum(card) >= 0.45) card = mixHex(bg, '#ffffff', 0.12);
     else if (!dark && relLum(card) < 0.45) card = mixHex(bg, '#ffffff', 0.7);
-    const text = dark ? '#f1f5f9' : '#0f172a';
+    card = constrainSurface(card, dark);
+    const panel = constrainSurface(mixHex(bg, card, 0.55), dark);
+    const baseText = dark ? '#f1f5f9' : '#0f172a';
+    let text = ensureContrastAll(baseText, [bg, panel, card], 7);
+    let input = constrainSurface(mixHex(card, text, dark ? 0.06 : 0.035), dark);
+    const surfaces = [bg, panel, card, input];
+    text = ensureContrastAll(text, surfaces, 7);
+    input = constrainSurface(mixHex(card, text, dark ? 0.06 : 0.035), dark);
+    const finalSurfaces = [bg, panel, card, input];
+    const heading = ensureContrastAll(mixHex(text, bg, 0.12), finalSurfaces, 7);
+    const muted = ensureContrastAll(mixHex(text, bg, 0.22), finalSurfaces, 4.5);
+    const faint = ensureContrastAll(mixHex(text, bg, 0.38), finalSurfaces, 3);
+    const success = ensureContrastAll(dark ? '#4edba4' : '#12805c', finalSurfaces, 4.5);
+    const warning = ensureContrastAll(dark ? '#f2c36b' : '#9a6400', finalSurfaces, 4.5);
+    const error = ensureContrastAll(dark ? '#ff7b72' : '#be3434', finalSurfaces, 4.5);
     vars = {
       '--bg': bg,
-      '--panel': mixHex(bg, card, 0.55),
+      '--panel': panel,
       '--card': card,
       '--border': mixHex(card, text, dark ? 0.14 : 0.12),
       '--border-strong': mixHex(card, text, dark ? 0.26 : 0.22),
       '--titlebar': mixHex(bg, card, 0.40),
       '--text': text,
-      '--heading': mixHex(text, bg, 0.12),
-      '--muted': ensureContrast(mixHex(text, bg, 0.22), card, 4.5),
-      '--faint': mixHex(text, bg, 0.38),
-      '--input': mixHex(card, text, dark ? 0.06 : 0.035),
+      '--heading': heading,
+      '--muted': muted,
+      '--faint': faint,
+      '--input': input,
       '--hover': mixHex(card, text, dark ? 0.11 : 0.07),
       '--active': mixHex(card, text, dark ? 0.17 : 0.11),
-      '--success': dark ? '#4edba4' : '#12805c',
-      '--success-bg': dark ? 'rgba(78, 219, 164, 0.12)' : 'rgba(18, 128, 92, 0.10)',
-      '--warning': dark ? '#f2c36b' : '#9a6400',
-      '--error': dark ? '#ff7b72' : '#be3434',
-      '--error-bg': dark ? 'rgba(255, 123, 114, 0.12)' : 'rgba(190, 52, 52, 0.09)',
-      ...accentVars(accent, bg, card, dark, mixHex(bg, card, 0.55)),
+      '--success': success,
+      '--success-bg': `rgba(${hexRgb(success).join(', ')}, 0.12)`,
+      '--warning': warning,
+      '--error': error,
+      '--error-bg': `rgba(${hexRgb(error).join(', ')}, 0.10)`,
+      ...accentVars(accent, bg, card, dark, panel),
     };
   } else {
     const bg = dark ? '#0b0e15' : '#f5f6fa';
@@ -490,8 +532,11 @@ function renderHome() {
         state.enroll
           ? `
         <div class="card-title">Recording your voice... keep talking normally.</div>
-        <div class="progress"><span></span></div>
-        <div class="tip">About 12 seconds remaining.</div>`
+        <div class="progress"><span style="width:${Math.round(((12 - (state.enrollRemaining ?? 12)) / 12) * 100)}%"></span></div>
+        <div class="tip">About ${state.enrollRemaining ?? 12} seconds remaining.</div>
+        <div class="inline-actions">
+          <button class="btn secondary" type="button" data-action="enroll-cancel">Cancel enrollment</button>
+        </div>`
           : `
         <div class="stack-actions">
           <span class="field-label" style="width: auto; flex-basis: auto">Sample length</span>
@@ -733,7 +778,7 @@ function renderSettings() {
     </div>
     <div class="card">
       <div class="card-title">About</div>
-      <div class="card-sub">Microphone Utilities v1.0.1. Background voice isolation, neural AI, echo cancellation, auto-leveling, and stereo presence.</div>
+      <div class="card-sub">Microphone Utilities v1.0.2. Background voice isolation, neural AI, echo cancellation, auto-leveling, and stereo presence.</div>
       <div class="about-folder mono">Profile and settings folder: C:\\Users\\you\\AppData\\Roaming\\Microphone Utilities\\Microphone Utilities\\config</div>
       <div class="tip" style="margin-top:10px">Shortcuts: Ctrl+1..6 switch pages, F5 refreshes, Esc cancels color picking or autoscroll. Middle-click the page to start autoscroll; click again to stop.</div>
     </div>
@@ -931,7 +976,33 @@ function bindPage() {
         render();
       } else if (a === 'enroll') {
         state.enroll = true;
+        state.enrollRemaining = 5;
         state.toast = '';
+        if (enrollTimer) clearInterval(enrollTimer);
+        enrollTimer = setInterval(() => {
+          if (!state.enroll) {
+            clearInterval(enrollTimer);
+            enrollTimer = null;
+            return;
+          }
+          state.enrollRemaining -= 1;
+          if (state.enrollRemaining <= 0) {
+            clearInterval(enrollTimer);
+            enrollTimer = null;
+            state.enroll = false;
+            const profile = state.profiles.find((p) => p.name === state.activeProfile);
+            if (profile) profile.me += 1;
+            setToast('Voice profile saved (1 voiced frames).');
+          }
+          render();
+        }, 1000);
+        render();
+      } else if (a === 'enroll-cancel') {
+        if (enrollTimer) clearInterval(enrollTimer);
+        enrollTimer = null;
+        state.enroll = false;
+        state.enrollRemaining = 12;
+        setToast('Enrollment cancelled.');
         render();
       } else if (a === 'refresh') {
         setToast('Device list refreshed.');
@@ -940,7 +1011,7 @@ function bindPage() {
         setToast('Settings saved and applied.');
         render();
       } else if (a === 'check') {
-        state.updateMessage = 'Update check complete. You are running v1.0.1, the latest release.';
+        state.updateMessage = 'Update check complete. You are running v1.0.2, the latest release.';
         render();
       } else if (a === 'label-me') {
         setToast('Labeled recent audio as ME and updated profile.');

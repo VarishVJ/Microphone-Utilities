@@ -61,9 +61,17 @@
         <Control Id="StartMenuNote" Type="Text" X="20" Y="166" Width="320" Height="17" NoPrefix="yes" Text="A Start Menu shortcut is always created." />
       </Dialog>
 
+      <!-- Interactive startup: show WelcomeDlg for fresh installs and patches,
+           and MaintenanceWelcomeDlg for maintenance/repair of an installed product. -->
+      <InstallUISequence>
+        <Show Dialog="WelcomeDlg" Before="ProgressDlg" Overridable="yes">NOT Installed OR PATCH</Show>
+        <Show Dialog="MaintenanceWelcomeDlg" Before="ProgressDlg" Overridable="yes">Installed AND NOT PATCH</Show>
+      </InstallUISequence>
+
       <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
 
       <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="LicenseAgreementDlg" Condition="NOT Installed" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceWelcomeDlg" Condition="Installed AND NOT PATCH" />
       <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Condition="Installed AND PATCH" />
 
       <Publish Dialog="LicenseAgreementDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" />

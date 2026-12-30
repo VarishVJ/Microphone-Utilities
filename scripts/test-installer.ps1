@@ -62,6 +62,8 @@ function Wait-PathGone {
 }
 
 function Find-MsiProduct {
+    # Match only the MSI product code under test; a legacy setup install uses
+    # the same DisplayName but a different registry key and must not be touched.
     $roots = @(
         "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall",
         "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall",
@@ -69,8 +71,9 @@ function Find-MsiProduct {
     )
     foreach ($root in $roots) {
         if (-not (Test-Path $root)) { continue }
-        foreach ($key in Get-ChildItem -Path $root -ErrorAction SilentlyContinue) {
-            $props = Get-ItemProperty -Path $key.PSPath -ErrorAction SilentlyContinue
+        $keyPath = Join-Path $root $script:ProductCode
+        if (Test-Path -LiteralPath $keyPath) {
+            $props = Get-ItemProperty -Path $keyPath -ErrorAction SilentlyContinue
             if ($null -ne $props -and $props.DisplayName -eq "Microphone Utilities") {
                 return $props
             }
@@ -124,6 +127,15 @@ function Get-MsiRows {
 Write-Output "Checking MSI tables in $Msi"
 $installer = New-Object -ComObject WindowsInstaller.Installer
 $db = $installer.GetType().InvokeMember("OpenDatabase", [System.Reflection.BindingFlags]::InvokeMethod, $null, $installer, @($Msi, 0))
+
+$productRows = @(Get-MsiRows $db "SELECT ``Value`` FROM ``Property`` WHERE ``Property`` = 'ProductCode'")
+if ($productRows.Count -ne 1 -or [string]::IsNullOrWhiteSpace($productRows[0])) {
+    throw "Could not read ProductCode from the MSI Property table"
+}
+$script:ProductCode = ($productRows[0] -split "`t")[0].Trim()
+if ($script:ProductCode -notmatch '^\{[0-9A-Fa-f-]{36}\}$') {
+    throw "Unexpected MSI ProductCode: $($script:ProductCode)"
+}
 
 $allDialogs = Get-MsiRows $db "SELECT ``Dialog`` FROM ``Dialog``"
 if ($allDialogs -notcontains "MuInstallDirDlg") {
@@ -201,7 +213,7 @@ $defaultDir = Join-Path $env:LOCALAPPDATA "Programs\Microphone Utilities"
 
 function Assert-Installed {
     param([string]$Dir, [bool]$ExpectDesktop)
-    foreach ($name in @("microphone-utilities.exe", "README.md", "LICENSE")) {
+    foreach ($name in @("microphone-utilities.exe", "README.md", "LICENSE", ".mu-install")) {
         if (-not (Test-Path -LiteralPath (Join-Path $Dir $name))) { throw "Installed file missing: $Dir\$name" }
     }
     if (-not (Test-Path -LiteralPath $startMenuLink)) { throw "Start Menu shortcut missing: $startMenuLink" }
@@ -227,9 +239,9 @@ function Assert-Uninstalled {
     if ($null -ne (Find-MsiProduct)) { throw "Installed apps entry still exists after uninstall" }
 }
 
-# Clean any previous per-user install from an earlier failed run.
+# Clean any previous per-user install of this exact MSI product from an earlier failed run.
 if ($null -ne (Find-MsiProduct)) {
-    Invoke-Msi @("/x", $Msi, "/qn", "/norestart")
+    Invoke-Msi @("/x", $script:ProductCode, "/qn", "/norestart")
     Wait-PathGone $defaultDir
 }
 

@@ -480,11 +480,16 @@
     if (updateState.pending_version) line += " (v" + updateState.pending_version + " staged)";
     $("updStatusText").textContent = line;
     $("updAuto").checked = !!updateState.auto_update;
+    var featureMissing = updateState.update_feature_installed === false;
     var busy = updateState.state === "checking" || updateState.state === "downloading";
-    $("updCheckBtn").disabled = busy;
-    $("updCheckBtn").textContent = busy ? "Checking for updates..." : "Check for updates";
+    $("updCheckBtn").disabled = busy || featureMissing;
+    $("updCheckBtn").textContent = featureMissing ? "Update feature not installed" : (busy ? "Checking for updates..." : "Check for updates");
+    $("updAuto").disabled = featureMissing;
+    if (featureMissing) {
+      $("updStatusText").textContent = "Install the 'Automatic updates' feature below to enable update checks and settings.";
+    }
     var modes = updateState.modes || [];
-    $("updModes").innerHTML = modes.map(function (m) {
+    $("updModes").innerHTML = featureMissing ? "" : modes.map(function (m) {
       var checked = m.id === updateState.update_mode;
       return '<label class="never-item"><input type="radio" name="updMode" data-mode-id="' + esc(m.id) + '"' + (checked ? ' checked' : '') + '>' +
         '<span><strong>' + esc(m.label) + '</strong> <small style="color:var(--muted)">' + esc(m.description) + '</small></span></label>';

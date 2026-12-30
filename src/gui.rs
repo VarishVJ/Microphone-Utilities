@@ -24,11 +24,12 @@ use crate::update::{self, UpdateView};
 use anyhow::{anyhow, Result};
 use eframe::egui;
 use parking_lot::Mutex;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 #[cfg(feature = "tray")]
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -73,19 +74,24 @@ const ACCENT_PRESETS: [(&str, &str); 9] = [
 /// Maximized windows use square corners. The system owns the region after
 /// `SetWindowRgn`, so it must not be deleted here.
 #[cfg(windows)]
-fn apply_window_rounded_region(hwnd: windows_sys::Win32::Foundation::HWND, width: i32, height: i32, radius: i32) {
-    use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
+fn apply_window_rounded_region(hwnd: windows_sys::Win32::Foundation::HWND, width: i32, height: i32, radius: i32) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
     let region = if radius <= 0 {
         std::ptr::null_mut()
     } else {
         unsafe { CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2) }
     };
     if radius > 0 && region.is_null() {
-        return;
+        return false;
     }
-    unsafe {
-        SetWindowRgn(hwnd, region, 1);
+    let ok = unsafe { SetWindowRgn(hwnd, region, 1) } != 0;
+    if !ok && !region.is_null() {
+        // SetWindowRgn only owns the region on success; free it on failure.
+        unsafe {
+            DeleteObject(region as windows_sys::Win32::Graphics::Gdi::HGDIOBJ);
+        }
     }
+    ok
 }
 
 /// Bring an already-open app window to the front instead of opening a second
@@ -111,11 +117,38 @@ fn focus_existing_window() {
     }
 }
 
+/// Rewrite shortcuts from older releases that launched the tray helper via
+/// `--mode tray`. Setup/MSI shortcuts now open the native app with no arguments.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn legacy_shortcut_migration_script() -> &'static str {
+    "$ErrorActionPreference='SilentlyContinue'; $w=New-Object -ComObject WScript.Shell; foreach ($f in @((Join-Path ([Environment]::GetFolderPath('Programs')) 'Microphone Utilities.lnk'), (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Microphone Utilities.lnk'))) { if (Test-Path -LiteralPath $f) { $s=$w.CreateShortcut($f); if ($s.Arguments -match '(^|\\s)--(mode\\s+tray|tray-helper)') { $s.Arguments=''; $s.Save() } } }"
+}
+
+fn migrate_legacy_shortcuts() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = Command::new("powershell");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            legacy_shortcut_migration_script(),
+        ]);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let _ = cmd.output();
+    }
+}
+
 pub fn run(profile_path: PathBuf) -> Result<()> {
     let Some(_ui_guard) = crate::instance::acquire(GUI_MUTEX_NAME)? else {
         focus_existing_window();
         return Ok(());
     };
+    migrate_legacy_shortcuts();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1060.0, 800.0])
@@ -157,10 +190,15 @@ fn heading_font(size: f32) -> egui::FontId {
     egui::FontId::new(size, heading_family())
 }
 
+/// Font used by page and card titles.
+fn title_font(size: f32) -> egui::FontId {
+    heading_font(size)
+}
+
 /// Heading font for page titles, card titles, and section headings.
 fn title_text(text: &str, size: f32, color: egui::Color32) -> egui::RichText {
     egui::RichText::new(text)
-        .font(heading_font(size))
+        .font(title_font(size))
         .color(color)
 }
 
@@ -278,10 +316,18 @@ impl Palette {
         let bg = egui::Color32::from_rgb(11, 14, 21);
         let panel = egui::Color32::from_rgb(17, 21, 32);
         let card = egui::Color32::from_rgb(21, 26, 38);
-        let accent = ensure_contrast(requested, bg, 4.5);
+        let input = egui::Color32::from_rgb(27, 33, 48);
+        let surfaces = [bg, panel, card, input];
+        let text = ensure_contrast_all(egui::Color32::from_rgb(241, 245, 249), &surfaces, 7.0);
+        let heading = ensure_contrast_all(egui::Color32::from_rgb(211, 220, 235), &surfaces, 7.0);
+        let muted = ensure_contrast_all(egui::Color32::from_rgb(184, 194, 214), &surfaces, 4.5);
+        let faint = ensure_contrast_all(egui::Color32::from_rgb(139, 151, 173), &surfaces, 3.0);
+        let alpha_frac = 46.0 / 255.0;
+        let accent = ensure_contrast_all(requested, &surfaces, 4.5);
         let on_accent = best_on_color(accent);
         let accent_soft = alpha(accent, 46);
-        let soft_bg = mix(panel, accent, 46.0 / 255.0);
+        let soft_bg = mix(panel, accent, alpha_frac);
+        let soft_card = mix(card, accent, alpha_frac);
         Self {
             dark: true,
             bg,
@@ -294,13 +340,17 @@ impl Palette {
             accent_hover: mix(accent, egui::Color32::WHITE, 0.12),
             accent_soft,
             on_accent,
-            text: egui::Color32::from_rgb(241, 245, 249),
-            heading: egui::Color32::from_rgb(211, 220, 235),
-            nav_active_fg: ensure_contrast(mix(accent, egui::Color32::WHITE, 0.55), soft_bg, 4.5),
+            text,
+            heading,
+            nav_active_fg: ensure_contrast_all(
+                mix(accent, egui::Color32::WHITE, 0.55),
+                &[soft_bg, soft_card],
+                4.5,
+            ),
             selection_bg: mix(bg, accent, 0.30),
-            muted: egui::Color32::from_rgb(184, 194, 214),
-            faint: egui::Color32::from_rgb(139, 151, 173),
-            input: egui::Color32::from_rgb(27, 33, 48),
+            muted,
+            faint,
+            input,
             hover: egui::Color32::from_rgb(34, 42, 59),
             active: egui::Color32::from_rgb(43, 53, 74),
             success: egui::Color32::from_rgb(78, 219, 164),
@@ -316,9 +366,17 @@ impl Palette {
     fn light_with_accent(requested: egui::Color32) -> Self {
         let bg = egui::Color32::from_rgb(245, 246, 250);
         let card = egui::Color32::WHITE;
-        let accent = ensure_contrast(ensure_contrast(requested, card, 4.5), bg, 4.5);
+        let input = egui::Color32::from_rgb(247, 248, 252);
+        let surfaces = [bg, card, input];
+        let text = ensure_contrast_all(egui::Color32::from_rgb(15, 23, 42), &surfaces, 7.0);
+        let heading = ensure_contrast_all(egui::Color32::from_rgb(27, 38, 58), &surfaces, 7.0);
+        let muted = ensure_contrast_all(egui::Color32::from_rgb(71, 85, 105), &surfaces, 4.5);
+        let faint = ensure_contrast_all(egui::Color32::from_rgb(100, 116, 139), &surfaces, 3.0);
+        let alpha_frac = 26.0 / 255.0;
+        let accent = ensure_contrast_all(requested, &surfaces, 4.5);
         let on_accent = best_on_color(accent);
         let accent_soft = alpha(accent, 26);
+        let soft_bg = mix(card, accent, alpha_frac);
         Self {
             dark: false,
             bg,
@@ -331,13 +389,13 @@ impl Palette {
             accent_hover: mix(accent, egui::Color32::BLACK, 0.12),
             accent_soft,
             on_accent,
-            text: egui::Color32::from_rgb(15, 23, 42),
-            heading: egui::Color32::from_rgb(27, 38, 58),
-            nav_active_fg: ensure_contrast(accent, mix(card, accent, 26.0 / 255.0), 4.5),
+            text,
+            heading,
+            nav_active_fg: ensure_contrast(accent, soft_bg, 4.5),
             selection_bg: mix(card, accent, 0.24),
-            muted: egui::Color32::from_rgb(71, 85, 105),
-            faint: egui::Color32::from_rgb(100, 116, 139),
-            input: egui::Color32::from_rgb(247, 248, 252),
+            muted,
+            faint,
+            input,
             hover: egui::Color32::from_rgb(241, 243, 249),
             active: egui::Color32::from_rgb(232, 236, 247),
             success: egui::Color32::from_rgb(18, 128, 92),
@@ -423,6 +481,7 @@ impl Palette {
     /// Text, borders, and hover surfaces are derived from the background.
     fn custom(bg: egui::Color32, card: egui::Color32, requested: egui::Color32) -> Self {
         let dark = relative_luminance(bg) < 0.45;
+        let bg = constrain_custom_surface(bg, dark);
         // Keep the card on the same light/dark side as the background so one
         // text color stays readable on every surface.
         let card = if dark && relative_luminance(card) >= 0.45 {
@@ -432,36 +491,68 @@ impl Palette {
         } else {
             card
         };
-        let text = if dark {
+        let card = constrain_custom_surface(card, dark);
+        let panel = constrain_custom_surface(mix(bg, card, 0.55), dark);
+        let base_text = if dark {
             egui::Color32::from_rgb(241, 245, 249)
         } else {
             egui::Color32::from_rgb(15, 23, 42)
         };
-        let accent = ensure_contrast(requested, card, 4.5);
+        let input = constrain_custom_surface(
+            mix(card, base_text, if dark { 0.06 } else { 0.035 }),
+            dark,
+        );
+        let surfaces = [bg, panel, card, input];
+        let text = ensure_contrast_all(base_text, &surfaces, 7.0);
+        let input = constrain_custom_surface(
+            mix(card, text, if dark { 0.06 } else { 0.035 }),
+            dark,
+        );
+        let surfaces = [bg, panel, card, input];
+        let text = ensure_contrast_all(text, &surfaces, 7.0);
+        let heading = ensure_contrast_all(mix(text, bg, 0.12), &surfaces, 7.0);
+        let muted = ensure_contrast_all(mix(text, bg, 0.22), &surfaces, 4.5);
+        let faint = ensure_contrast_all(mix(text, bg, 0.38), &surfaces, 3.0);
+        let alpha_val = if dark { 44.0 } else { 26.0 };
+        let alpha_frac = alpha_val / 255.0;
+        let accent = ensure_contrast_all(requested, &surfaces, 4.5);
         let on_accent = best_on_color(accent);
-        let accent_soft = alpha(accent, if dark { 44 } else { 26 });
-        let soft_bg = mix(card, accent, if dark { 0.17 } else { 0.10 });
-        let (success, success_bg, warning, error, error_bg) = if dark {
-            (
-                egui::Color32::from_rgb(78, 219, 164),
-                egui::Color32::from_rgba_unmultiplied(78, 219, 164, 31),
-                egui::Color32::from_rgb(242, 195, 107),
-                egui::Color32::from_rgb(255, 123, 114),
-                egui::Color32::from_rgba_unmultiplied(255, 123, 114, 31),
+        let accent_soft = alpha(accent, alpha_val as u8);
+        let soft_card = mix(card, accent, alpha_frac);
+        let soft_panel = mix(panel, accent, alpha_frac);
+        let base_success = if dark {
+            egui::Color32::from_rgb(78, 219, 164)
+        } else {
+            egui::Color32::from_rgb(18, 128, 92)
+        };
+        let base_warning = if dark {
+            egui::Color32::from_rgb(242, 195, 107)
+        } else {
+            egui::Color32::from_rgb(154, 100, 0)
+        };
+        let base_error = if dark {
+            egui::Color32::from_rgb(255, 123, 114)
+        } else {
+            egui::Color32::from_rgb(190, 52, 52)
+        };
+        let success = ensure_contrast_all(base_success, &surfaces, 4.5);
+        let warning = ensure_contrast_all(base_warning, &surfaces, 4.5);
+        let error = ensure_contrast_all(base_error, &surfaces, 4.5);
+        let success_bg = alpha(success, 31);
+        let error_bg = alpha(error, 31);
+        let nav_active_fg = if dark {
+            ensure_contrast_all(
+                mix(accent, egui::Color32::WHITE, 0.55),
+                &[soft_panel, soft_card],
+                4.5,
             )
         } else {
-            (
-                egui::Color32::from_rgb(18, 128, 92),
-                egui::Color32::from_rgba_unmultiplied(18, 128, 92, 26),
-                egui::Color32::from_rgb(154, 100, 0),
-                egui::Color32::from_rgb(190, 52, 52),
-                egui::Color32::from_rgba_unmultiplied(190, 52, 52, 23),
-            )
+            ensure_contrast_all(accent, &[soft_panel, soft_card], 4.5)
         };
         Self {
             dark,
             bg,
-            panel: mix(bg, card, 0.55),
+            panel,
             card,
             border: mix(card, text, if dark { 0.14 } else { 0.12 }),
             border_strong: mix(card, text, if dark { 0.26 } else { 0.22 }),
@@ -471,20 +562,16 @@ impl Palette {
             accent_soft,
             on_accent,
             text,
-            heading: mix(text, bg, 0.12),
-            nav_active_fg: if dark {
-                ensure_contrast(mix(accent, egui::Color32::WHITE, 0.55), soft_bg, 4.5)
-            } else {
-                accent
-            },
+            heading,
+            nav_active_fg,
             selection_bg: if dark {
                 mix(bg, accent, 0.30)
             } else {
                 mix(card, accent, 0.24)
             },
-            muted: ensure_contrast(mix(text, bg, 0.22), card, 4.5),
-            faint: mix(text, bg, 0.38),
-            input: mix(card, text, if dark { 0.06 } else { 0.035 }),
+            muted,
+            faint,
+            input,
             hover: mix(card, text, if dark { 0.11 } else { 0.07 }),
             active: mix(card, text, if dark { 0.17 } else { 0.11 }),
             success,
@@ -574,6 +661,26 @@ fn mix(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
     egui::Color32::from_rgb(c(a.r(), b.r()), c(a.g(), b.g()), c(a.b(), b.b()))
 }
 
+/// Keep a custom surface far enough from the midtone band where neither white
+/// nor black reaches 4.5:1 contrast, so text and accent colors can always be
+/// adjusted to a readable value.
+fn constrain_custom_surface(color: egui::Color32, dark: bool) -> egui::Color32 {
+    let target = if dark { egui::Color32::BLACK } else { egui::Color32::WHITE };
+    let limit = if dark { 0.16 } else { 0.20 };
+    if (dark && relative_luminance(color) <= limit) || (!dark && relative_luminance(color) >= limit) {
+        return color;
+    }
+    for step in 1..=100 {
+        let candidate = mix(color, target, step as f32 / 100.0);
+        if (dark && relative_luminance(candidate) <= limit)
+            || (!dark && relative_luminance(candidate) >= limit)
+        {
+            return candidate;
+        }
+    }
+    target
+}
+
 fn relative_luminance(color: egui::Color32) -> f32 {
     let channel = |v: u8| -> f32 {
         let c = v as f32 / 255.0;
@@ -603,16 +710,20 @@ fn best_on_color(background: egui::Color32) -> egui::Color32 {
     }
 }
 
-/// Shift `color` toward white (dark background) or black (light background)
-/// until it reaches `min_ratio` contrast against `background`.
+/// Shift `color` toward whichever of white or black gives the higher contrast
+/// against `background` until it reaches `min_ratio`. Choosing the endpoint by
+/// actual contrast (not a fixed luminance cutoff) keeps midtone backgrounds
+/// readable where the old 0.5 cutoff moved text the wrong way.
 fn ensure_contrast(color: egui::Color32, background: egui::Color32, min_ratio: f32) -> egui::Color32 {
     if contrast_ratio(color, background) >= min_ratio {
         return color;
     }
-    let target = if relative_luminance(background) < 0.5 {
-        egui::Color32::WHITE
+    let white = egui::Color32::WHITE;
+    let black = egui::Color32::BLACK;
+    let target = if contrast_ratio(white, background) >= contrast_ratio(black, background) {
+        white
     } else {
-        egui::Color32::BLACK
+        black
     };
     for step in 1..=100 {
         let candidate = mix(color, target, step as f32 / 100.0);
@@ -621,6 +732,41 @@ fn ensure_contrast(color: egui::Color32, background: egui::Color32, min_ratio: f
         }
     }
     target
+}
+
+/// Ensure `color` is readable on every surface in `surfaces` by mixing toward
+/// a single endpoint (white or black). Returns `color` unchanged when it
+/// already meets `min_ratio` on all surfaces.
+fn ensure_contrast_all(color: egui::Color32, surfaces: &[egui::Color32], min_ratio: f32) -> egui::Color32 {
+    if surfaces
+        .iter()
+        .all(|surface| contrast_ratio(color, *surface) >= min_ratio)
+    {
+        return color;
+    }
+    let targets = [egui::Color32::WHITE, egui::Color32::BLACK];
+    for target in targets {
+        for step in 1..=100 {
+            let candidate = mix(color, target, step as f32 / 100.0);
+            if surfaces
+                .iter()
+                .all(|surface| contrast_ratio(candidate, *surface) >= min_ratio)
+            {
+                return candidate;
+            }
+        }
+    }
+    let worst = |endpoint: egui::Color32| {
+        surfaces
+            .iter()
+            .map(|surface| contrast_ratio(endpoint, *surface))
+            .fold(f32::INFINITY, f32::min)
+    };
+    if worst(egui::Color32::WHITE) >= worst(egui::Color32::BLACK) {
+        egui::Color32::WHITE
+    } else {
+        egui::Color32::BLACK
+    }
 }
 
 fn visuals_for(p: &Palette) -> egui::Visuals {
@@ -966,6 +1112,19 @@ struct GuiApp {
     live_history: std::collections::VecDeque<f32>,
     /// Scrollable content rectangle from the previous frame (autoscroll hit test).
     scroll_rect: Option<egui::Rect>,
+    /// Recommendation values last loaded into the form, used to submit only
+    /// fields the user actually changed (so newer external values survive).
+    rec_loaded_enabled: bool,
+    rec_loaded_days: u32,
+    rec_loaded_never: BTreeSet<String>,
+    /// Background work (start/stop, live IPC commands) kept off the UI thread.
+    bg_busy: Arc<AtomicBool>,
+    bg_result: Arc<Mutex<Option<Result<String, String>>>>,
+    /// Background live status poll so a slow IPC server cannot freeze the UI.
+    status_busy: Arc<AtomicBool>,
+    status_result: Arc<Mutex<Option<Result<String, String>>>>,
+    last_gui_update_check: Instant,
+    update_close_scheduled: bool,
 }
 
 impl GuiApp {
@@ -1040,6 +1199,15 @@ impl GuiApp {
             named_profiles: Vec::new(),
             live_history: std::collections::VecDeque::new(),
             scroll_rect: None,
+            rec_loaded_enabled: true,
+            rec_loaded_days: 30,
+            rec_loaded_never: BTreeSet::new(),
+            bg_busy: Arc::new(AtomicBool::new(false)),
+            bg_result: Arc::new(Mutex::new(None)),
+            status_busy: Arc::new(AtomicBool::new(false)),
+            status_result: Arc::new(Mutex::new(None)),
+            last_gui_update_check: Instant::now() - update::auto_check_interval(),
+            update_close_scheduled: false,
         };
         app.refresh_devices();
         app.refresh(true);
@@ -1050,6 +1218,71 @@ impl GuiApp {
     fn flash(&mut self, msg: String) {
         self.status = Some(msg);
         self.status_time = Instant::now();
+    }
+
+    /// Read the latest settings from disk, apply one change, sanitize, and save.
+    /// This avoids overwriting newer fields written by the processor or CLI with
+    /// the GUI's cached copy.
+    fn update_settings(&mut self, mutate: impl FnOnce(&mut Config)) -> Result<()> {
+        let mut cfg = Config::load(&self.settings_path).unwrap_or_else(|_| self.cfg.clone());
+        mutate(&mut cfg);
+        cfg.sanitize();
+        cfg.save(&self.settings_path)?;
+        self.cfg = cfg;
+        Ok(())
+    }
+
+    fn merge_ui_sound_fields(&self, cfg: &mut Config) {
+        cfg.input = self.cfg.input.clone();
+        cfg.output = self.cfg.output.clone();
+        cfg.gain_db = self.cfg.gain_db;
+        if self.state.is_installed("voice-isolation") {
+            cfg.isolation = self.cfg.isolation;
+        }
+        if self.state.is_installed("stereo-presence") {
+            cfg.presence_strength = self.cfg.presence_strength;
+            cfg.presence = self.cfg.presence;
+        }
+        if self.state.is_installed("auto-level") {
+            cfg.auto_level = self.cfg.auto_level;
+        }
+    }
+
+    fn save_merged_ui_cfg(&mut self) -> Result<()> {
+        let mut cfg = Config::load(&self.settings_path).unwrap_or_else(|_| self.cfg.clone());
+        self.merge_ui_sound_fields(&mut cfg);
+        cfg.sanitize();
+        cfg.save(&self.settings_path)?;
+        self.cfg = cfg;
+        Ok(())
+    }
+
+    fn spawn_bg(&self, name: &'static str, job: impl FnOnce() -> Result<String> + Send + 'static) {
+        if self.bg_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let out = self.bg_result.clone();
+        let tracked = self.bg_busy.clone();
+        let spawned = std::thread::Builder::new().name(name.into()).spawn(move || {
+            *out.lock() = Some(job().map_err(|e| format!("{:#}", e)));
+        });
+        if spawned.is_err() {
+            tracked.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn recommendations_action(&self) -> Action {
+        let never: Vec<String> = self
+            .never
+            .iter()
+            .filter(|(_, checked)| **checked)
+            .map(|(id, _)| id.clone())
+            .collect();
+        Action::AutoSaveRecommendations {
+            enabled: self.rec_enabled,
+            days: self.rec_days,
+            never,
+        }
     }
 
     fn appearance_key(&self) -> String {
@@ -1090,19 +1323,17 @@ impl GuiApp {
             config::normalize_hex_color(value)
                 .ok_or_else(|| anyhow!("invalid color '{}' - use #rrggbb", value))?
         };
-        let mut cfg = self.cfg.clone();
         if normalized == "windows" {
             config::invalidate_windows_accent_cache();
             self.win_accent_hex = config::windows_accent_hex();
         }
-        match which {
+        // Load the latest file and change only this color so a concurrent
+        // setting change from another process is not reverted.
+        self.update_settings(|cfg| match which {
             PickTarget::Accent => cfg.accent = normalized,
             PickTarget::Bg => cfg.custom_bg = normalized,
             PickTarget::Card => cfg.custom_card = normalized,
-        }
-        cfg.sanitize();
-        cfg.save(&self.settings_path)?;
-        self.cfg = cfg;
+        })?;
         Ok(())
     }
 
@@ -1223,9 +1454,23 @@ impl GuiApp {
                 self.never.insert(f.id.to_string(), flag);
             }
         }
+        self.rec_loaded_enabled = self.rec_enabled;
+        self.rec_loaded_days = self.rec_days;
+        self.rec_loaded_never = self
+            .state
+            .recommendations
+            .never_recommend
+            .iter()
+            .cloned()
+            .collect();
     }
 
     fn refresh_live(&mut self) {
+        // Pick up a completed background status poll (never block the UI thread).
+        let completed = self.status_result.lock().take();
+        if completed.is_some() {
+            self.status_busy.store(false, Ordering::SeqCst);
+        }
         // Enrollment also holds the profile-writer mutex; it is not a live processor.
         if self.enroll.is_some() {
             self.live_running = false;
@@ -1249,29 +1494,44 @@ impl GuiApp {
             );
             return;
         }
-        let token = config::ipc_token_path(&self.profile_path);
-        match ipc::request_command(&["status".to_string()], &token, None) {
-            Ok(line) => match ipc::parse_status_line(&line) {
-                Some(status) => {
-                    self.live_history.push_back(status.voice_prob.clamp(0.0, 1.0));
-                    while self.live_history.len() > 96 {
-                        self.live_history.pop_front();
+        if let Some(outcome) = completed {
+            match outcome {
+                Ok(line) => match ipc::parse_status_line(&line) {
+                    Some(status) => {
+                        self.live_history.push_back(status.voice_prob.clamp(0.0, 1.0));
+                        while self.live_history.len() > 96 {
+                            self.live_history.pop_front();
+                        }
+                        self.live_status = Some(status);
+                        self.live_message = None;
                     }
-                    self.live_status = Some(status);
-                    self.live_message = None;
+                    None => {
+                        self.live_status = None;
+                        self.live_message = Some(line);
+                    }
+                },
+                Err(e) => {
+                    if self.live_status.is_none() {
+                        self.live_message = Some(format!(
+                            "Waiting for the processor control channel... ({})",
+                            e
+                        ));
+                    }
                 }
-                None => {
-                    self.live_status = None;
-                    self.live_message = Some(line);
-                }
-            },
-            Err(e) => {
-                if self.live_status.is_none() {
-                    self.live_message = Some(format!(
-                        "Waiting for the processor control channel... ({:#})",
-                        e
-                    ));
-                }
+            }
+        }
+        if !self.status_busy.swap(true, Ordering::SeqCst) {
+            let token = config::ipc_token_path(&self.profile_path);
+            let result = self.status_result.clone();
+            let spawned = std::thread::Builder::new()
+                .name("mu-gui-status".into())
+                .spawn(move || {
+                    let outcome = ipc::request_command(&["status".to_string()], &token, None)
+                        .map_err(|e| format!("{:#}", e));
+                    *result.lock() = Some(outcome);
+                });
+            if spawned.is_err() {
+                self.status_busy.store(false, Ordering::SeqCst);
             }
         }
     }
@@ -1373,105 +1633,32 @@ impl GuiApp {
             return Ok("Microphone Utilities is already running.".to_string());
         }
         features::require_installed(&self.profile_path, "ipc-control")?;
-
-        let mut cfg = self.cfg.clone();
-        cfg.sanitize();
-        cfg.save(&self.settings_path)?;
-        self.cfg = cfg;
-
-        let exe = std::env::current_exe()
-            .map_err(|e| anyhow!("failed to locate the application executable: {e}"))?;
-        let log_path = self
-            .profile_path
-            .parent()
-            .map(|p| p.join("daemon.log"))
-            .unwrap_or_else(|| PathBuf::from("daemon.log"));
-        let mut cmd = Command::new(&exe);
-        cmd.arg("--profile")
-            .arg(&self.profile_path)
-            .arg("--daemon")
-            .arg("--log-file")
-            .arg(&log_path);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(CREATE_NO_WINDOW);
+        if self.bg_busy.load(Ordering::SeqCst) {
+            return Ok("Please wait for the current operation to finish.".to_string());
         }
-        let output = cmd
-            .output()
-            .map_err(|e| anyhow!("failed to start the background processor: {e}"))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let detail = if !stderr.trim().is_empty() {
-                stderr.trim().to_string()
-            } else {
-                stdout.trim().to_string()
-            };
-            return Err(anyhow!(
-                "could not start the background processor: {}",
-                detail
-            ));
-        }
-
-        let deadline = Instant::now() + Duration::from_secs(4);
-        while Instant::now() < deadline
-            && !crate::instance::exists(crate::instance::INSTANCE_MUTEX_NAME)
-        {
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        if crate::instance::exists(crate::instance::INSTANCE_MUTEX_NAME) {
-            Ok(
-                "Processor started. It keeps running in the background when you minimize or close this window to the tray."
-                    .to_string(),
-            )
-        } else {
-            let tail = read_log_tail(&log_path);
-            let detail = if tail.is_empty() {
-                String::new()
-            } else {
-                format!("\n\nRecent log:\n{}", tail)
-            };
-            Err(anyhow!(
-                "The processor did not start. Check your audio devices and try again.{}",
-                detail
-            ))
-        }
+        self.save_merged_ui_cfg()?;
+        let profile_path = self.profile_path.clone();
+        self.spawn_bg("mu-gui-start", move || {
+            run_start_processor(&profile_path)
+        });
+        Ok("Starting processor...".to_string())
     }
 
     fn stop_processor(&mut self) -> Result<String> {
         if !crate::instance::exists(crate::instance::INSTANCE_MUTEX_NAME) {
             return Ok("The processor is not running.".to_string());
         }
-        let token = config::ipc_token_path(&self.profile_path);
-        ipc::request_command(&["quit".to_string()], &token, None).map_err(|e| {
-            anyhow!(
-                "Could not stop the processor: {:#}. If 'Live IPC control' is uninstalled, reinstall it in Features and try again.",
-                e
-            )
-        })?;
-        let deadline = Instant::now() + Duration::from_secs(4);
-        while Instant::now() < deadline
-            && crate::instance::exists(crate::instance::INSTANCE_MUTEX_NAME)
-        {
-            std::thread::sleep(Duration::from_millis(120));
+        if self.bg_busy.load(Ordering::SeqCst) {
+            return Ok("Please wait for the current operation to finish.".to_string());
         }
-        if crate::instance::exists(crate::instance::INSTANCE_MUTEX_NAME) {
-            Err(anyhow!(
-                "The processor is still shutting down. Try Stop again in a moment."
-            ))
-        } else {
-            self.live_status = None;
-            self.live_message = None;
-            Ok("Processor stopped.".to_string())
-        }
+        let profile_path = self.profile_path.clone();
+        self.spawn_bg("mu-gui-stop", move || run_stop_processor(&profile_path));
+        Ok("Stopping processor...".to_string())
     }
 
     fn apply_sound(&mut self) -> Result<String> {
-        let mut cfg = self.cfg.clone();
-        cfg.sanitize();
-        cfg.save(&self.settings_path)?;
-        self.cfg = cfg.clone();
+        self.save_merged_ui_cfg()?;
+        let cfg = self.cfg.clone();
         if !self.live_running {
             return Ok("Settings saved. Start the processor to use them.".to_string());
         }
@@ -1481,38 +1668,51 @@ impl GuiApp {
                     .to_string(),
             );
         }
-        let token = config::ipc_token_path(&self.profile_path);
-        let commands: Vec<Vec<String>> = vec![
-            vec!["gain".to_string(), format!("{}", cfg.gain_db)],
-            vec!["isolation".to_string(), format!("{}", cfg.isolation)],
-            vec![
+        if self.bg_busy.load(Ordering::SeqCst) {
+            return Ok("Settings saved. Please wait for the current operation to finish before applying live controls.".to_string());
+        }
+        let mut commands: Vec<Vec<String>> = vec![vec![
+            "gain".to_string(),
+            format!("{}", cfg.gain_db),
+        ]];
+        if self.state.is_installed("voice-isolation") {
+            commands.push(vec!["isolation".to_string(), format!("{}", cfg.isolation)]);
+        }
+        if self.state.is_installed("stereo-presence") {
+            commands.push(vec![
                 "presence-strength".to_string(),
                 format!("{}", cfg.presence_strength),
-            ],
-            vec![
-                "auto-level".to_string(),
-                if cfg.auto_level { "on" } else { "off" }.to_string(),
-            ],
-            vec![
+            ]);
+            commands.push(vec![
                 "presence".to_string(),
                 if cfg.presence { "on" } else { "off" }.to_string(),
-            ],
-        ];
-        let mut applied = 0usize;
-        for cmd in &commands {
-            if ipc::request_command(cmd, &token, None).is_ok() {
-                applied += 1;
+            ]);
+        }
+        if self.state.is_installed("auto-level") {
+            commands.push(vec![
+                "auto-level".to_string(),
+                if cfg.auto_level { "on" } else { "off" }.to_string(),
+            ]);
+        }
+        let token = config::ipc_token_path(&self.profile_path);
+        self.spawn_bg("mu-gui-apply", move || {
+            let total = commands.len();
+            let mut applied = 0usize;
+            for cmd in &commands {
+                if ipc::request_command(cmd, &token, None).is_ok() {
+                    applied += 1;
+                }
             }
-        }
-        if applied == commands.len() {
-            Ok("Settings saved and applied to the running processor.".to_string())
-        } else {
-            Ok(format!(
-                "Settings saved; {}/{} live controls applied (the processor may be restarting audio).",
-                applied,
-                commands.len()
-            ))
-        }
+            if applied == total {
+                Ok("Settings saved and applied to the running processor.".to_string())
+            } else {
+                Ok(format!(
+                    "Settings saved; {}/{} live controls applied (the processor may be restarting audio).",
+                    applied, total
+                ))
+            }
+        });
+        Ok("Settings saved; applying live controls...".to_string())
     }
 
     fn live_command(&mut self, cmd: Vec<String>) -> Result<String> {
@@ -1520,14 +1720,21 @@ impl GuiApp {
             return Err(anyhow!("The processor is not running."));
         }
         features::require_installed(&self.profile_path, "ipc-control")?;
-        let token = config::ipc_token_path(&self.profile_path);
-        let response = ipc::request_command(&cmd, &token, None)?;
-        let label = cmd.join(" ");
-        if response == "ok" {
-            Ok(format!("Sent: {}", label))
-        } else {
-            Ok(response)
+        if self.bg_busy.load(Ordering::SeqCst) {
+            return Ok("Please wait for the current operation to finish.".to_string());
         }
+        let token = config::ipc_token_path(&self.profile_path);
+        let label = cmd.join(" ");
+        let cmd_for_job = cmd.clone();
+        self.spawn_bg("mu-gui-command", move || {
+            let response = ipc::request_command(&cmd_for_job, &token, None)?;
+            if response == "ok" {
+                Ok(format!("Sent: {}", cmd_for_job.join(" ")))
+            } else {
+                Ok(response)
+            }
+        });
+        Ok(format!("Sending: {}...", label))
     }
 
     fn start_enroll(&mut self) -> Result<String> {
@@ -1538,6 +1745,9 @@ impl GuiApp {
         if self.enroll.is_some() {
             return Ok("Voice enrollment is already recording.".to_string());
         }
+        // Save the currently selected microphone (merged with the newest file)
+        // before the enrollment thread reloads settings from disk.
+        self.save_merged_ui_cfg()?;
         let seconds = self.enroll_seconds.clamp(5, 60);
         let profile_path = self.profile_path.clone();
         let result: Arc<Mutex<Option<Result<String, String>>>> = Arc::new(Mutex::new(None));
@@ -1618,15 +1828,26 @@ impl GuiApp {
                 enabled,
                 days,
                 never,
-            } => features::update_recommendation_settings(
-                &self.profile_path,
-                Some(enabled),
-                Some(days),
-                Some(never),
-                false,
-                now,
-            )
-            .map(|_| String::new()),
+            } => (|| {
+                // Submit only fields the user changed since the form loaded so
+                // a newer external recommendation setting is preserved.
+                let never_set: BTreeSet<String> = never.iter().cloned().collect();
+                let enabled_arg = (enabled != self.rec_loaded_enabled).then_some(enabled);
+                let days_arg = (days != self.rec_loaded_days).then_some(days);
+                let never_arg = (never_set != self.rec_loaded_never).then_some(never);
+                if enabled_arg.is_none() && days_arg.is_none() && never_arg.is_none() {
+                    return Ok(String::new());
+                }
+                features::update_recommendation_settings(
+                    &self.profile_path,
+                    enabled_arg,
+                    days_arg,
+                    never_arg,
+                    false,
+                    now,
+                )
+                .map(|_| String::new())
+            })(),
             Action::DisableRecommendations => features::update_recommendation_settings(
                 &self.profile_path,
                 Some(false),
@@ -1643,11 +1864,7 @@ impl GuiApp {
                 ) {
                     return Err(anyhow!("unknown theme '{}'", theme));
                 }
-                let mut cfg = self.cfg.clone();
-                cfg.theme = normalized;
-                cfg.sanitize();
-                cfg.save(&self.settings_path)?;
-                self.cfg = cfg;
+                self.update_settings(|cfg| cfg.theme = normalized)?;
                 Ok(String::new())
             })(),
             Action::SetAccent(hex) => self
@@ -1663,11 +1880,7 @@ impl GuiApp {
                 if on && !self.state.is_installed("neural-isolation") {
                     return Err(anyhow!("Install 'Neural speaker isolation' on the Features page first."));
                 }
-                let mut cfg = self.cfg.clone();
-                cfg.ml_enabled = on;
-                cfg.sanitize();
-                cfg.save(&self.settings_path)?;
-                self.cfg = cfg;
+                self.update_settings(|cfg| cfg.ml_enabled = on)?;
                 Ok(if self.live_running {
                     format!("Neural speaker isolation {}.", if on { "on" } else { "off" })
                 } else {
@@ -1678,11 +1891,7 @@ impl GuiApp {
                 if !v.is_finite() {
                     return Err(anyhow!("invalid neural strength"));
                 }
-                let mut cfg = self.cfg.clone();
-                cfg.ml_strength = v.clamp(0.0, 1.0);
-                cfg.sanitize();
-                cfg.save(&self.settings_path)?;
-                self.cfg = cfg;
+                self.update_settings(|cfg| cfg.ml_strength = v.clamp(0.0, 1.0))?;
                 Ok(if self.live_running {
                     format!("Neural strength set to {:.2}.", self.cfg.ml_strength)
                 } else {
@@ -1690,11 +1899,7 @@ impl GuiApp {
                 })
             })(),
             Action::SetAecTaps(taps) => (|| {
-                let mut cfg = self.cfg.clone();
-                cfg.aec_taps = taps;
-                cfg.sanitize();
-                cfg.save(&self.settings_path)?;
-                self.cfg = cfg;
+                self.update_settings(|cfg| cfg.aec_taps = taps)?;
                 Ok(if self.live_running {
                     format!(
                         "Echo canceller length set to {} taps. The running processor restarts audio to apply it.",
@@ -1708,11 +1913,7 @@ impl GuiApp {
                 if on && !self.state.is_installed("neural-vad") {
                     return Err(anyhow!("Install 'Neural voice detection' on the Features page first."));
                 }
-                let mut cfg = self.cfg.clone();
-                cfg.neural_vad = on;
-                cfg.sanitize();
-                cfg.save(&self.settings_path)?;
-                self.cfg = cfg;
+                self.update_settings(|cfg| cfg.neural_vad = on)?;
                 Ok(if self.live_running {
                     format!("Neural VAD {}.", if on { "on" } else { "off" })
                 } else {
@@ -1723,11 +1924,7 @@ impl GuiApp {
                 if on && !self.state.is_installed("echo-cancellation") {
                     return Err(anyhow!("Install 'Echo cancellation' on the Features page first."));
                 }
-                let mut cfg = self.cfg.clone();
-                cfg.aec_enabled = on;
-                cfg.sanitize();
-                cfg.save(&self.settings_path)?;
-                self.cfg = cfg;
+                self.update_settings(|cfg| cfg.aec_enabled = on)?;
                 Ok(if self.live_running {
                     format!("Echo cancellation {}. The running processor reopens audio if needed.", if on { "on" } else { "off" })
                 } else {
@@ -1738,11 +1935,7 @@ impl GuiApp {
                 if on && !self.state.is_installed("loopback-reference") {
                     return Err(anyhow!("Install 'WASAPI loopback reference' on the Features page first."));
                 }
-                let mut cfg = self.cfg.clone();
-                cfg.loopback_reference = on;
-                cfg.sanitize();
-                cfg.save(&self.settings_path)?;
-                self.cfg = cfg;
+                self.update_settings(|cfg| cfg.loopback_reference = on)?;
                 Ok(if on {
                     "Loopback reference on. System audio is learned as 'not me' while the processor runs (Windows).".to_string()
                 } else {
@@ -1754,10 +1947,7 @@ impl GuiApp {
                 if !matches!(normalized.as_str(), "en" | "es" | "de") {
                     return Err(anyhow!("unknown language '{}'", code));
                 }
-                let mut cfg = self.cfg.clone();
-                cfg.language = normalized.clone();
-                cfg.save(&self.settings_path)?;
-                self.cfg = cfg;
+                self.update_settings(|cfg| cfg.language = normalized.clone())?;
                 Ok(format!("Language set to {}.", i18n::Lang::parse(&normalized).label()))
             })(),
             Action::SaveProfile(name) => (|| {
@@ -1770,10 +1960,7 @@ impl GuiApp {
                 } else {
                     let _guard = crate::acquire_profile_writer()?;
                     let saved = crate::profiles::save_named(&self.profile_path, &clean)?;
-                    let mut cfg = self.cfg.clone();
-                    cfg.profile_name = saved.name.clone();
-                    let _ = cfg.save(&self.settings_path);
-                    self.cfg = cfg;
+                    let _ = self.update_settings(|cfg| cfg.profile_name = saved.name.clone());
                     format!(
                         "Saved active profile as '{}' ({} me frames) and set it active.",
                         saved.name, saved.me_count
@@ -1792,10 +1979,7 @@ impl GuiApp {
                 } else {
                     let _guard = crate::acquire_profile_writer()?;
                     let profile = crate::profiles::use_named(&self.profile_path, &clean)?;
-                    let mut cfg = self.cfg.clone();
-                    cfg.profile_name = clean.clone();
-                    let _ = cfg.save(&self.settings_path);
-                    self.cfg = cfg;
+                    let _ = self.update_settings(|cfg| cfg.profile_name = clean.clone());
                     self.reload_profile();
                     format!(
                         "Activated profile '{}' ({} me frames, {} not-me frames).",
@@ -1816,11 +2000,7 @@ impl GuiApp {
                         "System tray controls are not installed. Install 'System tray controls' on the Features page first."
                     ));
                 }
-                let mut cfg = self.cfg.clone();
-                cfg.close_to_tray = enabled;
-                cfg.sanitize();
-                cfg.save(&self.settings_path)?;
-                self.cfg = cfg;
+                self.update_settings(|cfg| cfg.close_to_tray = enabled)?;
                 Ok(String::new())
             })(),
             Action::SetStartupMode(id) => (|| {
@@ -1870,6 +2050,29 @@ impl GuiApp {
                 self.sync_appearance_form();
                 self.refresh_live();
             }
+        }
+    }
+
+    /// True when the custom titlebar thinks the window is maximized or Windows
+    /// itself snapped/maximized it (for example Win+Up or snap layouts).
+    fn window_is_maximized(&self) -> bool {
+        #[cfg(windows)]
+        {
+            if self.maximized_rect.is_some() {
+                return true;
+            }
+            if self.window_hwnd != 0 {
+                return unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::IsZoomed(
+                        self.window_hwnd as windows_sys::Win32::Foundation::HWND,
+                    ) != 0
+                };
+            }
+            false
+        }
+        #[cfg(not(windows))]
+        {
+            self.maximized_rect.is_some()
         }
     }
 
@@ -1956,7 +2159,19 @@ impl GuiApp {
                 ctx.request_repaint_after(Duration::from_millis(30));
                 return None;
             }
-            let color = screen_pixel_color(pt.x, pt.y).or(self.pick_color)?;
+            let Some(color) = screen_pixel_color(pt.x, pt.y) else {
+                // Do not fall back to an older hover sample: the user clicked a
+                // specific pixel, so keep the picker active and ask for a retry.
+                self.pick_color = None;
+                self.pick_wait_release = true;
+                self.error = Some(
+                    "Could not read the screen color at that point. Click again, or press Esc to cancel."
+                        .to_string(),
+                );
+                self.status = None;
+                ctx.request_repaint();
+                return None;
+            };
             let hex = color_to_hex(color);
             let target = self.pick_target?;
             self.cancel_picker();
@@ -2008,7 +2223,8 @@ impl GuiApp {
                 }
                 let width = (wr.right - wr.left).max(1);
                 let height = (wr.bottom - wr.top).max(1);
-                let maximized = self.maximized_rect.is_some();
+                let maximized = self.maximized_rect.is_some()
+                    || windows_sys::Win32::UI::WindowsAndMessaging::IsZoomed(hwnd) != 0;
                 if self.last_window_shape == Some((width, height, maximized)) {
                     return;
                 }
@@ -2017,8 +2233,12 @@ impl GuiApp {
                 } else {
                     (WINDOW_CORNER_RADIUS * ctx.pixels_per_point()).round() as i32
                 };
-                apply_window_rounded_region(hwnd, width, height, radius);
-                self.last_window_shape = Some((width, height, maximized));
+                if apply_window_rounded_region(hwnd, width, height, radius) {
+                    self.last_window_shape = Some((width, height, maximized));
+                } else {
+                    // Retry on the next frame instead of caching a stale shape.
+                    self.last_window_shape = None;
+                }
             }
         }
         #[cfg(not(windows))]
@@ -2725,9 +2945,9 @@ impl GuiApp {
                         );
                     },
                 );
-                ui.add(
-                    egui::Slider::new(&mut self.cfg.isolation, 0.0..=1.0)
-                        .fixed_decimals(2),
+                ui.add_enabled(
+                    self.state.is_installed("voice-isolation"),
+                    egui::Slider::new(&mut self.cfg.isolation, 0.0..=1.0).fixed_decimals(2),
                 );
             });
             ui.add_space(14.0);
@@ -2744,9 +2964,9 @@ impl GuiApp {
                         );
                     },
                 );
-                ui.add(
-                    egui::Slider::new(&mut self.cfg.presence_strength, 0.0..=1.0)
-                        .fixed_decimals(2),
+                ui.add_enabled(
+                    self.state.is_installed("stereo-presence"),
+                    egui::Slider::new(&mut self.cfg.presence_strength, 0.0..=1.0).fixed_decimals(2),
                 );
             });
             ui.add_space(18.0);
@@ -3283,17 +3503,7 @@ impl GuiApp {
                 }
             }
             if changed {
-                let never: Vec<String> = self
-                    .never
-                    .iter()
-                    .filter(|(_, checked)| **checked)
-                    .map(|(id, _)| id.clone())
-                    .collect();
-                actions.push(Action::AutoSaveRecommendations {
-                    enabled: self.rec_enabled,
-                    days: self.rec_days,
-                    never,
-                });
+                actions.push(self.recommendations_action());
             }
             ui.add_space(16.0);
             ui.horizontal_wrapped(|ui| {
@@ -4226,7 +4436,7 @@ fn tip_bubble(ui: &mut egui::Ui, p: &Palette, tip: &str) -> egui::Response {
     let hovered = resp.hovered();
     let fill = if hovered { p.accent_soft } else { p.input };
     let stroke_color = if hovered { p.accent } else { p.border_strong };
-    let fg = if hovered { p.accent } else { p.muted };
+    let fg = if hovered { p.nav_active_fg } else { p.muted };
     let painter = ui.painter();
     painter.rect(
         rect,
@@ -5228,6 +5438,87 @@ fn draw_eyedropper_overlay(
         });
 }
 
+fn run_start_processor(profile_path: &Path) -> Result<String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| anyhow!("failed to locate the application executable: {e}"))?;
+    let log_path = profile_path
+        .parent()
+        .map(|p| p.join("daemon.log"))
+        .unwrap_or_else(|| PathBuf::from("daemon.log"));
+    let mut cmd = Command::new(&exe);
+    cmd.arg("--profile")
+        .arg(profile_path)
+        .arg("--daemon")
+        .arg("--log-file")
+        .arg(&log_path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = cmd
+        .output()
+        .map_err(|e| anyhow!("failed to start the background processor: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim().to_string()
+        } else {
+            stdout.trim().to_string()
+        };
+        return Err(anyhow!(
+            "could not start the background processor: {}",
+            detail
+        ));
+    }
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline && !crate::instance::exists(crate::instance::INSTANCE_MUTEX_NAME) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if crate::instance::exists(crate::instance::INSTANCE_MUTEX_NAME) {
+        Ok(
+            "Processor started. It keeps running in the background when you minimize or close this window to the tray."
+                .to_string(),
+        )
+    } else {
+        let tail = read_log_tail(&log_path);
+        let detail = if tail.is_empty() {
+            String::new()
+        } else {
+            format!("\n\nRecent log:\n{}", tail)
+        };
+        Err(anyhow!(
+            "The processor did not start. Check your audio devices and try again.{}",
+            detail
+        ))
+    }
+}
+
+fn run_stop_processor(profile_path: &Path) -> Result<String> {
+    if !crate::instance::exists(crate::instance::INSTANCE_MUTEX_NAME) {
+        return Ok("The processor is not running.".to_string());
+    }
+    let token = config::ipc_token_path(profile_path);
+    ipc::request_command(&["quit".to_string()], &token, None).map_err(|e| {
+        anyhow!(
+            "Could not stop the processor: {:#}. If 'Live IPC control' is uninstalled, reinstall it in Features and try again.",
+            e
+        )
+    })?;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline && crate::instance::exists(crate::instance::INSTANCE_MUTEX_NAME) {
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    if crate::instance::exists(crate::instance::INSTANCE_MUTEX_NAME) {
+        Err(anyhow!(
+            "The processor is still shutting down. Try Stop again in a moment."
+        ))
+    } else {
+        Ok("Processor stopped.".to_string())
+    }
+}
+
 fn read_log_tail(path: &Path) -> String {
     let Ok(text) = std::fs::read_to_string(path) else {
         return String::new();
@@ -5246,6 +5537,26 @@ fn read_log_tail(path: &Path) -> String {
 impl eframe::App for GuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_close_requested(ctx);
+        // Deliver a completed background operation (start/stop, live controls).
+        let bg_outcome = self.bg_result.lock().take();
+        if let Some(outcome) = bg_outcome {
+            self.bg_busy.store(false, Ordering::SeqCst);
+            match outcome {
+                Ok(msg) => {
+                    if msg.is_empty() {
+                        self.status = None;
+                    } else {
+                        self.flash(msg);
+                    }
+                    self.error = None;
+                }
+                Err(e) => {
+                    self.error = Some(e);
+                    self.status = None;
+                }
+            }
+            self.refresh(true);
+        }
 
         // Middle-click autoscroll: middle click in the content area anchors the
         // scroll point; moving the pointer away scrolls proportionally; any
@@ -5326,6 +5637,46 @@ impl eframe::App for GuiApp {
         if due_refresh {
             self.refresh(false);
         }
+        // Automatic update checks also run while the app window is open and no
+        // live processor exists (the processor control loop handles its own).
+        if self.state.is_installed("auto-update")
+            && self.cfg.auto_update
+            && !self.live_running
+            && !self.update.busy()
+            && self.last_gui_update_check.elapsed() >= update::auto_check_interval()
+        {
+            self.last_gui_update_check = Instant::now();
+            if update::request_check(&self.profile_path).is_ok() {
+                let _ = features::mark_features_used(
+                    &self.profile_path,
+                    &["auto-update"],
+                    features::now_unix(),
+                );
+                self.update = update::view(&self.profile_path);
+            }
+        }
+        // With immediate install timing and no live processor, apply a staged
+        // update from the GUI itself (close so the swap helper can run).
+        if self.update.pending_version.is_some()
+            && self.update.update_mode == "immediate"
+            && !self.live_running
+            && self.state.is_installed("auto-update")
+            && !self.update.busy()
+            && !self.update_close_scheduled
+        {
+            match update::apply_pending_after_exit(&self.profile_path, true) {
+                Ok(true) => {
+                    self.update_close_scheduled = true;
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    self.update_close_scheduled = true;
+                    self.error = Some(format!("Could not install update: {:#}", e));
+                }
+            }
+        }
         // Follow Windows accent changes while the user picked the native
         // Windows accent (poll the registry every 2 seconds, not every frame).
         if self.cfg.accent == "windows"
@@ -5362,11 +5713,30 @@ impl eframe::App for GuiApp {
                     );
                 });
         }
+        // While the eyedropper is active, swallow clicks on app controls so a
+        // sample click on Settings cannot also toggle a preset or button.
+        if self.pick_target.is_some() {
+            let screen = ctx.screen_rect();
+            egui::Area::new(egui::Id::new("mu_picker_click_guard"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(screen.min)
+                .show(ctx, |ui| {
+                    ui.interact(
+                        egui::Rect::from_min_size(screen.min, screen.size()),
+                        ui.id().with("picker_guard"),
+                        egui::Sense::click_and_drag(),
+                    );
+                });
+        }
         self.draw_titlebar(ctx, &p);
 
         let tab_before = self.tab;
         self.draw_sidebar(ctx, &p);
         if self.tab != tab_before {
+            if tab_before == Tab::Recommendations && self.rec_days_dirty {
+                self.rec_days_dirty = false;
+                self.handle(self.recommendations_action());
+            }
             self.cancel_picker();
             if self.tab == Tab::Settings {
                 self.startup_mode = autostart::current_mode();
@@ -5468,15 +5838,15 @@ impl eframe::App for GuiApp {
             self.scroll_rect = Some(rect);
         }
 
-        // Rounded border around the floating window. Maximized windows use
-        // square corners to match the work area.
+        // Rounded border around the floating window. Maximized or snapped
+        // windows use square corners to match the work area.
         self.update_window_shape(ctx);
         let screen = ctx.screen_rect();
         let painter = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Foreground,
             egui::Id::new("mu_window_border"),
         ));
-        let border_radius = if self.maximized_rect.is_some() {
+        let border_radius = if self.window_is_maximized() {
             0
         } else {
             WINDOW_CORNER_RADIUS.round() as u8
@@ -5558,6 +5928,10 @@ mod tests {
         assert_eq!(SCROLLBAR_COLLAPSED_WIDTH, 3.0);
         assert_eq!(SCROLLBAR_EXPANDED_WIDTH, 9.0);
         assert!(LINE_SCROLL_SPEED > 40.0 && LINE_SCROLL_SPEED < 60.0);
+        assert!(
+            (ctx.options(|o| o.line_scroll_speed) - LINE_SCROLL_SPEED).abs() < 0.001,
+            "configure_egui must apply the wheel scroll speed"
+        );
         assert!(style.spacing.scroll.dormant_handle_opacity > 0.0);
         for font in style.text_styles.values() {
             assert_eq!(
@@ -5592,7 +5966,34 @@ mod tests {
             egui::FontFamily::Name("mu-heading".into())
         );
         assert_eq!(heading_font(28.0).size, 28.0);
+        // Rendered titles use the same heading font helper.
+        assert_eq!(
+            title_font(28.0).family,
+            egui::FontFamily::Name("mu-heading".into())
+        );
+        assert_eq!(title_font(17.0).size, 17.0);
         assert_eq!(WINDOW_CORNER_RADIUS, 12.0);
+    }
+
+    #[test]
+    fn contrast_helper_handles_midtone_backgrounds() {
+        // Midtone backgrounds where black gives more contrast than white (the
+        // old luminance cutoff picked white and failed the ratio).
+        let mid = egui::Color32::from_rgb(150, 150, 150);
+        let adjusted = ensure_contrast(egui::Color32::from_rgb(130, 130, 130), mid, 4.5);
+        assert!(contrast_ratio(adjusted, mid) >= 4.5);
+        let mid2 = egui::Color32::from_rgb(128, 128, 128);
+        let adjusted2 = ensure_contrast(egui::Color32::from_rgb(140, 140, 140), mid2, 4.5);
+        assert!(contrast_ratio(adjusted2, mid2) >= 4.5);
+        // Multi-surface helper keeps text readable on differing surfaces.
+        let surfaces = [
+            egui::Color32::from_rgb(20, 20, 28),
+            egui::Color32::from_rgb(190, 190, 200),
+        ];
+        let color = ensure_contrast_all(egui::Color32::from_rgb(140, 140, 150), &surfaces, 3.0);
+        for surface in surfaces {
+            assert!(contrast_ratio(color, surface) >= 3.0);
+        }
     }
 
     #[test]
@@ -5636,14 +6037,34 @@ mod tests {
                 "selected muted text must stay readable"
             );
             assert!(contrast_ratio(p.on_accent, p.accent) >= 4.5);
-            let soft_bg = mix(
-                p.panel,
-                p.accent,
-                if p.dark { 46.0 / 255.0 } else { 26.0 / 255.0 },
-            );
+            for surface in [p.bg, p.card, p.input] {
+                assert!(
+                    contrast_ratio(p.text, surface) >= 4.5,
+                    "body text must stay readable on every surface"
+                );
+                assert!(
+                    contrast_ratio(p.heading, surface) >= 4.5,
+                    "heading text must stay readable on every surface"
+                );
+                assert!(
+                    contrast_ratio(p.muted, surface) >= 4.5,
+                    "muted text must stay readable on every surface"
+                );
+                assert!(
+                    contrast_ratio(p.accent, surface) >= 4.5,
+                    "accent text must stay readable on every surface"
+                );
+            }
+            let frac = p.accent_soft.a() as f32 / 255.0;
+            let soft_bg = mix(p.panel, p.accent, frac);
+            let soft_card = mix(p.card, p.accent, frac);
             assert!(
                 contrast_ratio(p.nav_active_fg, soft_bg) >= 4.5,
                 "selected sidebar text must stay readable"
+            );
+            assert!(
+                contrast_ratio(p.nav_active_fg, soft_card) >= 4.5,
+                "selected badge text must stay readable"
             );
         }
 
@@ -5663,11 +6084,14 @@ mod tests {
                     contrast_ratio(p.accent, p.bg) >= 4.5,
                     "accent text contrast for {name}"
                 );
-                let soft_bg = mix(
-                    p.panel,
-                    p.accent,
-                    if p.dark { 46.0 / 255.0 } else { 26.0 / 255.0 },
-                );
+                for surface in [p.bg, p.card, p.input] {
+                    assert!(
+                        contrast_ratio(p.accent, surface) >= 4.5,
+                        "accent text contrast on every surface for {name}"
+                    );
+                }
+                let frac = p.accent_soft.a() as f32 / 255.0;
+                let soft_bg = mix(p.panel, p.accent, frac);
                 assert!(
                     contrast_ratio(p.nav_active_fg, soft_bg) >= 4.5,
                     "nav contrast for {name}"
@@ -5711,26 +6135,57 @@ mod tests {
             }
         }
 
-        // Custom themes derive readable surfaces from arbitrary user colors.
-        let custom_dark = Palette::custom(
-            egui::Color32::from_rgb(10, 10, 20),
-            egui::Color32::from_rgb(20, 20, 35),
-            egui::Color32::from_rgb(255, 235, 59),
-        );
-        assert!(custom_dark.dark);
-        assert!(contrast_ratio(custom_dark.on_accent, custom_dark.accent) >= 4.5);
-        assert!(contrast_ratio(custom_dark.muted, custom_dark.card) >= 4.5);
-        assert!(contrast_ratio(custom_dark.selection_bg, custom_dark.muted) >= 4.5);
-        let custom_light = Palette::custom(
-            egui::Color32::from_rgb(250, 245, 235),
-            egui::Color32::from_rgb(255, 255, 250),
-            egui::Color32::from_rgb(255, 235, 59),
-        );
-        assert!(!custom_light.dark);
-        assert!(contrast_ratio(custom_light.on_accent, custom_light.accent) >= 4.5);
-        assert!(contrast_ratio(custom_light.accent, custom_light.card) >= 4.5);
-        assert!(contrast_ratio(custom_light.muted, custom_light.card) >= 4.5);
-        assert!(contrast_ratio(custom_light.selection_bg, custom_light.muted) >= 4.5);
+        // Custom themes derive readable surfaces from arbitrary user colors,
+        // including backgrounds near the 0.45 cutoff and cards that differ
+        // strongly in brightness from the background.
+        for (bg, card, requested) in [
+            (
+                egui::Color32::from_rgb(10, 10, 20),
+                egui::Color32::from_rgb(20, 20, 35),
+                egui::Color32::from_rgb(255, 235, 59),
+            ),
+            (
+                egui::Color32::from_rgb(250, 245, 235),
+                egui::Color32::from_rgb(255, 255, 250),
+                egui::Color32::from_rgb(255, 235, 59),
+            ),
+            (
+                egui::Color32::from_rgb(115, 115, 115),
+                egui::Color32::from_rgb(125, 125, 125),
+                egui::Color32::from_rgb(230, 230, 230),
+            ),
+            (
+                egui::Color32::from_rgb(230, 230, 230),
+                egui::Color32::from_rgb(70, 70, 70),
+                egui::Color32::from_rgb(30, 120, 200),
+            ),
+        ] {
+            let p = Palette::custom(bg, card, requested);
+            assert!(contrast_ratio(p.on_accent, p.accent) >= 4.5);
+            for surface in [p.bg, p.panel, p.card, p.input] {
+                assert!(
+                    contrast_ratio(p.text, surface) >= 4.5,
+                    "custom text contrast on {surface:?}"
+                );
+                assert!(
+                    contrast_ratio(p.heading, surface) >= 4.5,
+                    "custom heading contrast on {surface:?}"
+                );
+                assert!(
+                    contrast_ratio(p.muted, surface) >= 4.5,
+                    "custom muted contrast on {surface:?}"
+                );
+                assert!(
+                    contrast_ratio(p.accent, surface) >= 4.5,
+                    "custom accent contrast on {surface:?}"
+                );
+            }
+            let frac = p.accent_soft.a() as f32 / 255.0;
+            let soft_bg = mix(p.panel, p.accent, frac);
+            let soft_card = mix(p.card, p.accent, frac);
+            assert!(contrast_ratio(p.nav_active_fg, soft_bg) >= 4.5);
+            assert!(contrast_ratio(p.nav_active_fg, soft_card) >= 4.5);
+        }
 
         // Config selection maps to the right palette families.
         let mut cfg = Config::default();
