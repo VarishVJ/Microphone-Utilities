@@ -353,16 +353,16 @@ impl Palette {
     /// user picked Monochrome, so it still follows Windows light/dark mode.
     fn monochrome(dark: bool) -> Self {
         if dark {
-            let bg = egui::Color32::from_rgb(12, 12, 14);
+            let bg = egui::Color32::from_rgb(12, 12, 12);
             let accent = egui::Color32::from_rgb(214, 214, 214);
             Self {
                 dark: true,
                 bg,
-                panel: egui::Color32::from_rgb(20, 20, 23),
-                card: egui::Color32::from_rgb(25, 25, 29),
-                border: egui::Color32::from_rgb(46, 46, 53),
-                border_strong: egui::Color32::from_rgb(70, 70, 79),
-                titlebar: egui::Color32::from_rgb(16, 16, 19),
+                panel: egui::Color32::from_rgb(20, 20, 20),
+                card: egui::Color32::from_rgb(25, 25, 25),
+                border: egui::Color32::from_rgb(46, 46, 46),
+                border_strong: egui::Color32::from_rgb(70, 70, 70),
+                titlebar: egui::Color32::from_rgb(16, 16, 16),
                 accent,
                 accent_hover: egui::Color32::from_rgb(232, 232, 232),
                 accent_soft: alpha(accent, 44),
