@@ -2,6 +2,17 @@
 
 Tracking board for **Microphone Utilities**. See [README.md](README.md) for usage and [AGENTS.md](AGENTS.md) for agent notes, architecture, invariants, and verification recipes.
 
+## v1.0.1 polish and bug-fix release (complete)
+
+v1.0.1 fixes bugs found after v1.0.0, adds visual polish, completes localization of the main pages and tray, and keeps the release assets (MSI, setup EXE, zips, checksums, manifests).
+
+- [x] **Visual polish:** Home live voice-probability sparkline; Calibration pitch-range bar (60-500 Hz) with current pitch marker; autoscroll hint pill and scroll-area hit test; smooth enrollment progress refresh.
+- [x] **Localization:** expanded English/Spanish/German strings with a placeholder formatter; Home, Calibration, Settings, Features, Updates, Recommendations, titlebar, sidebar, autoscroll hint, and tray helper menu/status/tooltips localized; tray reloads language from settings without restart; fixed double `Processor:` status prefix.
+- [x] **Audio fixes:** bypass now passes raw mic audio when AEC is enabled while keeping the filter warm; loopback learning extracts frames unlocked and applies them under the processor lock (no lost live labels); WASAPI loopback retries and reopens on device/format failure.
+- [x] **Profiles and live control:** `profile save` marks the saved name active; CLI `profile save`/`profile use` route through live IPC when the processor runs with live control installed, and file writes are guarded by the profile-writer lock; live label/profile/toggle commands refresh GUI state; autosaved Neural strength and Echo canceller length sliders.
+- [x] **IPC, diagnostics, defaults:** named-pipe client falls back to localhost immediately when no pipe exists; `profiles` list filters valid names; debug ring covers the full 10 s snippet window and pruning only removes `mu-debug-*.wav`; defaults aligned to docs (`ml_strength = 0.85`, `aec_taps = 512`); training-script docstring and benchmark comment corrected.
+- [x] **Release:** version 1.0.1 across Cargo, docs, issue template, and web test preview; release workflow publishes MSI, setup EXE, tray/lean zips, SHA-256 checksums, winget, and Scoop manifests. Native Windows runtime visuals/audio/tray/WASAPI remain manual checks on Windows hardware.
+
 ## v1.0.0 milestone (complete)
 
 v1.0.0 finishes every item that was open on the v1.0.0-beta.1 roadmap and the
@@ -30,7 +41,7 @@ Nothing open. Every item below is implemented in v1.0.0.
 - [x] **Multi-profile support:** named profile storage, CLI save/use/list/remove, live IPC switching/saving, tray Profiles submenu, and GUI controls; `--profile` still selects a custom profile file.
 - [x] **Diagnostics recorder:** `--record-debug` with `--debug-max-files` and `--debug-seconds`; see above.
 - [x] **Packaging:** winget and Scoop manifest templates in `packaging/` filled with real version/hashes at release time by `scripts/write-package-manifests.ps1` and uploaded with the release; Windows Service support via `service install|uninstall|status` (`sc.exe`) and hidden `--service-run` dispatcher (`src/service.rs`); WiX v7 MSI, setup EXE, and portable zips still ship.
-- [x] **Cross-platform verification:** Linux unit tests and ALSA build verified (91 main + 6 setup stub); Windows compile check (`--target x86_64-pc-windows-gnu --features tray --bins --tests`) and Windows CI build/test pass; per-platform boundaries documented in `docs/KNOWN_LIMITATIONS.md`. Real CoreAudio/PulseAudio/PipeWire hardware runs remain manual.
+- [x] **Cross-platform verification:** Linux unit tests and ALSA build verified (92 main + 6 setup stub); Windows compile check (`--target x86_64-pc-windows-gnu --features tray --bins --tests`) and Windows CI build/test pass; per-platform boundaries documented in `docs/KNOWN_LIMITATIONS.md`. Real CoreAudio/PulseAudio/PipeWire hardware runs remain manual.
 - [x] **Localization & accessibility:** English/Spanish/German navigation, tray labels, and key status strings (`src/i18n.rs`), language selector in Settings, localized tray helper; tooltips and documented keyboard/middle-click shortcuts.
 
 ### Security, reliability & performance
@@ -51,7 +62,7 @@ Nothing open. Every item below is implemented in v1.0.0.
 - [x] **IPC:** per-user Windows named pipe with protected DACL and token auth, TCP fallback on Windows/non-Windows, `profile NAME`, `profile-save NAME`, `profiles`, and richer `status` fields (all parsed by `LiveStatus` for GUI/tray).
 - [x] **GUI/tray:** Calibration tab, Windows accent option, middle-click autoscroll with overlay and velocity curve, AI toggles, language selector, named-profile controls, live meters and chips, keyboard shortcuts, localized tray helper with Profiles submenu.
 - [x] **Docs & packaging:** `fixtures/` + `scripts/generate_fixtures.py`, `scripts/train_ai_models.py`, `docs/AUDIO_QUALITY.md`, `docs/KNOWN_LIMITATIONS.md`, `docs/RELEASE_CHECKLIST.md`, `.github/ISSUE_TEMPLATE/bug_report.yml`, `packaging/winget` + `packaging/scoop` templates + `scripts/write-package-manifests.ps1` wired into the release workflow.
-- [x] **Tests:** 91 main + 6 setup stub tests pass on Linux; Windows tray/default target checks pass; release workflow builds MSI, setup EXE, zips, checksums, and manifests.
+- [x] **Tests:** 92 main + 6 setup stub tests pass on Linux; Windows tray/default target checks pass; release workflow builds MSI, setup EXE, zips, checksums, and manifests.
 
 ### v0.9.1 WiX v7 MSI installer
 - [x] **MSI package:** SDK-style `installer/MicrophoneUtilities.wixproj` (`WixToolset.Sdk/7.0.1`, `WixToolset.UI.wixext/7.0.1`, WiX v4+ schema, `<AcceptEula>wix7</AcceptEula>`), `installer/MicrophoneUtilities.wxs` (per-user scope, UpgradeCode + MajorUpgrade, embedded CAB, LocalAppData default path, app/README/LICENSE components, Start Menu shortcut, conditional Desktop shortcut, ARP metadata), and `installer/UI.wxs` (custom WixUI dialog set with standard dialogs and `MuInstallDirDlg`, path validation via `WixUIValidatePath_X64`).
@@ -149,7 +160,7 @@ Nothing open. Every item below is implemented in v1.0.0.
 - [x] `ControlMsg` channel drained on a dedicated thread in both background and tray modes.
 - [x] Unified feature extraction (`Processor::learn_frame`) for live, enrollment, offline labeling, and offline processing.
 - [x] Tray migrated to `ApplicationHandler` / `run_app`.
-- [x] Unit test suite (was **58 tests** at v0.4; now **97 tests**: 91 main + 6 `mu-setup` stub at v1.0.0; originally 55 main + 3 `mu-setup` stub across pitch, scratch parity, feature extraction, profile scoring/corruption/schema handling and v2 checksums, unity gain across frame geometries, limiter, true-peak limiting, transient suppression preservation, raw RMS, AGC disable reset, isolation gate, per-band adaptive floor strength/attack/reset, noise-profile state round-trip and device store, reconfigure/stream-reset preservation, speech-preservation fixture sweeps, batch output path non-overwrite, resamplers, monotonic spatial widening/zero-ITD delay/live ITD, capture partial-channel carry, drift servo, offline WAV length/tail, 8-bit/16-bit/float WAV, config sanitize/FFT-hop validation, IPC parsing/token, option-aware argument/VBS quoting and autostart self-heal detection, single-instance mutex, feature catalog/install/uninstall/gates/recommendations, usage-tracker merge under concurrent CLI writes, Feature Manager HTTP actions, and setup payload parsing/CRC/flags/uninstaller generation).
+- [x] Unit test suite (was **58 tests** at v0.4; now **98 tests**: 92 main + 6 `mu-setup` stub at v1.0.1; originally 55 main + 3 `mu-setup` stub across pitch, scratch parity, feature extraction, profile scoring/corruption/schema handling and v2 checksums, unity gain across frame geometries, limiter, true-peak limiting, transient suppression preservation, raw RMS, AGC disable reset, isolation gate, per-band adaptive floor strength/attack/reset, noise-profile state round-trip and device store, reconfigure/stream-reset preservation, speech-preservation fixture sweeps, batch output path non-overwrite, resamplers, monotonic spatial widening/zero-ITD delay/live ITD, capture partial-channel carry, drift servo, offline WAV length/tail, 8-bit/16-bit/float WAV, config sanitize/FFT-hop validation, IPC parsing/token, option-aware argument/VBS quoting and autostart self-heal detection, single-instance mutex, feature catalog/install/uninstall/gates/recommendations, usage-tracker merge under concurrent CLI writes, Feature Manager HTTP actions, and setup payload parsing/CRC/flags/uninstaller generation).
 
 ---
 

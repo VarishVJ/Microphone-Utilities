@@ -942,29 +942,70 @@ fn main() -> Result<()> {
             }
             ProfileAction::Save { name } => {
                 features::require_installed(&profile_path, "voice-isolation")?;
-                let saved = profiles::save_named(&profile_path, &name)?;
-                println!(
-                    "Saved active profile as '{}' ({} me frames, {} not-me frames)",
-                    saved.name, saved.me_count, saved.not_me_count
-                );
+                let clean = profiles::validate_name(&name)?;
+                let live_state = FeatureState::load_or_default(&profile_path, now)?;
+                let token_path = config::ipc_token_path(&profile_path);
+                let routed_live = live_state.is_installed("ipc-control")
+                    && token_path.exists()
+                    && ipc::request_command(
+                        &["profile-save".to_string(), clean.clone()],
+                        &token_path,
+                        cli.token.as_deref(),
+                    )
+                    .is_ok();
+                if routed_live {
+                    features::mark_features_used(&profile_path, &["voice-isolation"], now)?;
+                    println!(
+                        "Saved active live profile as '{}' and set it as the active profile",
+                        clean
+                    );
+                } else {
+                    let _instance = acquire_profile_writer()?;
+                    let saved = profiles::save_named(&profile_path, &clean)?;
+                    let settings_path = config::settings_path(&profile_path);
+                    if let Ok(mut cfg) = Config::load(&settings_path) {
+                        cfg.profile_name = saved.name.clone();
+                        let _ = cfg.save(&settings_path);
+                    }
+                    println!(
+                        "Saved active profile as '{}' ({} me frames, {} not-me frames)",
+                        saved.name, saved.me_count, saved.not_me_count
+                    );
+                }
             }
             ProfileAction::Use { name } => {
                 features::require_installed(&profile_path, "voice-isolation")?;
-                let _instance = acquire_profile_writer()?;
-                let profile = profiles::use_named(&profile_path, &name)?;
-                let settings_path = config::settings_path(&profile_path);
-                if let Ok(mut cfg) = Config::load(&settings_path) {
-                    cfg.profile_name = name.clone();
-                    let _ = cfg.save(&settings_path);
+                let clean = profiles::validate_name(&name)?;
+                let live_state = FeatureState::load_or_default(&profile_path, now)?;
+                let token_path = config::ipc_token_path(&profile_path);
+                let routed_live = live_state.is_installed("ipc-control")
+                    && token_path.exists()
+                    && ipc::request_command(
+                        &["profile".to_string(), clean.clone()],
+                        &token_path,
+                        cli.token.as_deref(),
+                    )
+                    .is_ok();
+                if routed_live {
+                    features::mark_features_used(&profile_path, &["voice-isolation"], now)?;
+                    println!("Activated profile '{}' on the running processor", clean);
+                } else {
+                    let _instance = acquire_profile_writer()?;
+                    let profile = profiles::use_named(&profile_path, &clean)?;
+                    let settings_path = config::settings_path(&profile_path);
+                    if let Ok(mut cfg) = Config::load(&settings_path) {
+                        cfg.profile_name = clean.clone();
+                        let _ = cfg.save(&settings_path);
+                    }
+                    features::mark_features_used(&profile_path, &["voice-isolation"], now)?;
+                    println!(
+                        "Activated profile '{}' ({} me frames, {} not-me frames) at {}",
+                        clean,
+                        profile.me_count,
+                        profile.not_me_count,
+                        profile_path.display()
+                    );
                 }
-                features::mark_features_used(&profile_path, &["voice-isolation"], now)?;
-                println!(
-                    "Activated profile '{}' ({} me frames, {} not-me frames) at {}",
-                    name,
-                    profile.me_count,
-                    profile.not_me_count,
-                    profile_path.display()
-                );
             }
             ProfileAction::List => {
                 let list = profiles::list(&profile_path)?;
@@ -1750,6 +1791,12 @@ fn run_control_loop(
                                 match snapshot.save(&profile_path) {
                                     Ok(()) => match crate::profiles::save_named(&profile_path, &clean) {
                                         Ok(saved) => {
+                                            // Mark the saved name as the active profile so
+                                            // the tray, status, and next start agree.
+                                            processor.lock().config.profile_name = clean.clone();
+                                            persist_live_change(&settings_path, &mut last_settings, |c| {
+                                                c.profile_name = clean.clone()
+                                            });
                                             tracker.mark_used("voice-isolation", features::now_unix());
                                             eprintln!(
                                                 "[Microphone Utilities] saved active profile as '{}' ({} me frames, {} not-me frames)",
@@ -1959,13 +2006,20 @@ fn run_control_loop(
                 if samples.len() >= (rate as usize / 2)
                     && loopback::block_rms_dbfs(&samples) > -48.0
                 {
-                    // Clone under the lock, run the FFT/model-free learning
-                    // work unlocked so the audio callback never waits on it,
-                    // then write the learned profile back.
-                    let mut updated = processor.lock().profile.clone();
-                    let added = loopback::learn_not_me_from_samples(&mut updated, &samples, rate, 90);
-                    if added > 0 {
-                        processor.lock().profile = updated.clone();
+                    // Extract features unlocked so the audio callback never
+                    // waits on FFT work, then apply the frames under the lock
+                    // to the live profile so a concurrent live label (or a
+                    // profile switch) is never overwritten by a stale clone.
+                    let frames = loopback::collect_not_me_frames(&samples, rate, 90);
+                    if !frames.is_empty() {
+                        let updated = {
+                            let mut p = processor.lock();
+                            for (features, pitch) in &frames {
+                                p.profile.update(features, *pitch, false);
+                            }
+                            p.profile.clone()
+                        };
+                        let added = frames.len();
                         match updated.save(&profile_path) {
                             Ok(()) => eprintln!(
                                 "[Microphone Utilities] loopback reference: learned {} not-me frames from system audio",

@@ -272,7 +272,7 @@ pub fn run_pipeline(clean: &[f32], noisy: &[f32], sample_rate: u32, cfg: Config)
     }
     let frames = ((noisy.len() - fft_len) / hop) + 1;
     let mut out = vec![0.0f32; hop];
-    // Pre-roll 40 silent frames so the AGC / noise floor settle before scoring.
+    // Process each overlapping frame once and keep only `hop` new samples per frame.
     let mut produced = Vec::with_capacity(noisy.len() + fft_len);
     let mut work = vec![0.0f32; fft_len];
     let started = Instant::now();

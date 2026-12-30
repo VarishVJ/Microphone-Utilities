@@ -76,38 +76,52 @@ impl FarEndBuffer {
     }
 }
 
+/// Extract the feature vectors and pitches of the frames in `samples` that
+/// pass the same loudness gate as enrollment (without touching any profile).
+/// Runs the shared FFT/pitch feature extraction once per frame; callers apply
+/// the returned frames to the live profile under the processor lock, so a
+/// concurrent live label is never overwritten by a stale profile clone.
+pub fn collect_not_me_frames(
+    samples: &[f32],
+    sample_rate: u32,
+    max_frames: u64,
+) -> Vec<(Vec<f32>, Option<f32>)> {
+    let mut frames = Vec::new();
+    if samples.is_empty() || max_frames == 0 || sample_rate < 8000 {
+        return frames;
+    }
+    let mut proc = Processor::new(Config::default(), VoiceProfile::default());
+    let fft_len = proc.fft_len();
+    let hop = proc.hop();
+    if samples.len() < fft_len {
+        return frames;
+    }
+    let mut i = 0usize;
+    while i + fft_len <= samples.len() && (frames.len() as u64) < max_frames {
+        if let Some(frame) = proc.extract_learning_frame(&samples[i..i + fft_len], sample_rate) {
+            frames.push(frame);
+        }
+        i += hop;
+    }
+    frames
+}
+
 /// Learn a block of far-end/speaker samples as "not-me" frames using the exact
 /// same feature extraction as live processing. Returns the number of frames
 /// added to the profile (bounded by `max_frames`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn learn_not_me_from_samples(
     profile: &mut VoiceProfile,
     samples: &[f32],
     sample_rate: u32,
     max_frames: u64,
 ) -> u64 {
-    if samples.is_empty() || max_frames == 0 || sample_rate < 8000 {
-        return 0;
+    let frames = collect_not_me_frames(samples, sample_rate, max_frames);
+    let before = profile.not_me_count;
+    for (features, pitch) in &frames {
+        profile.update(features, *pitch, false);
     }
-    let mut proc = Processor::new(Config::default(), profile.clone());
-    let fft_len = proc.fft_len();
-    let hop = proc.hop();
-    if samples.len() < fft_len {
-        return 0;
-    }
-    let before = proc.profile.not_me_count;
-    let mut i = 0usize;
-    while i + fft_len <= samples.len() {
-        if proc.profile.not_me_count - before >= max_frames {
-            break;
-        }
-        proc.learn_frame(&samples[i..i + fft_len], sample_rate, false);
-        i += hop;
-    }
-    let added = proc.profile.not_me_count - before;
-    if added > 0 {
-        *profile = proc.profile;
-    }
-    added
+    profile.not_me_count - before
 }
 
 /// RMS in dBFS of a block (used to skip silent loopback windows).
@@ -286,10 +300,6 @@ mod win {
     }
 
     unsafe fn open_loopback() -> Result<CaptureState, String> {
-        let hr = com_init();
-        if hr < 0 && hr != -2147417850 /* RPC_E_CHANGED_MODE */ {
-            return Err(format!("CoInitializeEx failed: 0x{:08x}", hr as u32));
-        }
         let mut enumerator: *mut c_void = std::ptr::null_mut();
         let hr = CoCreateInstance(
             &CLSID_MMDEVICE_ENUMERATOR,
@@ -386,33 +396,60 @@ mod win {
         target_rate: Arc<AtomicU32>,
         stop: Arc<AtomicBool>,
     ) {
-        let state = match unsafe { open_loopback() } {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!(
-                    "[Microphone Utilities] WASAPI loopback reference unavailable: {}; echo cancellation and loopback learning use silence.",
-                    e
-                );
-                return;
-            }
-        };
-        eprintln!(
-            "[Microphone Utilities] WASAPI loopback reference started ({} Hz, {} ch, {}).",
-            state.rate,
-            state.channels,
-            if state.is_float { "float32" } else { "i16" }
-        );
-        let mut resampler: Option<Resampler> = None;
-        let mut resampler_target_rate = 0u32;
-        let mut resampled: Vec<f32> = Vec::new();
-        let mut mono: Vec<f32> = Vec::new();
+        let hr = unsafe { com_init() };
+        if hr < 0 && hr != -2147417850 /* RPC_E_CHANGED_MODE */ {
+            eprintln!(
+                "[Microphone Utilities] WASAPI loopback reference unavailable: CoInitializeEx failed: 0x{:08x}.",
+                hr as u32
+            );
+            return;
+        }
+        let mut warned_unavailable = false;
         while !stop.load(Ordering::SeqCst) {
+            let state = match unsafe { open_loopback() } {
+                Ok(s) => {
+                    warned_unavailable = false;
+                    s
+                }
+                Err(e) => {
+                    if !warned_unavailable {
+                        eprintln!(
+                            "[Microphone Utilities] WASAPI loopback reference unavailable: {}; echo cancellation and loopback learning use silence. Retrying every 3 seconds.",
+                            e
+                        );
+                        warned_unavailable = true;
+                    }
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                    while !stop.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                        thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    continue;
+                }
+            };
+            eprintln!(
+                "[Microphone Utilities] WASAPI loopback reference started ({} Hz, {} ch, {}).",
+                state.rate,
+                state.channels,
+                if state.is_float { "float32" } else { "i16" }
+            );
+            let mut resampler: Option<Resampler> = None;
+            let mut resampler_target_rate = 0u32;
+            let mut resampled: Vec<f32> = Vec::new();
+            let mut mono: Vec<f32> = Vec::new();
+            let mut reopen = false;
+            while !stop.load(Ordering::SeqCst) && !reopen {
             let mut advanced = false;
             let cap_vtbl = unsafe { *(state.capture.0 as *mut *const CaptureClientVtbl) };
             loop {
                 let mut packet: u32 = 0;
                 let hr = unsafe { ((*cap_vtbl).get_next_packet_size)(state.capture.0, &mut packet) };
-                if hr < 0 || packet == 0 {
+                if hr < 0 {
+                    // Device invalidated, unplugged, or endpoint format changed:
+                    // reopen the loopback stream instead of reading silence forever.
+                    reopen = true;
+                    break;
+                }
+                if packet == 0 {
                     break;
                 }
                 let mut data: *mut u8 = std::ptr::null_mut();
@@ -430,7 +467,11 @@ mod win {
                         &mut qpcpos,
                     )
                 };
-                if hr < 0 || frames == 0 {
+                if hr < 0 {
+                    reopen = true;
+                    break;
+                }
+                if frames == 0 {
                     break;
                 }
                 advanced = true;
@@ -482,6 +523,17 @@ mod win {
             }
             if !advanced {
                 thread::sleep(std::time::Duration::from_millis(10));
+            }
+            }
+            drop(state);
+            if reopen && !stop.load(Ordering::SeqCst) {
+                eprintln!(
+                    "[Microphone Utilities] WASAPI loopback stream interrupted; reopening in 1 second."
+                );
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+                while !stop.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                    thread::sleep(std::time::Duration::from_millis(100));
+                }
             }
         }
         unsafe {

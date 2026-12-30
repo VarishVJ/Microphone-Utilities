@@ -1,6 +1,6 @@
-# Known limitations (v1.0.0)
+# Known limitations (v1.0.1)
 
-v1.0.0 completes the roadmap in `TODO.md`, but "complete" does not mean every
+v1.0.1 polishes the feature-complete v1.0.0 release; "complete" does not mean every
 part is equally validated on every platform. This page states the exact
 support boundaries so expectations stay honest.
 
@@ -72,7 +72,7 @@ support boundaries so expectations stay honest.
 
 ## Cross-platform support
 
-- Automated unit tests pass on Linux x64 (91 main + 6 setup stub in the release
+- Automated unit tests pass on Linux x64 (92 main + 6 setup stub in the release
   environment).
 - Windows builds are compile-checked with `--features tray --bins --tests` and
   built/tested by the Windows CI workflow.

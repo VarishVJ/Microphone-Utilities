@@ -2,8 +2,8 @@
 """Train the tiny quantized neural voice models shipped with Microphone Utilities.
 
 The models are deliberately small and self-contained:
-  * `speaker_mask.muml`  - 28 spectral context features -> 24 voice-band gains + voice probability
-  * `vad.muml`           - 28 spectral context features -> speech probability
+  * `speaker_mask.muml`  - 30 spectral context features -> 24 voice-band gains + voice probability
+  * `vad.muml`           - 30 spectral context features -> speech probability
 
 They are trained on deterministic synthetic speech-like (harmonic + formant) and
 noise-like (flat, pink, hum, tonal) frames so no external dataset license is

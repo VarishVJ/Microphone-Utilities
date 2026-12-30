@@ -1,5 +1,5 @@
 /*
- * Test-only visual prototype for the native Microphone Utilities GUI (v1.0.0).
+ * Test-only visual prototype for the native Microphone Utilities GUI (v1.0.1).
  * This file is NOT shipped in the app or installers. It mirrors the native
  * layout, colors, typography, themes, icons, scrollbar, tooltips, Settings,
  * Updates, Features, Recommendations, Calibration, Windows accent, profiles,
@@ -83,7 +83,7 @@ const state = {
   enroll: false,
   autoUpdate: true,
   updateMode: 'next-launch',
-  updateMessage: 'You are running v1.0.0, the latest release.',
+  updateMessage: 'You are running v1.0.1, the latest release.',
   recEnabled: true,
   recDays: 30,
   recNever: {},
@@ -733,7 +733,7 @@ function renderSettings() {
     </div>
     <div class="card">
       <div class="card-title">About</div>
-      <div class="card-sub">Microphone Utilities v1.0.0. Background voice isolation, neural AI, echo cancellation, auto-leveling, and stereo presence.</div>
+      <div class="card-sub">Microphone Utilities v1.0.1. Background voice isolation, neural AI, echo cancellation, auto-leveling, and stereo presence.</div>
       <div class="about-folder mono">Profile and settings folder: C:\\Users\\you\\AppData\\Roaming\\Microphone Utilities\\Microphone Utilities\\config</div>
       <div class="tip" style="margin-top:10px">Shortcuts: Ctrl+1..6 switch pages, F5 refreshes, Esc cancels color picking or autoscroll. Middle-click the page to start autoscroll; click again to stop.</div>
     </div>
@@ -940,7 +940,7 @@ function bindPage() {
         setToast('Settings saved and applied.');
         render();
       } else if (a === 'check') {
-        state.updateMessage = 'Update check complete. You are running v1.0.0, the latest release.';
+        state.updateMessage = 'Update check complete. You are running v1.0.1, the latest release.';
         render();
       } else if (a === 'label-me') {
         setToast('Labeled recent audio as ME and updated profile.');

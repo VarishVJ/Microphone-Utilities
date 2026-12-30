@@ -115,12 +115,12 @@ impl Default for Config {
             profile_name: "default".to_string(),
             language: "en".to_string(),
             ml_enabled: false,
-            ml_strength: 0.65,
+            ml_strength: 0.85,
             ml_model: None,
             neural_vad: false,
             vad_model: None,
             aec_enabled: false,
-            aec_taps: 256,
+            aec_taps: 512,
             loopback_reference: false,
         }
     }
@@ -668,7 +668,8 @@ mod tests {
         assert!(old.close_to_tray);
         assert_eq!(old.language, "en");
         assert!(!old.ml_enabled);
-        assert_eq!(old.aec_taps, 256);
+        assert_eq!(old.ml_strength, 0.85);
+        assert_eq!(old.aec_taps, 512);
     }
 }
 

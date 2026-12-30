@@ -760,6 +760,40 @@ impl Processor {
         }
     }
 
+    /// Extract one frame's shared feature vector and pitch for offline/control
+    /// thread learning (loopback reference). Applies the same loudness gate as
+    /// enrollment and returns `None` for quiet frames. Not for the audio thread
+    /// because it allocates one feature vector per call.
+    pub fn extract_learning_frame(
+        &mut self,
+        input: &[f32],
+        sample_rate: u32,
+    ) -> Option<(Vec<f32>, Option<f32>)> {
+        let n = self.fft_len.min(input.len());
+        let rms = frame_rms(&input[..n]);
+        if rms < db_to_linear(-50.0) {
+            return None;
+        }
+        for i in 0..self.fft_len {
+            let s = if i < n { input[i] } else { 0.0 };
+            self.inbuf[i] = s * self.window[i];
+        }
+        if self.fft.process(&mut self.inbuf, &mut self.spectrum).is_err() {
+            return None;
+        }
+        for (m, c) in self.mags.iter_mut().zip(self.spectrum.iter()) {
+            *m = (c.re * c.re + c.im * c.im).sqrt();
+        }
+        compute_features_from_spectrum(&self.mags, sample_rate, &mut self.features);
+        let pitch = detect_pitch_with_scratch(
+            input,
+            sample_rate,
+            &mut self.pitch_buf,
+            &mut self.pitch_corr,
+        );
+        Some((self.features.clone(), pitch))
+    }
+
     /// Feed a frame for learning (used during enrollment) without producing output.
     pub fn learn_frame(&mut self, input: &[f32], sample_rate: u32, is_me: bool) {
         let n = self.fft_len.min(input.len());

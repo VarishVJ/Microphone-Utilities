@@ -1180,6 +1180,9 @@ fn handle_input<I: Iterator<Item = f32>>(
         state.telemetry.in_frames.fetch_add(1, Ordering::Relaxed);
         // Optional AEC: pull far-end reference samples in chunks (one short
         // lock per 4096 samples, never per sample) and subtract estimated echo.
+        // When bypass is on, keep the filter state warm but pass the raw mic
+        // signal through untouched.
+        let bypass_now = state.bypass.load(Ordering::Relaxed);
         let mono = if let Some(aec) = chain.aec.as_mut() {
             if chain.ref_pos >= chain.ref_buf.len() {
                 let n = state.far_end.pop_into(&mut chain.ref_buf);
@@ -1190,7 +1193,12 @@ fn handle_input<I: Iterator<Item = f32>>(
             }
             let reference = chain.ref_buf[chain.ref_pos];
             chain.ref_pos += 1;
-            aec.process_sample(mono, reference)
+            let cleaned = aec.process_sample(mono, reference);
+            if bypass_now {
+                mono
+            } else {
+                cleaned
+            }
         } else {
             mono
         };

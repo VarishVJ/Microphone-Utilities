@@ -1,7 +1,6 @@
 use crate::config;
 use crate::dsp::Processor;
 use crate::features;
-use crate::i18n;
 use crate::instance::{self, InstanceGuard};
 use crate::ipc::{self, LiveStatus};
 use crate::update;
@@ -137,6 +136,7 @@ impl TrayApp {
             &self.profile_submenu,
             "profile",
             &self.profile_path,
+            "en",
             active.as_deref(),
             &mut self.last_profile_sig,
         );
@@ -498,6 +498,7 @@ fn refresh_profile_submenu(
     submenu: &Submenu,
     prefix: &str,
     profile_path: &Path,
+    lang: &str,
     active: Option<&str>,
     last_sig: &mut String,
 ) {
@@ -515,13 +516,18 @@ fn refresh_profile_submenu(
         let _ = submenu.remove_at(0);
     }
     if names.is_empty() {
-        let hint = MenuItem::with_id(format!("{prefix}:none"), "No saved profiles", false, None);
+        let hint = MenuItem::with_id(
+            format!("{prefix}:none"),
+            crate::i18n::t(lang, "tray.no_profiles"),
+            false,
+            None,
+        );
         let _ = submenu.append(&hint);
         return;
     }
     for name in &names {
         let label = if active == Some(name.as_str()) {
-            format!("{} (active)", name)
+            format!("{} ({})", name, crate::i18n::t(lang, "profiles.active"))
         } else {
             name.clone()
         };
@@ -601,7 +607,7 @@ fn helper_flags(state: &features::FeatureState, now: u64) -> HelperFlags {
 #[derive(Clone, PartialEq)]
 struct HelperSnapshot {
     status_text: String,
-    start_text: &'static str,
+    start_text: String,
     start_enabled: bool,
     controls_enabled: bool,
     auto_level_enabled: bool,
@@ -710,6 +716,9 @@ struct TrayHelperApp {
     last_profile_refresh: Instant,
     last_profile_sig: String,
     profile_path: PathBuf,
+    lang: crate::i18n::Lang,
+    open_item: MenuItem,
+    quit_item: MenuItem,
     flags: HelperFlags,
     running: bool,
     status: Option<LiveStatus>,
@@ -748,9 +757,33 @@ impl TrayHelperApp {
             &self.profile_submenu,
             "helper_profile",
             &self.profile_path,
+            self.lang.id(),
             active.as_deref(),
             &mut self.last_profile_sig,
         );
+    }
+
+    /// Relabel every tray menu item for the current language. Called once at
+    /// startup and again when settings.toml changes the language.
+    fn apply_language_labels(&mut self) {
+        let tr = |key: &str| crate::i18n::t(self.lang.id(), key);
+        self.open_item.set_text(tr("tray.open"));
+        self.status_item.set_text(tr("tray.processor_stopped"));
+        self.start_stop_item.set_text(tr("tray.start"));
+        self.bypass_item.set_text(tr("tray.bypass"));
+        self.auto_level_item.set_text(tr("tray.auto_level"));
+        self.presence_item.set_text(tr("tray.presence"));
+        self.gain_up_item.set_text(tr("tray.gain_up"));
+        self.gain_down_item.set_text(tr("tray.gain_down"));
+        self.label_me_item.set_text(tr("tray.label_me"));
+        self.label_not_me_item.set_text(tr("tray.label_not_me"));
+        self.profile_submenu.set_text(tr("tray.profiles"));
+        self.rec_toggle_item.set_text(tr("tray.rec_toggle"));
+        self.rec_off_item.set_text(tr("tray.rec_off"));
+        self.update_item.set_text(tr("tray.check_updates"));
+        self.quit_item.set_text(tr("tray.quit"));
+        self.last_profile_sig.clear();
+        self.last_snapshot = None;
     }
 
     fn refresh_flags(&mut self, force: bool) {
@@ -758,6 +791,15 @@ impl TrayHelperApp {
             return;
         }
         self.last_feature_refresh = Instant::now();
+        // Follow the language selected in the app without a tray restart.
+        let language = config::Config::load(&config::settings_path(&self.profile_path))
+            .map(|c| c.language)
+            .unwrap_or_else(|_| "en".to_string());
+        let parsed = crate::i18n::Lang::parse(&language);
+        if parsed != self.lang {
+            self.lang = parsed;
+            self.apply_language_labels();
+        }
         let now = features::now_unix();
         match features::FeatureState::load_or_default(&self.profile_path, now) {
             Ok(state) => {
@@ -809,33 +851,36 @@ impl TrayHelperApp {
     }
 
     fn snapshot(&self) -> HelperSnapshot {
+        let lang = self.lang.id();
+        let tr = |key: &str| crate::i18n::t(lang, key);
         let running = self.running;
         let control = running && self.flags.ipc_installed && self.status.is_some();
         let st = self.status.as_ref();
         let status_text = if !running {
-            "Processor: stopped".to_string()
+            tr("tray.processor_stopped").to_string()
         } else if !self.flags.ipc_installed {
-            "Processor: running (live control feature not installed)".to_string()
+            tr("tray.no_control").to_string()
         } else if st.is_none() {
-            "Processor: starting...".to_string()
+            tr("tray.starting").to_string()
         } else {
-            "Processor: running".to_string()
+            tr("tray.processor_running").to_string()
         };
         let rec_count = self.flags.rec_count;
         let tooltip = if self.flags.rec_enabled && rec_count > 0 {
-            format!(
-                "Microphone Utilities: {} unused feature{} - right-click to review or turn off recommendations",
-                rec_count,
-                if rec_count == 1 { "" } else { "s" }
-            )
+            let key = if rec_count == 1 {
+                "tray.tooltip_unused_one"
+            } else {
+                "tray.tooltip_unused_many"
+            };
+            crate::i18n::fmt(lang, key, &[("n", &rec_count.to_string())])
         } else if running {
-            "Microphone Utilities: processor running".to_string()
+            tr("tray.tooltip_running").to_string()
         } else {
-            "Microphone Utilities: processor stopped".to_string()
+            tr("tray.tooltip_stopped").to_string()
         };
         HelperSnapshot {
             status_text,
-            start_text: if running { "Stop processor" } else { "Start processor" },
+            start_text: if running { tr("tray.stop") } else { tr("tray.start") }.to_string(),
             start_enabled: !running || control,
             controls_enabled: control,
             auto_level_enabled: control && self.flags.auto_level_installed,
@@ -858,7 +903,7 @@ impl TrayHelperApp {
             return;
         }
         self.status_item.set_text(snap.status_text.as_str());
-        self.start_stop_item.set_text(snap.start_text);
+        self.start_stop_item.set_text(snap.start_text.as_str());
         self.start_stop_item.set_enabled(snap.start_enabled);
         self.bypass_item.set_enabled(snap.controls_enabled);
         self.bypass_item.set_checked(snap.bypass_checked);
@@ -1108,14 +1153,15 @@ pub fn run_tray_helper(
     }));
 
     let flags = helper_flags(&feature_state, now);
-    let lang = config::Config::load(&config::settings_path(&profile_path))
+    let lang_id = config::Config::load(&config::settings_path(&profile_path))
         .map(|c| c.language)
         .unwrap_or_else(|_| "en".to_string());
-    let tr = |key: &str| i18n::t(&lang, key);
+    let lang = crate::i18n::Lang::parse(&lang_id);
+    let tr = |key: &str| crate::i18n::t(lang_id.as_str(), key);
     let open_item = MenuItem::with_id("helper_open", tr("tray.open"), true, None);
     let status_item = MenuItem::with_id(
         "helper_status",
-        format!("Processor: {}", tr("status.stopped")),
+        tr("tray.processor_stopped"),
         false,
         None,
     );
@@ -1140,23 +1186,24 @@ pub fn run_tray_helper(
         .map(|i| i as &dyn tray_icon::menu::IsMenuItem)
         .collect();
     let profile_submenu = if helper_profile_refs.is_empty() {
-        let hint = MenuItem::with_id("helper_profile:none", "No saved profiles", false, None);
+        let hint = MenuItem::with_id("helper_profile:none", tr("tray.no_profiles"), false, None);
         Submenu::with_items(tr("tray.profiles"), true, &[&hint])?
     } else {
         Submenu::with_items(tr("tray.profiles"), true, &helper_profile_refs)?
     };
     let rec_toggle_item = CheckMenuItem::new(
-        "Recommend uninstalling unused features",
+        tr("tray.rec_toggle"),
         true,
         flags.rec_enabled,
         None,
     );
     let rec_off_item = MenuItem::with_id(
         "helper_rec_off",
-        "Turn off these recommendations",
+        tr("tray.rec_off"),
         flags.rec_enabled && flags.rec_count > 0,
         None,
     );
+    let quit_item = MenuItem::with_id("helper_quit", tr("tray.quit"), true, None);
     let menu = Menu::with_items(&[
         &open_item,
         &status_item,
@@ -1176,7 +1223,7 @@ pub fn run_tray_helper(
         &PredefinedMenuItem::separator(),
         &update_item,
         &PredefinedMenuItem::separator(),
-        &MenuItem::with_id("helper_quit", tr("tray.quit"), true, None),
+        &quit_item,
     ])?;
 
     let tray_icon = TrayIconBuilder::new()
@@ -1187,6 +1234,9 @@ pub fn run_tray_helper(
 
     let mut app = TrayHelperApp {
         profile_path,
+        lang,
+        open_item,
+        quit_item,
         flags,
         running: false,
         status: None,

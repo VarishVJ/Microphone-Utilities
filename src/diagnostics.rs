@@ -20,7 +20,6 @@ use std::time::{Duration, Instant};
 
 pub const MAX_SNIPPET_SECONDS: f32 = 10.0;
 pub const MIN_SNIPPET_SECONDS: f32 = 0.5;
-pub const RING_SECONDS: usize = 8;
 static RECORDER_RATE: AtomicU32 = AtomicU32::new(48_000);
 
 #[derive(Debug, Clone)]
@@ -112,9 +111,11 @@ pub struct DebugRecorder {
 impl DebugRecorder {
     pub fn new(cfg: DebugConfig) -> Arc<Self> {
         let cfg = cfg.sanitized();
-        // 8 seconds at 48 kHz; double for high sample-rate devices and keep a
-        // hard cap so memory stays bounded regardless of device rate.
-        let capacity = 48_000 * RING_SECONDS * 2;
+        // Preallocate for the longest allowed snippet (10 s) at double the
+        // nominal 48 kHz rate: covers 48 kHz for 20 s and 96 kHz for 10 s, so
+        // `--debug-seconds 10` never silently truncates the ring. Memory is
+        // only reserved while `--record-debug` is active.
+        let capacity = 48_000usize.saturating_mul(MAX_SNIPPET_SECONDS as usize).saturating_mul(2);
         Arc::new(Self {
             cfg,
             inner: Mutex::new(CaptureInner::new(capacity)),
@@ -195,7 +196,11 @@ impl DebugRecorder {
             .flatten()
         {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("wav") {
+            let is_snippet = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("mu-debug-"));
+            if is_snippet && path.extension().and_then(|e| e.to_str()) == Some("wav") {
                 let modified = entry
                     .metadata()
                     .and_then(|m| m.modified())

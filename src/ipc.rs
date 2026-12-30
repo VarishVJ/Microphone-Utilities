@@ -264,7 +264,10 @@ fn handle_lines(
                 let path = e.path();
                 if path.extension().and_then(|x| x.to_str()) == Some("toml") {
                     if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                        names.push(stem.to_string());
+                        // Ignore stray files that are not valid profile names.
+                        if crate::profiles::validate_name(stem).is_ok() {
+                            names.push(stem.to_string());
+                        }
                     }
                 }
             }
@@ -326,7 +329,7 @@ fn handle_tcp_connection(
 pub fn request_command(args: &[String], token_path: &Path, token_override: Option<&str>) -> Result<String> {
     if args.is_empty() {
         return Err(anyhow!(
-            "usage: microphone-utilities send <me|not-me|bypass|gain N|isolation N|auto-level on|off|presence on|off|presence-strength N|noise-reset|noise-status|profile NAME|profiles|status|quit>"
+            "usage: microphone-utilities send <me|not-me|bypass|gain N|isolation N|auto-level on|off|presence on|off|presence-strength N|noise-reset|noise-status|profile NAME|profile-save NAME|profiles|status|quit>"
         ));
     }
     let token = load_token(token_override, token_path)?;
@@ -512,8 +515,8 @@ mod win {
     use super::*;
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING, GENERIC_READ,
-        GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+        CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_PIPE_CONNECTED,
+        ERROR_PIPE_LISTENING, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -818,6 +821,12 @@ mod win {
             if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
                 break;
             }
+            let err = unsafe { GetLastError() };
+            // No pipe exists: the processor may be using the TCP fallback. Do
+            // not wait out the whole timeout before trying 127.0.0.1.
+            if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+                break;
+            }
             unsafe {
                 WaitNamedPipeW(name_w.as_ptr(), 100);
             }
@@ -857,7 +866,9 @@ mod tests {
         assert!(matches!(parse_command("presence-strength 0.4"), Some(ControlMsg::SetPresenceStrength(v)) if v == 0.4));
         assert!(matches!(parse_command("noise-reset"), Some(ControlMsg::ResetNoiseFloor)));
         assert!(matches!(parse_command("profile office"), Some(ControlMsg::SwitchProfile(name)) if name == "office"));
+        assert!(matches!(parse_command("profile-save desk"), Some(ControlMsg::SaveProfile(name)) if name == "desk"));
         assert_eq!(parse_command("profile ../bad"), None);
+        assert_eq!(parse_command("profile-save ../bad"), None);
         assert_eq!(parse_command("nonsense"), None);
         assert_eq!(parse_command("gain nan"), None);
         assert_eq!(parse_command("isolation inf"), None);
