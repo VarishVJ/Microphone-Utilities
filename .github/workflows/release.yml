@@ -338,8 +338,12 @@ jobs:
         run: |
           $msi = Join-Path $env:RUNNER_TEMP "mu-release\microphone-utilities-v$env:VERSION-windows-x64.msi"
           if (-not (Test-Path -LiteralPath $msi)) { throw "Missing MSI in release assets: $msi" }
-          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-installer.ps1 -Msi $msi -Version $env:VERSION
-          if ($LASTEXITCODE -ne 0) { throw "MSI installer checks failed" }
+          $msiOut = & pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-installer.ps1 -Msi $msi -Version $env:VERSION 2>&1 | Out-String
+          Write-Host $msiOut
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::MSI installer checks failed: $msiOut"
+            throw "MSI installer checks failed"
+          }
 
       - name: Publish GitHub release
         if: steps.existing.outputs.complete != 'true'
