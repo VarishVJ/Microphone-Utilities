@@ -34,7 +34,7 @@ jobs:
           $out = cargo test --locked --features tray 2>&1 | Out-String
           if ($LASTEXITCODE -ne 0) {
             $lines = $out -split "`n"
-            $lines | Select-Object -Last 70 | ForEach-Object { Write-Host ("::error::" + $_.TrimEnd()) }
+            $lines | Where-Object { $_ -match "FAILED|panicked|failures:|assertion|left:|right:|test result|running [0-9]+ test|error" } | Select-Object -Last 60 | ForEach-Object { Write-Host ("::error::" + $_.TrimEnd()) }
             exit 1
           }
 
