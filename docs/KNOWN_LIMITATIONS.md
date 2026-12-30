@@ -1,6 +1,6 @@
-# Known limitations (v1.1.0)
+# Known limitations (v1.1.1)
 
-v1.1.0 is a UI/UX release on the feature-complete v1.0.x line; "complete" does not mean every
+Microphone Utilities ships as feature-complete; "complete" does not mean every
 part is equally validated on every platform. This page states the exact
 support boundaries so expectations stay honest.
 
@@ -77,9 +77,32 @@ support boundaries so expectations stay honest.
   upgrades reuse an existing setup install folder, and MSI must be uninstalled
   from Settings > Apps before installing setup there.
 
+## App icon color, text rendering, and updates
+
+- The app icon color (`icon_accent`) updates the in-app logo, the window/taskbar
+  icon, the system tray icon, and the generated `.ico` file plus Start Menu and
+  Desktop shortcut icon locations. Task Manager's process icon comes from the
+  executable's embedded icon resource, which changes only when the executable
+  files are replaced (for example by an MSI update or a reinstall). Windows may
+  also cache shortcut icons until Explorer refreshes.
+- egui 0.31 renders text with grayscale, unhinted glyph anti-aliasing and a
+  linear-filtered font atlas. Glyphs are rounded to whole pixels and
+  pixel-snapped at every DPI, and the app uses Segoe UI Regular for UI text and
+  Segoe UI Bold for titles, but text cannot match ClearType-sharp native
+  Windows rendering without a newer text rasterizer.
+- Installed copies (`.mu-install` marker) update with the release MSI through
+  `msiexec /passive`, which shows the Windows Installer progress popup and
+  updates the Installed apps version. The live processor must be stopped first
+  (the GUI does this when `ipc-control` is installed; otherwise it shows an
+  error banner). Portable ZIP copies keep the executable swap and do not have
+  an Installed apps entry to update.
+- The MSI-based update path, its passive popup, and the Installed apps version
+  refresh were compile-checked and unit-tested here but not run on a Windows
+  desktop in this environment.
+
 ## Cross-platform support
 
-- Automated unit tests pass on Linux x64 (107 main + 9 setup stub in the release
+- Automated unit tests pass on Linux x64 (117 main + 9 setup stub in the release
   environment).
 - Windows builds are compile-checked with `--features tray --bins --tests` and
   built/tested by the Windows CI workflow.

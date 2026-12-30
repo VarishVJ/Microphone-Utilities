@@ -1,4 +1,4 @@
-﻿use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -58,6 +58,9 @@ pub struct Config {
     pub theme: String,
     /// Accent color ("#rrggbb") for the native app theme.
     pub accent: String,
+    /// App icon color: "app" (follow the accent), "windows" (follow the Windows
+    /// accent), "monochrome" (black and white), or a custom "#rrggbb" color.
+    pub icon_accent: String,
     /// Background color ("#rrggbb") for the custom theme.
     pub custom_bg: String,
     /// Card and panel color ("#rrggbb") for the custom theme.
@@ -112,6 +115,7 @@ impl Default for Config {
             output: None,
             theme: "system".to_string(),
             accent: "#4f46e5".to_string(),
+            icon_accent: "app".to_string(),
             custom_bg: "#f5f6fa".to_string(),
             custom_card: "#ffffff".to_string(),
             close_to_tray: true,
@@ -171,6 +175,8 @@ impl Config {
             _ => defaults.theme,
         };
         self.accent = normalize_accent(&self.accent).unwrap_or(defaults.accent);
+        self.icon_accent =
+            normalize_icon_accent(&self.icon_accent).unwrap_or(defaults.icon_accent);
         self.custom_bg = normalize_hex_color(&self.custom_bg).unwrap_or(defaults.custom_bg);
         self.custom_card =
             normalize_hex_color(&self.custom_card).unwrap_or(defaults.custom_card);
@@ -394,6 +400,22 @@ pub fn normalize_accent(input: &str) -> Option<String> {
     normalize_hex_color(&trimmed)
 }
 
+/// Normalize an app icon color setting: `"app"` (follow the accent),
+/// `"windows"` (follow the Windows accent), `"monochrome"` (black and white),
+/// or a `#rrggbb` hex color.
+pub fn normalize_icon_accent(input: &str) -> Option<String> {
+    let trimmed = input.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "app" | "accent" | "same" | "match" => return Some("app".to_string()),
+        "windows" | "system" | "win" => return Some("windows".to_string()),
+        "monochrome" | "mono" | "black" | "bw" | "black-white" | "blackandwhite" => {
+            return Some("monochrome".to_string())
+        }
+        _ => {}
+    }
+    normalize_hex_color(&trimmed)
+}
+
 /// Convert a Windows DWM `AccentColor` DWORD (0xAABBGGRR) to RGB.
 pub fn accent_dword_to_rgb(dword: u32) -> (u8, u8, u8) {
     ((dword & 0xff) as u8, ((dword >> 8) & 0xff) as u8, ((dword >> 16) & 0xff) as u8)
@@ -512,6 +534,11 @@ pub fn normalize_hex_color(input: &str) -> Option<String> {
 /// (e.g. a scanner/other writer), retry briefly before failing atomically
 /// instead of falling back to a non-atomic direct write.
 pub(crate) fn write_atomic(path: &Path, text: &str) -> Result<()> {
+    write_atomic_bytes(path, text.as_bytes())
+}
+
+/// Binary variant of [`write_atomic`] for generated assets such as the icon.
+pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -536,7 +563,7 @@ pub(crate) fn write_atomic(path: &Path, text: &str) -> Result<()> {
             .open(&candidate)
         {
             Ok(mut f) => {
-                if let Err(e) = f.write_all(text.as_bytes()).and_then(|_| f.sync_all()) {
+                if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
                     let _ = std::fs::remove_file(&candidate);
                     return Err(e).with_context(|| format!("failed to write {}", candidate.display()));
                 }
@@ -700,6 +727,31 @@ mod tests {
         assert_eq!(saved.get("future_option").and_then(|v| v.as_str()), Some("keep-me"));
         assert_eq!(saved.get("gain_db").and_then(|v| v.as_float()), Some(-3.0));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn icon_accent_accepts_modes_and_hex() {
+        assert_eq!(normalize_icon_accent("app").as_deref(), Some("app"));
+        assert_eq!(normalize_icon_accent("accent").as_deref(), Some("app"));
+        assert_eq!(normalize_icon_accent("Windows").as_deref(), Some("windows"));
+        assert_eq!(normalize_icon_accent("monochrome").as_deref(), Some("monochrome"));
+        assert_eq!(normalize_icon_accent("black-white").as_deref(), Some("monochrome"));
+        assert_eq!(normalize_icon_accent("#ABCDEF").as_deref(), Some("#abcdef"));
+        assert_eq!(normalize_icon_accent("nonsense"), None);
+        let mut cfg = Config {
+            icon_accent: "bogus".to_string(),
+            ..Config::default()
+        };
+        cfg.sanitize();
+        assert_eq!(cfg.icon_accent, "app");
+        let mut cfg = Config {
+            accent: "#4f46e5".to_string(),
+            icon_accent: "monochrome".to_string(),
+            ..Config::default()
+        };
+        cfg.sanitize();
+        assert_eq!(cfg.icon_accent, "monochrome");
+        assert_eq!(cfg.accent, "#4f46e5");
     }
 
     #[test]

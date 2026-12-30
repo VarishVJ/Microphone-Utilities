@@ -2,6 +2,18 @@
 
 Tracking board for **Microphone Utilities**. See [README.md](README.md) for usage and [AGENTS.md](AGENTS.md) for agent notes, architecture, invariants, and verification recipes.
 
+## v1.1.1 fix release (complete)
+
+v1.1.1 fixes the native Windows app border/close overlay, listening-test errors, update timing/install flow with MSI updates, Installed apps version, app icon color, and README structure.
+
+- [x] **Window border:** border is one physical pixel, matches the rounded window region, and caption hover fills are inset so no line crosses the close button (even with the tooltip visible).
+- [x] **Listening test:** failed audio stream start shows the red error banner and stops the test.
+- [x] **Updates:** timing works on GUI close, immediate install, tray-helper quit, and processor exit; "Install update now" button; installed copies use the release MSI with a passive progress popup and update the Installed apps version; portable copies keep the EXE swap.
+- [x] **Icon color:** separate `icon_accent` setting (app accent, Windows accent, black and white, or custom hex/eyedropper) for the in-app logo, window/taskbar icon, tray icon, and shortcut `.ico`.
+- [x] **Text sharpness:** body/navigation/button text switched from Segoe UI Semibold to Regular (headings stay Bold); root cause documented (unhinted grayscale rasterization in egui 0.31).
+- [x] **README:** removed per-version release notes and the versioned completed list; summary, features, and detailed sections remain.
+- [x] **Release:** version 1.1.1 across Cargo, lockfile, WiX project, README, docs, issue template, web preview, and release notes; Linux tests pass (117 main + 9 setup-stub); Windows cross-target check passes.
+
 ## v1.1.0 UI/UX release (complete)
 
 v1.1.0 is a focused UI/UX update for the native Windows app and its web preview. It adds a microphone listening-test mode, moves all neural/audio-intelligence controls to the Features page, and fixes tooltip delay, alignment, wrapping, settings-card overflow, autoscroll speed and click swallowing, the close-button hover overlay, the maximized top edge, and the active-profile label.
@@ -63,7 +75,7 @@ your desktop — see [docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md)).
 
 ## Remaining product / feature TODO
 
-Nothing open. Every action item on this board is complete as of v1.1.0. Unscheduled ideas are kept separately in [docs/IDEAS.md](docs/IDEAS.md), not on the TODO board.
+Nothing open. Every action item on this board is complete as of v1.1.1. Unscheduled ideas are kept separately in [docs/IDEAS.md](docs/IDEAS.md), not on the TODO board.
 
 ### Core audio quality
 - [x] **Neural speaker isolation (`--ml`):** self-contained quantized int8 MLP runtime (`src/ml.rs`, `MUML1` format with CRC-32) with embedded `assets/models/speaker_mask.muml` (30 → 18 → 25, 1,200 bytes), `--ml`/`--no-ml`, `--ml-strength`, `--ml-model <path>`, feature gate `neural-isolation`, and automatic DSP fallback on any model error. Trained by `scripts/train_ai_models.py` (stdlib only). This replaces ONNX/`ort` (unavailable in the offline build environment) — documented honestly.

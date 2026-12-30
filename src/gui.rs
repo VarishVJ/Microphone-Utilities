@@ -35,19 +35,30 @@ use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// App icon pixels shared with the Windows icon resource (assets/icon.ico):
-/// an indigo rounded tile with a white microphone. Keeping the same 64 px
-/// RGBA data means the taskbar/window icon matches the EXE and shortcut icon.
-const APP_ICON_RGBA: &[u8] = include_bytes!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/assets/icon_64.rgba"
-));
-
-fn app_icon() -> egui::IconData {
+/// Build the window/taskbar icon tinted with `hex`.
+fn app_icon_data(hex: &str) -> egui::IconData {
     egui::IconData {
-        rgba: APP_ICON_RGBA.to_vec(),
+        rgba: crate::app_icon::icon_64(hex),
         width: 64,
         height: 64,
+    }
+}
+
+/// Resolved icon color from settings (`app`, Windows accent, monochrome or a
+/// custom hex color), using the latest polled Windows accent value.
+fn effective_icon_hex(cfg: &Config, win_hex: &str) -> String {
+    match cfg.icon_accent.trim().to_ascii_lowercase().as_str() {
+        "app" | "" => effective_accent_hex(&cfg.accent, win_hex),
+        "windows" => {
+            if win_hex.is_empty() {
+                config::windows_accent_hex()
+            } else {
+                win_hex.to_string()
+            }
+        }
+        "monochrome" => crate::app_icon::MONOCHROME_HEX.to_string(),
+        other => config::normalize_hex_color(other)
+            .unwrap_or_else(|| effective_accent_hex(&cfg.accent, win_hex)),
     }
 }
 
@@ -170,6 +181,8 @@ pub fn run(profile_path: PathBuf) -> Result<()> {
         return Ok(());
     };
     migrate_legacy_shortcuts();
+    let initial_cfg = Config::load(&config::settings_path(&profile_path)).unwrap_or_default();
+    let initial_icon_hex = crate::app_icon::resolve_icon_hex(&initial_cfg);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1060.0, 800.0])
@@ -177,7 +190,7 @@ pub fn run(profile_path: PathBuf) -> Result<()> {
             .with_decorations(false)
             .with_resizable(true)
             .with_title("Microphone Utilities")
-            .with_icon(Arc::new(app_icon())),
+            .with_icon(Arc::new(app_icon_data(&initial_icon_hex))),
         ..Default::default()
     };
     eframe::run_native(
@@ -246,7 +259,11 @@ fn install_fonts(ctx: &egui::Context) {
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
     let fonts_dir = windir.join("Fonts");
     let regular = read_font(&fonts_dir, &["segoeui.ttf", "seguisb.ttf", "segoeuib.ttf"]);
-    let display = read_font(&fonts_dir, &["seguisb.ttf", "segoeuib.ttf"])
+    // Body, navigation, and button text use Segoe UI Regular. Rendering the
+    // Semibold face at 13-14 px with egui's grayscale, unhinted glyph
+    // rasterizer makes the thicker stems look soft and blurry, while native
+    // Windows uses Regular for UI text and reserves Semibold/Bold for titles.
+    let display = read_font(&fonts_dir, &["segoeui.ttf", "seguisb.ttf"])
         .or_else(|| regular.clone());
     let heading = read_font(&fonts_dir, &["segoeuib.ttf", "seguisb.ttf", "segoeui.ttf"])
         .or_else(|| display.clone())
@@ -1001,6 +1018,8 @@ enum Action {
     DisableRecommendations,
     SetTheme(String),
     SetAccent(String),
+    SetIconAccent(String),
+    InstallUpdateNow,
     SetCustomBg(String),
     SetCustomCard(String),
     SetCloseToTray(bool),
@@ -1029,6 +1048,8 @@ impl Action {
                 | Action::DisableRecommendations
                 | Action::SetTheme(_)
                 | Action::SetAccent(_)
+                | Action::SetIconAccent(_)
+                | Action::InstallUpdateNow
                 | Action::SetCustomBg(_)
                 | Action::SetCustomCard(_)
                 | Action::SetCloseToTray(_)
@@ -1049,6 +1070,7 @@ impl Action {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PickTarget {
     Accent,
+    Icon,
     Bg,
     Card,
 }
@@ -1118,12 +1140,17 @@ struct GuiApp {
     /// with the custom caption button (never uses the native titlebar).
     maximized_rect: Option<(i32, i32, i32, i32)>,
     icon_tex: egui::TextureHandle,
+    /// Current resolved icon color and the value whose `.ico`/shortcuts were
+    /// already refreshed.
+    icon_hex: String,
+    synced_icon_hex: String,
     last_meta_refresh: Instant,
     last_window_shape: Option<(i32, i32, bool)>,
     #[cfg(windows)]
     window_hwnd: usize,
     rec_days_dirty: bool,
     accent_hex: String,
+    icon_accent_hex: String,
     custom_bg_hex: String,
     custom_card_hex: String,
     pick_target: Option<PickTarget>,
@@ -1156,6 +1183,9 @@ struct GuiApp {
     status_result: Arc<Mutex<Option<Result<String, String>>>>,
     last_gui_update_check: Instant,
     update_close_scheduled: bool,
+    /// Set by the "Install update now" button: install the staged update as
+    /// soon as possible regardless of the selected timing.
+    install_update_now: bool,
 }
 
 impl GuiApp {
@@ -1164,20 +1194,19 @@ impl GuiApp {
         let cfg = Config::load(&settings_path).unwrap_or_default();
         let state = FeatureState::default();
         let update = update::view(&profile_path);
+        let win_accent_hex = config::windows_accent_hex();
+        let icon_hex = effective_icon_hex(&cfg, &win_accent_hex);
         let icon_image = egui::ColorImage::from_rgba_unmultiplied(
             [64, 64],
-            APP_ICON_RGBA,
+            &crate::app_icon::icon_64(&icon_hex),
         );
         let icon_tex = ctx.load_texture(
             "mu_app_icon",
             icon_image,
             egui::TextureOptions::LINEAR,
         );
-        let win_accent_hex = if cfg.accent == "windows" {
-            config::windows_accent_hex()
-        } else {
-            String::new()
-        };
+        // Keep the generated .ico and shortcut icons in sync with the setting.
+        let _ = crate::app_icon::apply_icon(&profile_path, &icon_hex);
         let mut app = Self {
             profile_path,
             settings_path,
@@ -1211,12 +1240,15 @@ impl GuiApp {
             allow_close: false,
             maximized_rect: None,
             icon_tex,
+            icon_hex: icon_hex.clone(),
+            synced_icon_hex: icon_hex,
             last_meta_refresh: Instant::now() - Duration::from_secs(10),
             last_window_shape: None,
             #[cfg(windows)]
             window_hwnd: 0,
             rec_days_dirty: false,
             accent_hex: String::new(),
+            icon_accent_hex: String::new(),
             custom_bg_hex: String::new(),
             custom_card_hex: String::new(),
             pick_target: None,
@@ -1240,6 +1272,7 @@ impl GuiApp {
             status_result: Arc::new(Mutex::new(None)),
             last_gui_update_check: Instant::now() - Duration::from_secs(60),
             update_close_scheduled: false,
+            install_update_now: false,
         };
         app.refresh_devices();
         app.refresh(true);
@@ -1352,16 +1385,52 @@ impl GuiApp {
 
     fn sync_appearance_form(&mut self) {
         self.accent_hex = effective_accent_hex(&self.cfg.accent, &self.win_accent_hex);
+        self.icon_accent_hex = effective_icon_hex(&self.cfg, &self.win_accent_hex);
         self.custom_bg_hex = self.cfg.custom_bg.clone();
         self.custom_card_hex = self.cfg.custom_card.clone();
     }
 
+    /// Follow the icon color setting: update the in-app logo texture, the
+    /// window/taskbar icon, and the generated `.ico` + shortcuts.
+    fn sync_icon(&mut self, ctx: &egui::Context) {
+        let desired = effective_icon_hex(&self.cfg, &self.win_accent_hex);
+        if desired != self.icon_hex {
+            self.icon_hex = desired.clone();
+            let rgba = crate::app_icon::icon_64(&desired);
+            let image = egui::ColorImage::from_rgba_unmultiplied([64, 64], &rgba);
+            self.icon_tex
+                .set(image, egui::TextureOptions::LINEAR);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(Arc::new(
+                egui::IconData {
+                    rgba,
+                    width: 64,
+                    height: 64,
+                },
+            ))));
+            ctx.request_repaint();
+        }
+        if self.icon_hex != self.synced_icon_hex {
+            match crate::app_icon::apply_icon(&self.profile_path, &self.icon_hex) {
+                Ok(_) => self.synced_icon_hex = self.icon_hex.clone(),
+                Err(e) => {
+                    eprintln!("[Microphone Utilities] could not update the app icon: {:#}", e);
+                    self.synced_icon_hex = self.icon_hex.clone();
+                }
+            }
+        }
+    }
+
     fn save_color_setting(&mut self, which: PickTarget, value: &str) -> Result<()> {
-        let normalized = if matches!(which, PickTarget::Accent) && value.eq_ignore_ascii_case("windows") {
-            "windows".to_string()
-        } else {
-            config::normalize_hex_color(value)
-                .ok_or_else(|| anyhow!("invalid color '{}' - use #rrggbb", value))?
+        let lower = value.trim().to_ascii_lowercase();
+        let normalized = match (which, lower.as_str()) {
+            (PickTarget::Accent, "windows") => "windows".to_string(),
+            (PickTarget::Icon, "app" | "accent" | "same") => "app".to_string(),
+            (PickTarget::Icon, "windows") => "windows".to_string(),
+            (PickTarget::Icon, "monochrome" | "mono" | "black" | "black-white") => {
+                "monochrome".to_string()
+            }
+            _ => config::normalize_hex_color(value)
+                .ok_or_else(|| anyhow!("invalid color '{}' - use #rrggbb", value))?,
         };
         if normalized == "windows" {
             config::invalidate_windows_accent_cache();
@@ -1371,9 +1440,11 @@ impl GuiApp {
         // setting change from another process is not reverted.
         self.update_settings(|cfg| match which {
             PickTarget::Accent => cfg.accent = normalized,
+            PickTarget::Icon => cfg.icon_accent = normalized,
             PickTarget::Bg => cfg.custom_bg = normalized,
             PickTarget::Card => cfg.custom_card = normalized,
         })?;
+        self.sync_appearance_form();
         Ok(())
     }
 
@@ -1678,6 +1749,150 @@ impl GuiApp {
         }
     }
 
+    /// Surface a failed listening-test audio stream as an error banner instead
+    /// of leaving the test stuck on "Stop".
+    fn poll_monitor(&mut self) {
+        let Some(handle) = self.monitor.as_ref() else {
+            return;
+        };
+        if let Some(err) = handle.take_error() {
+            self.stop_monitor_silent();
+            self.error = Some(format!(
+                "The listening test could not start its audio stream: {}. Check that your microphone and speakers are connected, then try again.",
+                err
+            ));
+            self.status = None;
+        } else if self
+            .monitor
+            .as_mut()
+            .is_some_and(|handle| handle.is_finished())
+        {
+            self.stop_monitor_silent();
+            self.error = Some(
+                "The listening test audio stream stopped unexpectedly. Try again.".to_string(),
+            );
+            self.status = None;
+        }
+    }
+
+    /// Stop the live processor (if running) before installing an update so the
+    /// executable and install folder are unlocked for the swap or MSI install.
+    fn stop_processor_for_update(&mut self) -> Result<()> {
+        let core_running = crate::instance::exists(crate::instance::INSTANCE_MUTEX_NAME);
+        if !self.live_running && !core_running {
+            return Ok(());
+        }
+        if !self.state.is_installed("ipc-control") {
+            return Err(anyhow!(
+                "The processor is still running. Stop it on the Home page before installing the update."
+            ));
+        }
+        let token = config::ipc_token_path(&self.profile_path);
+        let _ = ipc::request_command(&["quit".to_string()], &token, None);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline
+            && crate::instance::exists(crate::instance::INSTANCE_MUTEX_NAME)
+        {
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        if crate::instance::exists(crate::instance::INSTANCE_MUTEX_NAME) {
+            return Err(anyhow!(
+                "The processor is still shutting down. Try installing the update again in a moment."
+            ));
+        }
+        self.live_running = false;
+        Ok(())
+    }
+
+    /// Install a staged update now (immediate timing or the "Install update
+    /// now" button), close this window so the helper/MSI installer can run,
+    /// and report failures as an error banner.
+    fn try_install_now(&mut self, ctx: &egui::Context) {
+        if self.update_close_scheduled {
+            return;
+        }
+        if !self.state.is_installed("auto-update") || self.update.pending_version.is_none() {
+            return;
+        }
+        if !(self.install_update_now || self.update.update_mode == "immediate") {
+            return;
+        }
+        if self.enrollment_in_progress()
+            || self.bg_busy.load(Ordering::SeqCst)
+            || self.update.busy()
+        {
+            return;
+        }
+        if let Err(e) = self.stop_processor_for_update() {
+            self.update_close_scheduled = true;
+            self.error = Some(format!("Could not install update: {:#}", e));
+            self.status = None;
+            return;
+        }
+        let restart = self.update.update_mode != "on-exit";
+        match update::apply_pending_after_exit(&self.profile_path, restart) {
+            Ok(true) => {
+                self.update_close_scheduled = true;
+                self.install_update_now = false;
+                self.stop_monitor_silent();
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Ok(false) => {
+                self.update_close_scheduled = true;
+            }
+            Err(e) => {
+                self.update_close_scheduled = true;
+                self.error = Some(format!("Could not install update: {:#}", e));
+                self.status = None;
+            }
+        }
+    }
+
+    /// Schedule a staged update when the window/app is closing normally (not
+    /// hiding to the tray). Returns false when the window must stay open so
+    /// the error banner can be read.
+    fn schedule_close_update(&mut self) -> bool {
+        if !self.state.is_installed("auto-update") || self.update.pending_version.is_none() {
+            return true;
+        }
+        let mode = self.update.update_mode.clone();
+        let immediate = self.install_update_now || mode == "immediate";
+        match mode.as_str() {
+            "immediate" | "background" | "on-exit" => {}
+            _ => return true,
+        }
+        if self.enrollment_in_progress()
+            || self.bg_busy.load(Ordering::SeqCst)
+            || self.update.busy()
+        {
+            return false;
+        }
+        if let Err(e) = self.stop_processor_for_update() {
+            self.error = Some(format!(
+                "Could not {} the update: {:#}",
+                if immediate { "install" } else { "schedule" },
+                e
+            ));
+            self.status = None;
+            return false;
+        }
+        let restart = immediate || mode == "background";
+        match update::apply_pending_after_exit(&self.profile_path, restart) {
+            Ok(_) => {
+                self.update_close_scheduled = true;
+                self.install_update_now = false;
+                self.stop_monitor_silent();
+                true
+            }
+            Err(e) => {
+                self.error = Some(format!("Could not schedule update install: {:#}", e));
+                self.status = None;
+                false
+            }
+        }
+    }
+
     fn handle_close_requested(&mut self, ctx: &egui::Context) {
         if self.allow_close || !ctx.input(|i| i.viewport().close_requested()) {
             return;
@@ -1691,7 +1906,12 @@ impl GuiApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             return;
         }
-        if self.cfg.close_to_tray && self.tray_available() {
+        // Installing an update now (immediate timing or the button) exits the
+        // GUI even when close-to-tray is on, so the installer can run.
+        let install_on_close = self.state.is_installed("auto-update")
+            && self.update.pending_version.is_some()
+            && (self.install_update_now || self.update.update_mode == "immediate");
+        if self.cfg.close_to_tray && self.tray_available() && !install_on_close {
             match self.ensure_tray_helper() {
                 Ok(()) => {
                     // No CancelClose: eframe closes this window and frees UI memory.
@@ -1705,9 +1925,10 @@ impl GuiApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 }
             }
-        } else {
-            self.stop_monitor_silent();
+        } else if self.schedule_close_update() {
             self.allow_close = true;
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
     }
 
@@ -2028,6 +2249,18 @@ impl GuiApp {
                 }
                 self.update_settings(|cfg| cfg.theme = normalized)?;
                 Ok(String::new())
+            })(),
+            Action::SetIconAccent(value) => self
+                .save_color_setting(PickTarget::Icon, &value)
+                .map(|_| String::new()),
+            Action::InstallUpdateNow => (|| {
+                features::require_installed(&self.profile_path, "auto-update")?;
+                if self.update.pending_version.is_none() {
+                    return Ok("No update is ready to install yet.".to_string());
+                }
+                self.install_update_now = true;
+                self.update_close_scheduled = false;
+                Ok("Installing update...".to_string())
             })(),
             Action::SetAccent(hex) => self
                 .save_color_setting(PickTarget::Accent, &hex)
@@ -2384,6 +2617,7 @@ impl GuiApp {
             ctx.request_repaint();
             Some(match target {
                 PickTarget::Accent => Action::SetAccent(hex),
+                PickTarget::Icon => Action::SetIconAccent(hex),
                 PickTarget::Bg => Action::SetCustomBg(hex),
                 PickTarget::Card => Action::SetCustomCard(hex),
             })
@@ -2515,10 +2749,9 @@ impl GuiApp {
         }
     }
 
-    fn draw_titlebar(&mut self, ctx: &egui::Context, p: &Palette) -> bool {
+    fn draw_titlebar(&mut self, ctx: &egui::Context, p: &Palette) {
         let lang = self.cfg.language.clone();
         let icon_id = self.icon_tex.id();
-        let mut caption_hovered = false;
         egui::TopBottomPanel::top("mu_titlebar")
             .exact_height(50.0)
             .show_separator_line(false)
@@ -2529,8 +2762,10 @@ impl GuiApp {
             )
             .show(ctx, |ui| {
                 let full = ui.max_rect();
+                let maximized_now = self.window_is_maximized();
+                let border_px = (1.0 / ctx.pixels_per_point()).max(0.5);
                 let border_rect = egui::Rect::from_min_max(
-                    egui::pos2(full.min.x, full.max.y - 1.0),
+                    egui::pos2(full.min.x, full.max.y - border_px),
                     full.max,
                 );
                 ui.painter()
@@ -2622,29 +2857,57 @@ impl GuiApp {
                     )
                 };
                 let close_rect = button_rect(1.0);
+                // Hover fills stay inside the window border: inset by the
+                // physical border width and round the outer top-right corner
+                // like the window itself. That keeps the border fitted around
+                // the button instead of drawing a line across the red fill
+                // when the Close tooltip is visible.
+                let edge = if maximized_now { 0.0 } else { border_px };
+                let close_fill_rect = egui::Rect::from_min_max(
+                    egui::pos2(close_rect.min.x, close_rect.min.y + edge),
+                    egui::pos2(close_rect.max.x - edge, close_rect.max.y - edge),
+                );
+                let close_fill_radius = egui::CornerRadius {
+                    nw: 0,
+                    ne: ((WINDOW_CORNER_RADIUS - edge).round().max(0.0)) as u8,
+                    sw: 0,
+                    se: 0,
+                };
                 let close_resp = caption_button(
                     ui,
                     p,
                     CaptionIcon::Close,
                     close_rect,
+                    close_fill_rect,
+                    close_fill_radius,
                     p.close_hover,
                     p.close_hover_fg,
                 )
                 .on_hover_text(i18n::t(&lang, "window.close"));
-                caption_hovered |= close_resp.hovered();
                 if close_resp.clicked() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
-                let maximized = self.window_is_maximized();
-                let (icon, tip) = if maximized {
+                let (icon, tip) = if maximized_now {
                     (CaptionIcon::Restore, i18n::t(&lang, "window.restore"))
                 } else {
                     (CaptionIcon::Maximize, i18n::t(&lang, "window.maximize"))
                 };
                 let max_rect = button_rect(2.0);
-                let max_resp = caption_button(ui, p, icon, max_rect, p.hover, p.text)
-                    .on_hover_text(tip);
-                caption_hovered |= max_resp.hovered();
+                let max_fill_rect = egui::Rect::from_min_max(
+                    egui::pos2(max_rect.min.x, max_rect.min.y + edge),
+                    egui::pos2(max_rect.max.x, max_rect.max.y - edge),
+                );
+                let max_resp = caption_button(
+                    ui,
+                    p,
+                    icon,
+                    max_rect,
+                    max_fill_rect,
+                    egui::CornerRadius::ZERO,
+                    p.hover,
+                    p.text,
+                )
+                .on_hover_text(tip);
                 if max_resp.clicked() {
                     self.toggle_maximize();
                 }
@@ -2654,15 +2917,26 @@ impl GuiApp {
                     i18n::t(&lang, "window.minimize")
                 };
                 let min_rect = button_rect(3.0);
-                let min_resp = caption_button(ui, p, CaptionIcon::Minimize, min_rect, p.hover, p.text)
-                    .on_hover_text(min_tip);
-                caption_hovered |= min_resp.hovered();
+                let min_fill_rect = egui::Rect::from_min_max(
+                    egui::pos2(min_rect.min.x, min_rect.min.y + edge),
+                    egui::pos2(min_rect.max.x, min_rect.max.y - edge),
+                );
+                let min_resp = caption_button(
+                    ui,
+                    p,
+                    CaptionIcon::Minimize,
+                    min_rect,
+                    min_fill_rect,
+                    egui::CornerRadius::ZERO,
+                    p.hover,
+                    p.text,
+                )
+                .on_hover_text(min_tip);
                 if min_resp.clicked() {
                     self.minimize_window(ctx);
                 }
 
             });
-        caption_hovered
     }
 
     fn draw_sidebar(&mut self, ctx: &egui::Context, p: &Palette, actions: &mut Vec<Action>) {
@@ -3502,6 +3776,7 @@ impl GuiApp {
             });
             if let Some(v) = &self.update.pending_version {
                 ui.add_space(12.0);
+                let install_enabled = self.state.is_installed("auto-update") && !self.update.busy();
                 egui::Frame::new()
                     .fill(p.success_bg)
                     .stroke(egui::Stroke::new(1.0_f32, alpha(p.success, 110)))
@@ -3518,6 +3793,17 @@ impl GuiApp {
                             .size(13.0)
                             .color(p.text),
                         );
+                        ui.add_space(8.0);
+                        if primary_button(
+                            ui,
+                            p,
+                            i18n::t(&lang, "updates.install_now"),
+                            install_enabled,
+                        )
+                        .clicked()
+                        {
+                            actions.push(Action::InstallUpdateNow);
+                        }
                     });
             }
             if let Some(ts) = self.update.last_checked {
@@ -3921,6 +4207,64 @@ impl GuiApp {
                         .color(p.warning),
                 );
             }
+        });
+
+        ui.add_space(18.0);
+        card(ui, p, |ui| {
+            ui.label(title_text(i18n::t(&lang, "settings.icon_color"), 17.0, p.heading));
+            ui.add_space(5.0);
+            ui.label(
+                egui::RichText::new(i18n::t(&lang, "settings.icon_color_desc"))
+                    .size(14.0)
+                    .color(p.muted),
+            );
+            ui.add_space(14.0);
+            let current_icon = self.cfg.icon_accent.clone();
+            let resolved_icon = effective_icon_hex(&self.cfg, &self.win_accent_hex);
+            let icon_color = parse_hex_color(&resolved_icon).unwrap_or_else(default_accent);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+                accent_swatch(ui, p, icon_color, true).on_hover_text(i18n::fmt(
+                    &lang,
+                    "settings.icon_current",
+                    &[("hex", &resolved_icon)],
+                ));
+                let options = [
+                    ("app", i18n::t(&lang, "settings.icon_match_accent")),
+                    ("windows", i18n::t(&lang, "settings.icon_windows_accent")),
+                    ("monochrome", i18n::t(&lang, "settings.icon_monochrome")),
+                ];
+                for (id, label) in options {
+                    let selected = current_icon == id;
+                    let clicked = if selected {
+                        primary_button(ui, p, label, true).clicked()
+                    } else {
+                        secondary_button(ui, p, label, true).clicked()
+                    };
+                    if clicked && !selected {
+                        actions.push(Action::SetIconAccent(id.to_string()));
+                    }
+                }
+            });
+            ui.add_space(16.0);
+            color_setting_row(
+                ui,
+                p,
+                i18n::t(&lang, "settings.icon_custom"),
+                &mut self.icon_accent_hex,
+                &resolved_icon,
+                PickTarget::Icon,
+                &mut self.pick_target,
+                &mut self.pick_wait_release,
+                &mut self.pick_color,
+                actions,
+            );
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(i18n::t(&lang, "settings.icon_note"))
+                    .size(13.0)
+                    .color(p.muted),
+            );
         });
 
         ui.add_space(18.0);
@@ -4712,6 +5056,7 @@ fn color_setting_row(
                     if normalized != saved_hex {
                         match target {
                             PickTarget::Accent => actions.push(Action::SetAccent(normalized)),
+                            PickTarget::Icon => actions.push(Action::SetIconAccent(normalized)),
                             PickTarget::Bg => actions.push(Action::SetCustomBg(normalized)),
                             PickTarget::Card => actions.push(Action::SetCustomCard(normalized)),
                         }
@@ -5318,11 +5663,14 @@ impl CaptionIcon {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn caption_button(
     ui: &mut egui::Ui,
     p: &Palette,
     icon: CaptionIcon,
     rect: egui::Rect,
+    fill_rect: egui::Rect,
+    fill_radius: egui::CornerRadius,
     hover_fill: egui::Color32,
     hover_fg: egui::Color32,
 ) -> egui::Response {
@@ -5336,7 +5684,7 @@ fn caption_button(
     let painter = ui.painter();
     let idle_bg = p.titlebar;
     if hovered {
-        painter.rect_filled(rect, egui::CornerRadius::ZERO, hover_fill);
+        painter.rect_filled(fill_rect, fill_radius, hover_fill);
     }
     let c = rect.center();
     let stroke = egui::Stroke::new(1.4_f32, fg);
@@ -5798,6 +6146,7 @@ fn draw_eyedropper_overlay(
 ) {
     let label = match target {
         PickTarget::Accent => "accent color",
+        PickTarget::Icon => "icon color",
         PickTarget::Bg => "background color",
         PickTarget::Card => "card color",
     };
@@ -5938,6 +6287,7 @@ fn read_log_tail(path: &Path) -> String {
 impl eframe::App for GuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_close_requested(ctx);
+        self.poll_monitor();
         // Deliver a completed background operation (start/stop, live controls).
         let bg_outcome = self.bg_result.lock().take();
         if let Some(outcome) = bg_outcome {
@@ -6061,33 +6411,14 @@ impl eframe::App for GuiApp {
                 self.update = update::view(&self.profile_path);
             }
         }
-        // With immediate install timing and no live processor, apply a staged
-        // update from the GUI itself (close so the swap helper can run).
-        if self.update.pending_version.is_some()
-            && self.update.update_mode == "immediate"
-            && !self.live_running
-            && !self.enrollment_in_progress()
-            && !self.bg_busy.load(Ordering::SeqCst)
-            && self.state.is_installed("auto-update")
-            && !self.update.busy()
-            && !self.update_close_scheduled
-        {
-            match update::apply_pending_after_exit(&self.profile_path, true) {
-                Ok(true) => {
-                    self.update_close_scheduled = true;
-                    self.allow_close = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    self.update_close_scheduled = true;
-                    self.error = Some(format!("Could not install update: {:#}", e));
-                }
-            }
-        }
-        // Follow Windows accent changes while the user picked the native
-        // Windows accent (poll the registry every 2 seconds, not every frame).
-        if self.cfg.accent == "windows"
+        // Immediate install timing (or the "Install update now" button):
+        // stop the processor, schedule the install/restart, and close the GUI
+        // so the swap helper or MSI installer can replace the app.
+        self.try_install_now(ctx);
+        // Follow Windows accent changes while the app accent or the icon color
+        // follows the native Windows accent (poll every 2 seconds, not every
+        // frame).
+        if (self.cfg.accent == "windows" || self.cfg.icon_accent == "windows")
             && self.last_win_accent_refresh.elapsed() >= Duration::from_secs(2)
         {
             self.last_win_accent_refresh = Instant::now();
@@ -6100,6 +6431,7 @@ impl eframe::App for GuiApp {
                 }
             }
         }
+        self.sync_icon(ctx);
         self.sync_theme(ctx);
         let p = Palette::from_config(&self.cfg, ctx.theme());
         let now = features::now_unix();
@@ -6144,7 +6476,7 @@ impl eframe::App for GuiApp {
                     );
                 });
         }
-        let caption_hovered = self.draw_titlebar(ctx, &p);
+        self.draw_titlebar(ctx, &p);
 
         let tab_before = self.tab;
         self.draw_sidebar(ctx, &p, &mut actions);
@@ -6243,22 +6575,26 @@ impl eframe::App for GuiApp {
             self.scroll_rect = Some(rect);
         }
 
-        // Rounded border around the floating window. Maximized or snapped
-        // windows use square corners to match the work area and must not show
-        // a top edge line. Skip the overlay while a caption button is hovered
-        // so the red close fill and its X stay clean.
+        // Rounded border around the floating window. It is exactly one
+        // physical pixel wide and follows the same rounded region that clips
+        // the window, so it fits the frame at every Windows display scale.
+        // Caption-button hover fills are inset by the same border width (see
+        // draw_titlebar), so the border never draws a line across the close
+        // button. Maximized or snapped windows use square corners to match the
+        // work area and show no border.
         self.update_window_shape(ctx);
         let screen = ctx.screen_rect();
         let maximized = self.window_is_maximized();
-        if !maximized && !caption_hovered {
+        if !maximized {
+            let px = (1.0 / ctx.pixels_per_point()).max(0.5);
             let painter = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Foreground,
                 egui::Id::new("mu_window_border"),
             ));
             painter.rect_stroke(
-                screen.shrink(0.5),
+                screen,
                 egui::CornerRadius::same(WINDOW_CORNER_RADIUS.round() as u8),
-                egui::Stroke::new(1.0_f32, p.border_strong),
+                egui::Stroke::new(px, p.border_strong),
                 egui::StrokeKind::Inside,
             );
         }
@@ -6304,11 +6640,28 @@ mod tests {
 
     #[test]
     fn app_icon_has_expected_dimensions() {
-        let icon = app_icon();
+        let icon = app_icon_data("#4f46e5");
         assert_eq!(icon.width, 64);
         assert_eq!(icon.height, 64);
         assert_eq!(icon.rgba.len(), 64 * 64 * 4);
         assert!(icon.rgba.chunks_exact(4).any(|px| px[3] == 255));
+    }
+
+    #[test]
+    fn effective_icon_hex_follows_mode() {
+        let mut cfg = Config::default();
+        cfg.accent = "#123456".to_string();
+        cfg.icon_accent = "app".to_string();
+        assert_eq!(effective_icon_hex(&cfg, "#abcdef"), "#123456");
+        cfg.icon_accent = "monochrome".to_string();
+        assert_eq!(
+            effective_icon_hex(&cfg, "#abcdef"),
+            crate::app_icon::MONOCHROME_HEX
+        );
+        cfg.icon_accent = "windows".to_string();
+        assert_eq!(effective_icon_hex(&cfg, "#abcdef"), "#abcdef");
+        cfg.icon_accent = "#00ff00".to_string();
+        assert_eq!(effective_icon_hex(&cfg, "#abcdef"), "#00ff00");
     }
 
     #[test]

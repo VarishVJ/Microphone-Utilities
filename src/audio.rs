@@ -786,6 +786,20 @@ pub struct MonitorHandle {
 }
 
 impl MonitorHandle {
+    /// Take the latest audio stream failure reported by the listening test, if
+    /// any. The GUI turns this into an error banner.
+    pub fn take_error(&self) -> Option<String> {
+        self.state.monitor_error.lock().take()
+    }
+
+    /// True once the listening-test audio thread has ended.
+    pub fn is_finished(&mut self) -> bool {
+        self.join
+            .as_ref()
+            .map(|join| join.is_finished())
+            .unwrap_or(true)
+    }
+
     /// Stop the listening test and wait for its audio thread to close the
     /// streams. Safe to call more than once.
     pub fn stop(&mut self) {
@@ -848,7 +862,15 @@ pub fn start_monitor(
         .spawn(move || {
             if let Err(e) = run_live(false, profile_path, processor, thread_state.clone()) {
                 eprintln!("[Microphone Utilities] listening test audio error: {:#}", e);
+                *thread_state.monitor_error.lock() = Some(format!("{:#}", e));
                 thread_state.running.store(false, Ordering::SeqCst);
+            } else if thread_state.running.load(Ordering::SeqCst) {
+                // The supervisor returned while still marked running; report
+                // the stale failure text if a stream never opened.
+                if thread_state.monitor_error.lock().is_none() {
+                    *thread_state.monitor_error.lock() =
+                        Some("the audio stream stopped unexpectedly".to_string());
+                }
             }
         })
         .map_err(|e| anyhow!("failed to start listening test thread: {e}"))?;
@@ -872,6 +894,7 @@ pub fn run_live(
 ) -> Result<()> {
     let mut active_key: Option<String> = None;
     let mut backoff = Duration::from_millis(250);
+    let mut ever_started = false;
     while state.running.load(Ordering::SeqCst) {
         // Clear any stale restart request before (re)opening streams.
         state.audio_restart.store(false, Ordering::SeqCst);
@@ -963,6 +986,10 @@ pub fn run_live(
         match run_live_once(stats, &cfg, &processor, &state) {
             Ok(()) => {
                 backoff = Duration::from_millis(250);
+                ever_started = true;
+                // A stream opened and then closed/reopened cleanly; clear any
+                // earlier start error so the UI does not report a stale one.
+                *state.monitor_error.lock() = None;
                 // If a stream failed immediately, avoid a tight reopen loop.
                 if state.running.load(Ordering::SeqCst)
                     && started.elapsed() < Duration::from_millis(100)
@@ -973,6 +1000,15 @@ pub fn run_live(
             Err(e) => {
                 if !state.running.load(Ordering::SeqCst) {
                     break;
+                }
+                // Report failures to start right away. A stream that already
+                // ran only reports after repeated failures (backoff >= 2 s), so
+                // a single transient reopen does not end the listening test.
+                if !ever_started || backoff >= Duration::from_secs(2) {
+                    *state.monitor_error.lock() = Some(format!(
+                        "audio stream unavailable: {:#}",
+                        e
+                    ));
                 }
                 eprintln!(
                     "[Microphone Utilities] audio stream unavailable: {:#}; retrying in {} ms",

@@ -100,6 +100,8 @@ struct TrayApp {
     quit_item: MenuItem,
     profile_submenu: Submenu,
     tray_icon: TrayIcon,
+    /// Last tray icon color applied from settings.
+    icon_hex: String,
     last_feature_refresh: Instant,
     last_feature_flags: FeatureUiFlags,
     last_tooltip: String,
@@ -189,9 +191,19 @@ impl TrayApp {
         self.last_feature_refresh = Instant::now();
         // Follow the language selected in the app without a tray restart.
         // Keep the current language if the settings file is momentarily unreadable.
-        let loaded_lang = config::Config::load(&self.config_path)
-            .ok()
+        let loaded_cfg = config::Config::load(&self.config_path).ok();
+        let loaded_lang = loaded_cfg
+            .as_ref()
             .map(|c| crate::i18n::Lang::parse(&c.language));
+        if let Some(cfg) = loaded_cfg.as_ref() {
+            let icon_hex = config_icon_hex(cfg);
+            if icon_hex != self.icon_hex {
+                if let Ok(icon) = make_icon(&icon_hex) {
+                    let _ = self.tray_icon.set_icon(Some(icon));
+                    self.icon_hex = icon_hex;
+                }
+            }
+        }
         let now = features::now_unix();
         let state = match features::FeatureState::load_or_default(&self.profile_path, now) {
             Ok(s) => s,
@@ -538,10 +550,13 @@ pub fn run_tray(
         &quit_item,
     ])?;
 
+    let initial_icon_hex = config::Config::load(&config_path)
+        .map(|c| config_icon_hex(&c))
+        .unwrap_or_else(|_| crate::app_icon::MONOCHROME_HEX.to_string());
     let tray_icon = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip(initial_tooltip.as_str())
-        .with_icon(make_icon()?)
+        .with_icon(make_icon(&initial_icon_hex)?)
         .build()?;
 
     let last_bypass = state.bypass.load(Ordering::SeqCst);
@@ -568,6 +583,7 @@ pub fn run_tray(
         quit_item,
         profile_submenu,
         tray_icon,
+        icon_hex: initial_icon_hex,
         _last_profile_refresh: Instant::now(),
         last_profile_sig: String::new(),
         last_feature_refresh: Instant::now(),
@@ -627,36 +643,13 @@ fn refresh_profile_submenu(
     }
 }
 
-fn make_icon() -> Result<Icon> {
-    use image::{Rgba, RgbaImage};
-    let mut img = RgbaImage::new(32, 32);
-    for y in 0..32 {
-        for x in 0..32 {
-            let inside = (x as f32 - 16.0).powi(2) + (y as f32 - 16.0).powi(2) <= 13.0 * 13.0;
-            let color = if inside {
-                Rgba([64, 200, 140, 255])
-            } else {
-                Rgba([0, 0, 0, 0])
-            };
-            img.put_pixel(x, y, color);
-        }
-    }
-    // Draw a simple mic capsule silhouette
-    for y in 8..21 {
-        for x in 13..19 {
-            img.put_pixel(x, y, Rgba([255, 255, 255, 255]));
-        }
-    }
-    for y in 21..25 {
-        for x in 11..21 {
-            let dx = (x as f32 - 16.0).abs();
-            let dy = (y - 21) as f32;
-            if dx + dy <= 6.0 {
-                img.put_pixel(x, y, Rgba([255, 255, 255, 255]));
-            }
-        }
-    }
-    Ok(Icon::from_rgba(img.into_raw(), 32, 32)?)
+fn make_icon(hex: &str) -> Result<Icon> {
+    let rgba = crate::app_icon::icon_32(hex);
+    Ok(Icon::from_rgba(rgba, 32, 32)?)
+}
+
+fn config_icon_hex(cfg: &config::Config) -> String {
+    crate::app_icon::resolve_icon_hex(cfg)
 }
 
 // ---------------------------------------------------------------------------
@@ -828,6 +821,8 @@ struct TrayHelperApp {
     rec_off_item: MenuItem,
     profile_submenu: Submenu,
     tray_icon: TrayIcon,
+    /// Last tray icon color applied from settings.
+    icon_hex: String,
     last_feature_refresh: Instant,
     last_poll: Instant,
     last_snapshot: Option<HelperSnapshot>,
@@ -895,6 +890,13 @@ impl TrayHelperApp {
             if parsed != self.lang {
                 self.lang = parsed;
                 self.apply_language_labels();
+            }
+            let icon_hex = config_icon_hex(&cfg);
+            if icon_hex != self.icon_hex {
+                if let Ok(icon) = make_icon(&icon_hex) {
+                    let _ = self.tray_icon.set_icon(Some(icon));
+                    self.icon_hex = icon_hex;
+                }
             }
         }
         let now = features::now_unix();
@@ -1084,7 +1086,31 @@ impl TrayHelperApp {
 
     fn stop_and_exit(&mut self, event_loop: &ActiveEventLoop) {
         self.stop_core_and_wait();
+        self.schedule_exit_update();
         event_loop.exit();
+    }
+
+    /// Install or stage a ready update according to its timing when the tray
+    /// helper quits (after the core processor has stopped).
+    fn schedule_exit_update(&mut self) {
+        if !self.flags.update_installed
+            || !update::has_newer_staged_update(&self.profile_path)
+        {
+            return;
+        }
+        let cfg = config::Config::load(&config::settings_path(&self.profile_path))
+            .unwrap_or_default();
+        let restart = match update::UpdateMode::from_config(&cfg) {
+            update::UpdateMode::Immediate | update::UpdateMode::Background => true,
+            update::UpdateMode::OnExit => false,
+            update::UpdateMode::NextLaunch => return,
+        };
+        if let Err(e) = update::apply_pending_after_exit(&self.profile_path, restart) {
+            eprintln!(
+                "[Microphone Utilities] tray helper could not schedule staged update: {:#}",
+                e
+            );
+        }
     }
 }
 
@@ -1334,14 +1360,18 @@ pub fn run_tray_helper(
         &quit_item,
     ])?;
 
+    let initial_icon_hex = config::Config::load(&config::settings_path(&profile_path))
+        .map(|c| config_icon_hex(&c))
+        .unwrap_or_else(|_| crate::app_icon::MONOCHROME_HEX.to_string());
     let tray_icon = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip("Microphone Utilities")
-        .with_icon(make_icon()?)
+        .with_icon(make_icon(&initial_icon_hex)?)
         .build()?;
 
     let mut app = TrayHelperApp {
         profile_path,
+        icon_hex: initial_icon_hex,
         lang,
         open_item,
         quit_item,

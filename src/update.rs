@@ -191,7 +191,11 @@ fn effective_status(profile_path: &Path) -> UpdateStatus {
     if local.state.is_empty() || (local.state == "idle" && local.last_checked.is_none()) {
         if let Some(saved) = load_persisted_status(profile_path) {
             if !saved.state.is_empty() {
-                return saved;
+                let stale_install =
+                    saved.state == "installing" && staged_update(profile_path).is_none();
+                if !stale_install {
+                    return saved;
+                }
             }
         }
     }
@@ -210,6 +214,16 @@ pub struct StagedUpdate {
     pub exe: String,
     pub sha256: String,
     pub downloaded_at: u64,
+    /// Staged payload: "exe" (portable executable swap) or "msi" (Windows
+    /// Installer package that updates the installed app and its ARP version).
+    #[serde(default)]
+    pub kind: String,
+}
+
+impl StagedUpdate {
+    pub fn is_msi(&self) -> bool {
+        self.kind.eq_ignore_ascii_case("msi")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,6 +274,16 @@ pub fn has_newer_staged_update(profile_path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// True when this executable runs from an installed folder (MSI or setup.exe),
+/// which has the `.mu-install` marker beside it. Installed copies update with
+/// the release MSI so Windows Installer updates the "Installed apps" version.
+pub fn is_installed_copy() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(".mu-install").is_file()))
+        .unwrap_or(false)
+}
+
 fn update_feature_installed(profile_path: &Path) -> bool {
     features::FeatureState::load_or_default(profile_path, features::now_unix())
         .map(|s| s.is_installed("auto-update"))
@@ -282,7 +306,8 @@ pub fn discard_pending(profile_path: &Path) {
             let path = entry.path();
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            let is_staged_exe = name.starts_with("microphone-utilities") && name.ends_with(".exe");
+            let is_staged_exe = name.starts_with("microphone-utilities")
+                && (name.ends_with(".exe") || name.ends_with(".msi"));
             let is_temp = name.starts_with("download-") || name.ends_with(".tmp");
             if path.is_dir() && is_temp {
                 let _ = std::fs::remove_dir_all(&path);
@@ -653,6 +678,18 @@ fn select_update_asset<'a>(assets: &'a [ReleaseAsset], tray: bool) -> Option<&'a
         .or_else(|| assets.iter().find(|a| lower(a).ends_with(".zip")))
 }
 
+fn select_msi_asset<'a>(assets: &'a [ReleaseAsset]) -> Option<&'a ReleaseAsset> {
+    let is_x64_msi = |a: &&ReleaseAsset| {
+        let name = a.name.to_ascii_lowercase();
+        name.contains("windows-x64") && name.ends_with(".msi")
+    };
+    let is_msi = |a: &&ReleaseAsset| a.name.to_ascii_lowercase().ends_with(".msi");
+    assets
+        .iter()
+        .find(is_x64_msi)
+        .or_else(|| assets.iter().find(is_msi))
+}
+
 fn sha256_for(sums_text: &str, file_name: &str) -> Option<String> {
     for line in sums_text.lines() {
         let mut parts = line.split_whitespace();
@@ -849,8 +886,9 @@ fn download_and_stage(
     profile_path: &Path,
     version: &str,
     tag: &str,
-    zip_name: &str,
-    zip_url: &str,
+    kind: &str,
+    asset_name: &str,
+    asset_url: &str,
     sums_name: &str,
     sums_url: &str,
 ) -> Result<StagedUpdate> {
@@ -877,14 +915,71 @@ fn download_and_stage(
     let _ = std::fs::remove_dir_all(&temp);
     std::fs::create_dir_all(&temp)?;
     let result = (|| -> Result<StagedUpdate> {
+        if kind == "msi" {
+            let msi_path = temp.join("update.msi");
+            download_file(asset_url, &msi_path)?;
+            let sums_path = temp.join("SHA256SUMS.txt");
+            download_file(sums_url, &sums_path)?;
+            let sums_text = std::fs::read_to_string(&sums_path)
+                .context("downloaded checksum file was not UTF-8")?;
+            let expected = sha256_for(&sums_text, asset_name)
+                .ok_or_else(|| anyhow!("SHA256SUMS.txt has no checksum for {}", asset_name))?;
+            let actual = powershell_sha256(&msi_path)?;
+            if !actual.eq_ignore_ascii_case(&expected) {
+                bail!(
+                    "downloaded update checksum mismatch (expected {}, got {})",
+                    expected,
+                    actual
+                );
+            }
+            if !update_feature_installed(profile_path) {
+                bail!("the auto-update feature was uninstalled during the download");
+            }
+            let msi_name = format!("microphone-utilities-v{}-{}.msi", safe_version, &actual[..12]);
+            let dest_msi = dir.join(&msi_name);
+            let tmp_msi = dir.join(format!("{}.tmp", msi_name));
+            let _ = std::fs::remove_file(&tmp_msi);
+            std::fs::rename(&msi_path, &tmp_msi)
+                .with_context(|| format!("failed to stage {}", dest_msi.display()))?;
+            let _ = std::fs::remove_file(&dest_msi);
+            if let Err(e) = std::fs::rename(&tmp_msi, &dest_msi) {
+                let _ = std::fs::remove_file(&tmp_msi);
+                return Err(e).with_context(|| format!("failed to stage {}", dest_msi.display()));
+            }
+            let staged = StagedUpdate {
+                version: version.to_string(),
+                tag: tag.to_string(),
+                exe: msi_name.clone(),
+                sha256: actual,
+                downloaded_at: features::now_unix(),
+                kind: "msi".to_string(),
+            };
+            let text = toml::to_string_pretty(&staged).context("failed to serialize pending update")?;
+            if let Err(e) = config::write_atomic(&pending_path(profile_path), &text) {
+                let _ = std::fs::remove_file(&dest_msi);
+                return Err(e);
+            }
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    let staged_file = name.starts_with("microphone-utilities")
+                        && (name.ends_with(".exe") || name.ends_with(".msi"));
+                    if staged_file && name != msi_name {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
+            return Ok(staged);
+        }
         let zip_path = temp.join("update.zip");
-        download_file(zip_url, &zip_path)?;
+        download_file(asset_url, &zip_path)?;
         let sums_path = temp.join("SHA256SUMS.txt");
         download_file(sums_url, &sums_path)?;
         let sums_text = std::fs::read_to_string(&sums_path)
             .context("downloaded checksum file was not UTF-8")?;
-        let expected = sha256_for(&sums_text, zip_name)
-            .ok_or_else(|| anyhow!("SHA256SUMS.txt has no checksum for {}", zip_name))?;
+        let expected = sha256_for(&sums_text, asset_name)
+            .ok_or_else(|| anyhow!("SHA256SUMS.txt has no checksum for {}", asset_name))?;
         let actual = powershell_sha256(&zip_path)?;
         if !actual.eq_ignore_ascii_case(&expected) {
             bail!(
@@ -924,6 +1019,7 @@ fn download_and_stage(
             exe: exe_name.clone(),
             sha256: actual,
             downloaded_at: features::now_unix(),
+            kind: "exe".to_string(),
         };
         let text = toml::to_string_pretty(&staged).context("failed to serialize pending update")?;
         if let Err(e) = config::write_atomic(&pending_path(profile_path), &text) {
@@ -976,12 +1072,27 @@ fn run_check_inner(profile_path: &Path) -> Result<String> {
         return Ok(msg);
     }
 
-    let zip = select_update_asset(&release.assets, cfg!(feature = "tray")).ok_or_else(|| {
-        anyhow!(
-            "release v{} has no Windows update package (.zip)",
-            release.version
-        )
-    })?;
+    // Installed copies update with the release MSI so Windows Installer
+    // updates the app files and the "Installed apps" version. Portable copies
+    // keep the lightweight executable swap.
+    let wants_msi = is_installed_copy();
+    let msi = if wants_msi {
+        select_msi_asset(&release.assets)
+    } else {
+        None
+    };
+    let kind = if msi.is_some() { "msi" } else { "exe" };
+    let zip = match msi {
+        Some(asset) => asset,
+        None => {
+            select_update_asset(&release.assets, cfg!(feature = "tray")).ok_or_else(|| {
+                anyhow!(
+                    "release v{} has no Windows update package (.zip or .msi)",
+                    release.version
+                )
+            })?
+        }
+    };
     let sums = find_asset(&release.assets, "SHA256SUMS.txt").ok_or_else(|| {
         anyhow!(
             "release v{} is missing SHA256SUMS.txt; refusing to update without a checksum",
@@ -1006,6 +1117,7 @@ fn run_check_inner(profile_path: &Path) -> Result<String> {
         profile_path,
         &version,
         &tag,
+        kind,
         &zip_name,
         &zip_url,
         &sums_name,
@@ -1226,12 +1338,14 @@ fn restart_args() -> String {
 }
 
 #[cfg(any(windows, test))]
+#[allow(clippy::too_many_arguments)]
 fn build_swap_script(
     wait_pid: u32,
     source: &Path,
     sha256: &str,
     target: &Path,
     args: &str,
+    kind: &str,
     workdir: &Path,
     pending: &Path,
     script_path: &Path,
@@ -1242,7 +1356,8 @@ fn build_swap_script(
     s.push_str("$ErrorActionPreference = 'SilentlyContinue'\r\n");
     s.push_str(&format!("$waitPid = {}\r\n", wait_pid));
     s.push_str("for ($i = 0; $i -lt 900; $i++) { if (-not (Get-Process -Id $waitPid -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 100 }\r\n");
-    s.push_str("Start-Sleep -Milliseconds 250\r\n");
+    // Define the paths before the process-wait loop: the loop compares each
+    // running process path against $dst.
     s.push_str(&format!(
         "$src = {}\r\n",
         ps_quote(&source.to_string_lossy())
@@ -1251,6 +1366,17 @@ fn build_swap_script(
         "$dst = {}\r\n",
         ps_quote(&target.to_string_lossy())
     ));
+    // Wait for every Microphone Utilities process (GUI, tray helper, live
+    // processor) that runs this executable to exit so the executable and
+    // install folder are unlocked before the swap or the MSI install runs.
+    let proc_name = target
+        .file_stem()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "microphone-utilities".to_string());
+    s.push_str(&format!("$procName = {}\r\n", ps_quote(&proc_name)));
+    s.push_str("for ($i = 0; $i -lt 900; $i++) { $busy = $false; try { $procs = Get-Process -Name $procName -ErrorAction SilentlyContinue; if ($procs) { foreach ($p in $procs) { $path = $null; try { $path = $p.Path } catch { }; if (-not $path -or ($path -ieq $dst)) { $busy = $true } } } } catch { }; if (-not $busy) { break }; Start-Sleep -Milliseconds 100 }\r\n");
+    s.push_str("Start-Sleep -Milliseconds 250\r\n");
+    let install_dir = workdir.to_path_buf();
     let updates = pending
         .parent()
         .map(Path::to_path_buf)
@@ -1265,15 +1391,20 @@ fn build_swap_script(
         "$lock = {}\r\n",
         ps_quote(&lock.to_string_lossy())
     ));
+    s.push_str(&format!(
+        "$installDir = {}\r\n",
+        ps_quote(&install_dir.to_string_lossy())
+    ));
+    s.push_str(&format!("$kind = {}\r\n", ps_quote(kind)));
     s.push_str(&format!("$staged = {}\r\n", ps_quote(&source.to_string_lossy())));
-    s.push_str("if (-not (Test-Path -LiteralPath $src)) { Add-Content -LiteralPath $log -Value ((Get-Date).ToString('o') + ' update swap failed: staged executable is missing'); Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue; exit 0 }\r\n");
-    // Verify the staged executable again right before the swap. This catches
+    s.push_str("if (-not (Test-Path -LiteralPath $src)) { Add-Content -LiteralPath $log -Value ((Get-Date).ToString('o') + ' update failed: staged update file is missing'); Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue; exit 0 }\r\n");
+    // Verify the staged payload again right before installing. This catches
     // local tampering or bit rot that happened after the download check.
     s.push_str(&format!("$expected = {}\r\n", ps_quote(sha256)));
     s.push_str("$actual = ''\r\n");
     s.push_str("try { $actual = (Get-FileHash -LiteralPath $src -Algorithm SHA256 -ErrorAction Stop).Hash } catch { }\r\n");
     s.push_str("if (-not $actual -or $actual -ne $expected) {\r\n");
-    s.push_str("  Add-Content -LiteralPath $log -Value ((Get-Date).ToString('o') + ' update swap failed: staged executable checksum mismatch') -ErrorAction SilentlyContinue\r\n");
+    s.push_str("  Add-Content -LiteralPath $log -Value ((Get-Date).ToString('o') + ' update failed: staged update checksum mismatch') -ErrorAction SilentlyContinue\r\n");
     s.push_str("  Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue\r\n");
     s.push_str(&format!(
         "  Remove-Item -LiteralPath {} -Force -ErrorAction SilentlyContinue\r\n",
@@ -1284,36 +1415,86 @@ fn build_swap_script(
     s.push_str("}\r\n");
     s.push_str("$ok = $false\r\n");
     s.push_str("$lastError = ''\r\n");
-    s.push_str("for ($i = 0; $i -lt 120; $i++) { try { Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop; $ok = $true; break } catch { $lastError = $_.Exception.Message; Start-Sleep -Milliseconds 250 } }\r\n");
-    s.push_str("if ($ok) {\r\n");
-    s.push_str(&format!(
-        "  Remove-Item -LiteralPath {} -Force -ErrorAction SilentlyContinue\r\n",
-        ps_quote(&pending.to_string_lossy())
-    ));
-    if restart {
-        if args.trim().is_empty() {
-            s.push_str(&format!(
-                "  Start-Process -FilePath $dst -WorkingDirectory {}\r\n",
-                ps_quote(&workdir.to_string_lossy())
-            ));
-        } else {
-            s.push_str(&format!(
-                "  Start-Process -FilePath $dst -ArgumentList {} -WorkingDirectory {}\r\n",
-                ps_quote(args),
-                ps_quote(&workdir.to_string_lossy())
-            ));
+    let is_msi_build = kind.eq_ignore_ascii_case("msi");
+    if is_msi_build {
+        s.push_str("Add-Content -LiteralPath $log -Value ((Get-Date).ToString('o') + ' installing update with Windows Installer: ' + $src) -ErrorAction SilentlyContinue\r\n");
+        // Windows Installer shows its own passive progress popup, upgrades the
+        // installed app in place (same folder) and updates the Installed apps
+        // version. Exit codes 0, 3010 and 1641 all mean success.
+        s.push_str("try {\r\n");
+        s.push_str("  $argLine = '/i \"' + $src + '\" /passive /norestart INSTALLFOLDER=\"' + $installDir + '\"'\r\n");
+        s.push_str("  $p = Start-Process -FilePath 'msiexec.exe' -ArgumentList $argLine -Wait -PassThru -ErrorAction Stop\r\n");
+        s.push_str("  $code = $p.ExitCode\r\n");
+        s.push_str("  if ($code -eq 0 -or $code -eq 3010 -or $code -eq 1641) { $ok = $true } else { $lastError = 'msiexec exit code ' + $code }\r\n");
+        s.push_str("} catch { $lastError = $_.Exception.Message }\r\n");
+        s.push_str("if ($ok) {\r\n");
+        s.push_str(&format!(
+            "  Remove-Item -LiteralPath {} -Force -ErrorAction SilentlyContinue\r\n",
+            ps_quote(&pending.to_string_lossy())
+        ));
+        s.push_str("  Add-Content -LiteralPath $log -Value ((Get-Date).ToString('o') + ' update installed') -ErrorAction SilentlyContinue\r\n");
+        s.push_str("  Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue\r\n");
+        s.push_str("  Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue\r\n");
+        s.push_str(&format!(
+            "  Remove-Item -LiteralPath {} -Force -ErrorAction SilentlyContinue\r\n",
+            ps_quote(&script_path.to_string_lossy())
+        ));
+        if restart {
+            if args.trim().is_empty() {
+                s.push_str(&format!(
+                    "  Start-Process -FilePath $dst -WorkingDirectory {}\r\n",
+                    ps_quote(&workdir.to_string_lossy())
+                ));
+            } else {
+                s.push_str(&format!(
+                    "  Start-Process -FilePath $dst -ArgumentList {} -WorkingDirectory {}\r\n",
+                    ps_quote(args),
+                    ps_quote(&workdir.to_string_lossy())
+                ));
+            }
         }
+        s.push_str("} else {\r\n");
+        // Transient failures (another install in progress, locked folder) keep
+        // the staged MSI and pending.json so the next launch can retry.
+        s.push_str("  Add-Content -LiteralPath $log -Value ((Get-Date).ToString('o') + ' update install failed: ' + $lastError) -ErrorAction SilentlyContinue\r\n");
+        s.push_str("  Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue\r\n");
+        s.push_str(&format!(
+            "  Remove-Item -LiteralPath {} -Force -ErrorAction SilentlyContinue\r\n",
+            ps_quote(&script_path.to_string_lossy())
+        ));
+        s.push_str("}\r\n");
+    } else {
+        s.push_str("for ($i = 0; $i -lt 120; $i++) { try { Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop; $ok = $true; break } catch { $lastError = $_.Exception.Message; Start-Sleep -Milliseconds 250 } }\r\n");
+        s.push_str("if ($ok) {\r\n");
+        s.push_str(&format!(
+            "  Remove-Item -LiteralPath {} -Force -ErrorAction SilentlyContinue\r\n",
+            ps_quote(&pending.to_string_lossy())
+        ));
+        if restart {
+            if args.trim().is_empty() {
+                s.push_str(&format!(
+                    "  Start-Process -FilePath $dst -WorkingDirectory {}\r\n",
+                    ps_quote(&workdir.to_string_lossy())
+                ));
+            } else {
+                s.push_str(&format!(
+                    "  Start-Process -FilePath $dst -ArgumentList {} -WorkingDirectory {}\r\n",
+                    ps_quote(args),
+                    ps_quote(&workdir.to_string_lossy())
+                ));
+            }
+        }
+        s.push_str("  Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue\r\n");
+        s.push_str("  Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue\r\n");
+        s.push_str(&format!(
+            "  Remove-Item -LiteralPath {} -Force -ErrorAction SilentlyContinue\r\n",
+            ps_quote(&script_path.to_string_lossy())
+        ));
+        s.push_str("} else {\r\n");
+        s.push_str("  Add-Content -LiteralPath $log -Value ((Get-Date).ToString('o') + ' update swap failed: could not replace ' + $dst + ': ' + $lastError) -ErrorAction SilentlyContinue\r\n");
+        s.push_str("  Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue\r\n");
+        s.push_str("}\r\n");
     }
-    s.push_str("  Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue\r\n");
-    s.push_str("  Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue\r\n");
-    s.push_str(&format!(
-        "  Remove-Item -LiteralPath {} -Force -ErrorAction SilentlyContinue\r\n",
-        ps_quote(&script_path.to_string_lossy())
-    ));
-    s.push_str("} else {\r\n");
-    s.push_str("  Add-Content -LiteralPath $log -Value ((Get-Date).ToString('o') + ' update swap failed: could not replace ' + $dst + ': ' + $lastError) -ErrorAction SilentlyContinue\r\n");
-    s.push_str("  Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue\r\n");
-    s.push_str("}\r\n");
     s
 }
 
@@ -1336,6 +1517,7 @@ fn spawn_swap_script(
     sha256: &str,
     target: &Path,
     args: &str,
+    kind: &str,
     restart: bool,
 ) -> Result<()> {
     let dir = updates_dir(profile_path);
@@ -1353,6 +1535,7 @@ fn spawn_swap_script(
         sha256,
         target,
         args,
+        kind,
         &workdir,
         &pending,
         &script_path,
@@ -1418,7 +1601,23 @@ pub fn apply_pending_after_exit(profile_path: &Path, restart: bool) -> Result<bo
             let source = updates_dir(profile_path).join(&staged.exe);
             let target = std::env::current_exe().context("failed to locate the current executable")?;
             let args = restart_args();
-            spawn_swap_script(profile_path, &source, &staged.sha256, &target, &args, restart)?;
+            let kind = if staged.is_msi() { "msi" } else { "exe" };
+            spawn_swap_script(
+                profile_path,
+                &source,
+                &staged.sha256,
+                &target,
+                &args,
+                kind,
+                restart,
+            )?;
+            set_status(
+                "installing",
+                format!("Installing update v{}...", staged.version),
+                Some(staged.version.clone()),
+                None,
+            );
+            save_current_status(profile_path);
             Ok(true)
         })();
         match schedule {
@@ -1841,6 +2040,7 @@ mod tests {
             exe: "microphone-utilities.exe".to_string(),
             sha256: "0".repeat(64),
             downloaded_at: 1,
+            kind: "exe".to_string(),
         };
         std::fs::write(pending_path(&profile), toml::to_string_pretty(&staged).unwrap()).unwrap();
         assert!(staged_update(&profile).is_none());
@@ -1856,6 +2056,7 @@ mod tests {
             &test_hash,
             &dir.join("app.exe"),
             "--mode tray",
+            "exe",
             &dir,
             &pending_path(&profile),
             &updates.join("apply-update.ps1"),
@@ -1871,6 +2072,7 @@ mod tests {
             &test_hash,
             &dir.join("app.exe"),
             "--mode tray",
+            "exe",
             &dir,
             &pending_path(&profile),
             &updates.join("apply-update.ps1"),
@@ -1887,6 +2089,7 @@ mod tests {
             &test_hash,
             &dir.join("app.exe"),
             "",
+            "exe",
             &dir,
             &pending_path(&profile),
             &updates.join("apply-update.ps1"),
@@ -1900,6 +2103,129 @@ mod tests {
         std::fs::write(updates.join("microphone-utilities-v9.9.9-abcdef.exe"), b"MZ").unwrap();
         discard_pending(&profile);
         assert!(!updates.join("microphone-utilities-v9.9.9-abcdef.exe").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn msi_script_installs_with_windows_installer_and_popup() {
+        let dir = std::env::temp_dir().join(format!("mu_msi_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let updates = dir.join("updates");
+        std::fs::create_dir_all(&updates).unwrap();
+        let profile = dir.join("profile.toml");
+        let hash = "a".repeat(64);
+        let script = build_swap_script(
+            42,
+            &updates.join("microphone-utilities-v1.2.3-abc.msi"),
+            &hash,
+            &dir.join("microphone-utilities.exe"),
+            "",
+            "msi",
+            &dir,
+            &pending_path(&profile),
+            &updates.join("apply-update.ps1"),
+            true,
+        );
+        assert!(script.contains("$kind = 'msi'"));
+        let dst_pos = script.find("$dst = ").expect("script defines $dst");
+        let wait_pos = script
+            .find("Get-Process -Name $procName")
+            .expect("script waits for app processes");
+        let msi_pos = script.find("msiexec.exe").expect("script runs msiexec");
+        assert!(
+            dst_pos < wait_pos,
+            "$dst must be assigned before the process-wait loop"
+        );
+        assert!(wait_pos < msi_pos, "wait for processes before msiexec");
+        // A failed MSI install must not delete the staged payload or pending file.
+        let fail_branch = script
+            .split("update install failed")
+            .nth(1)
+            .expect("failure branch exists");
+        let fail_tail = fail_branch.split("} else {").next().unwrap_or(fail_branch);
+        assert!(!fail_tail.contains("pending.json"));
+        assert!(!fail_tail.contains("Remove-Item -LiteralPath $src"));
+        assert!(script.contains("msiexec.exe"));
+        assert!(script.contains("/passive"));
+        assert!(script.contains("/norestart"));
+        assert!(script.contains("INSTALLFOLDER="));
+        assert!(script.contains("Get-Process -Name $procName"));
+        assert!(script.contains("update install failed"));
+        // MSI success removes the staged MSI and restarts the installed app.
+        assert!(script.contains("Start-Process -FilePath $dst -WorkingDirectory"));
+        // Portable scripts must not run msiexec.
+        let portable = build_swap_script(
+            42,
+            &updates.join("microphone-utilities.exe"),
+            &hash,
+            &dir.join("microphone-utilities.exe"),
+            "",
+            "exe",
+            &dir,
+            &pending_path(&profile),
+            &updates.join("apply-update.ps1"),
+            false,
+        );
+        assert!(!portable.contains("msiexec.exe"));
+        assert!(portable.contains("Copy-Item -LiteralPath $src -Destination $dst"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn selects_windows_x64_msi_asset() {
+        let assets = vec![
+            ReleaseAsset {
+                name: "microphone-utilities-v1.2.3-windows-arm64.msi".into(),
+                url: "https://example.com/arm.msi".into(),
+            },
+            ReleaseAsset {
+                name: "microphone-utilities-v1.2.3-windows-x64.msi".into(),
+                url: "https://example.com/x64.msi".into(),
+            },
+        ];
+        assert_eq!(
+            select_msi_asset(&assets).unwrap().name,
+            "microphone-utilities-v1.2.3-windows-x64.msi"
+        );
+        assert!(select_msi_asset(&[ReleaseAsset {
+            name: "microphone-utilities-v1.2.3-windows-x64-tray.zip".into(),
+            url: "https://example.com/x.zip".into(),
+        }])
+        .is_none());
+    }
+
+    #[test]
+    fn msi_staged_kind_round_trips_and_discards() {
+        let dir = std::env::temp_dir().join(format!("mu_msi_stage_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let profile = dir.join("profile.toml");
+        let updates = updates_dir(&profile);
+        std::fs::create_dir_all(&updates).unwrap();
+        let name = "microphone-utilities-v1.2.3-abc.msi";
+        std::fs::write(updates.join(name), b"MSI").unwrap();
+        let staged = StagedUpdate {
+            version: "1.2.3".to_string(),
+            tag: "v1.2.3".to_string(),
+            exe: name.to_string(),
+            sha256: "a".repeat(64),
+            downloaded_at: 1,
+            kind: "msi".to_string(),
+        };
+        std::fs::write(pending_path(&profile), toml::to_string_pretty(&staged).unwrap()).unwrap();
+        let read = staged_update(&profile).unwrap();
+        assert!(read.is_msi());
+        assert!(staged_update(&profile).is_some());
+        discard_pending(&profile);
+        assert!(staged_update(&profile).is_none());
+        assert!(!updates.join(name).exists());
+        // Older staged metadata without a kind field defaults to the exe swap.
+        let legacy = StagedUpdate {
+            kind: String::new(),
+            ..staged
+        };
+        assert!(!legacy.is_msi());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -12,6 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod aec;
+mod app_icon;
 mod audio;
 mod autostart;
 mod bench;
@@ -606,6 +607,9 @@ pub struct SharedState {
     pub debug: parking_lot::Mutex<Option<Arc<diagnostics::DebugRecorder>>>,
     /// Last measured AEC echo-return-loss-enhancement in dB, stored as f32 bits.
     pub aec_erle_db: AtomicU32,
+    /// Latest listening-test stream failure, consumed by the native GUI so a
+    /// failed audio start shows an error banner instead of failing silently.
+    pub monitor_error: parking_lot::Mutex<Option<String>>,
 }
 
 impl SharedState {
@@ -626,6 +630,7 @@ impl SharedState {
             loopback_started: AtomicBool::new(false),
             debug: parking_lot::Mutex::new(None),
             aec_erle_db: AtomicU32::new(0),
+            monitor_error: parking_lot::Mutex::new(None),
         })
     }
 }
