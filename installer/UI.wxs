@@ -64,8 +64,8 @@
       <!-- Interactive startup: show WelcomeDlg for fresh installs and patches,
            and MaintenanceWelcomeDlg for maintenance/repair of an installed product. -->
       <InstallUISequence>
-        <Show Dialog="WelcomeDlg" Before="ProgressDlg" Overridable="yes">NOT Installed OR PATCH</Show>
-        <Show Dialog="MaintenanceWelcomeDlg" Before="ProgressDlg" Overridable="yes">Installed AND NOT PATCH</Show>
+        <Show Dialog="WelcomeDlg" Before="ProgressDlg" Overridable="yes" Condition="NOT Installed OR PATCH" />
+        <Show Dialog="MaintenanceWelcomeDlg" Before="ProgressDlg" Overridable="yes" Condition="Installed AND NOT PATCH" />
       </InstallUISequence>
 
       <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
