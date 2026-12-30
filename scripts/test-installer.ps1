@@ -128,15 +128,6 @@ Write-Output "Checking MSI tables in $Msi"
 $installer = New-Object -ComObject WindowsInstaller.Installer
 $db = $installer.GetType().InvokeMember("OpenDatabase", [System.Reflection.BindingFlags]::InvokeMethod, $null, $installer, @($Msi, 0))
 
-$productRows = @(Get-MsiRows $db "SELECT ``Value`` FROM ``Property`` WHERE ``Property`` = 'ProductCode'")
-if ($productRows.Count -ne 1 -or [string]::IsNullOrWhiteSpace($productRows[0])) {
-    throw "Could not read ProductCode from the MSI Property table"
-}
-$script:ProductCode = ($productRows[0] -split "`t")[0].Trim()
-if ($script:ProductCode -notmatch '^\{[0-9A-Fa-f-]{36}\}$') {
-    throw "Unexpected MSI ProductCode: $($script:ProductCode)"
-}
-
 $allDialogs = Get-MsiRows $db "SELECT ``Dialog`` FROM ``Dialog``"
 if ($allDialogs -notcontains "MuInstallDirDlg") {
     $dialogSample = ($allDialogs | Select-Object -First 25) -join ", "
@@ -182,6 +173,13 @@ if ($propMap["DESKTOP_SHORTCUT"] -ne "0") { throw "Unexpected DESKTOP_SHORTCUT d
 if ($propMap.ContainsKey("ALLUSERS") -and $propMap["ALLUSERS"] -eq "1") { throw "MSI is per-machine (ALLUSERS=1)" }
 if ($propMap["ProductVersion"] -ne $Version) { throw "Unexpected ProductVersion: $($propMap['ProductVersion'])" }
 if ($propMap["ProductName"] -ne "Microphone Utilities") { throw "Unexpected ProductName: $($propMap['ProductName'])" }
+$script:ProductCode = ([string]$propMap["ProductCode"]).Trim()
+if ([string]::IsNullOrWhiteSpace($script:ProductCode)) {
+    throw "Could not read ProductCode from the MSI Property table"
+}
+if ($script:ProductCode -notmatch '^\{[0-9A-Fa-f-]{36}\}$') {
+    throw "Unexpected MSI ProductCode: $($script:ProductCode)"
+}
 
 $shortcuts = Get-MsiRows $db "SELECT ``Shortcut``, ``Directory_``, ``Name``, ``Target`` FROM ``Shortcut``"
 function Get-ShortcutLongName {
