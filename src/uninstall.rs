@@ -130,10 +130,20 @@ fn remove_uninstall_key() {
 }
 
 #[cfg(windows)]
-fn remove_shortcuts() {
-    let script = "$ErrorActionPreference='SilentlyContinue'; \
-        Remove-Item -LiteralPath (Join-Path ([Environment]::GetFolderPath('Programs')) 'Microphone Utilities.lnk') -Force -ErrorAction SilentlyContinue; \
-        Remove-Item -LiteralPath (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Microphone Utilities.lnk') -Force -ErrorAction SilentlyContinue";
+fn remove_shortcuts(exe: &Path) {
+    // Only remove shortcuts that point at this installation's executable, so
+    // an unrelated shortcut (for example from an MSI install in another folder)
+    // is never touched.
+    let exe_s = exe.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "$ErrorActionPreference='SilentlyContinue'; $ws = New-Object -ComObject WScript.Shell; \
+        foreach ($f in @((Join-Path ([Environment]::GetFolderPath('Programs')) 'Microphone Utilities.lnk'), (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Microphone Utilities.lnk'))) {{ \
+          if (Test-Path -LiteralPath $f) {{ \
+            $s = $ws.CreateShortcut($f); \
+            if ($s.TargetPath -ieq '{exe_s}') {{ Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }} \
+          }} \
+        }}"
+    );
     let _ = hidden_command(
         "powershell",
         &[
@@ -142,7 +152,7 @@ fn remove_shortcuts() {
             "-ExecutionPolicy".to_string(),
             "Bypass".to_string(),
             "-Command".to_string(),
-            script.to_string(),
+            script,
         ],
     )
     .output();
@@ -263,7 +273,7 @@ pub fn run(profile_path: &Path, mode: RemoveMode) -> Result<()> {
             }
             if guard.is_none() {
                 return Err(anyhow!(
-                    "Microphone Utilities is still running; uninstall was aborted. Stop the processor and try again."
+                    "Microphone Utilities is still running; uninstall was aborted. Close the app window and tray icon, stop the processor, and try again."
                 ));
             }
             let out = hidden_command(
@@ -278,7 +288,7 @@ pub fn run(profile_path: &Path, mode: RemoveMode) -> Result<()> {
             .output()
             .map_err(|e| anyhow!("failed to run msiexec: {e}"))?;
             drop(guard);
-            if !out.status.success() {
+            if !out.status.success() && out.status.code() != Some(3010) {
                 return Err(anyhow!(
                     "Windows Installer uninstall failed with {}. Finish the uninstall from Settings > Apps > Installed apps.",
                     out.status
@@ -325,7 +335,7 @@ pub fn run(profile_path: &Path, mode: RemoveMode) -> Result<()> {
         }
         if guard.is_none() {
             return Err(anyhow!(
-                "Microphone Utilities is still running; uninstall was aborted. Stop the processor and try again."
+                "Microphone Utilities is still running; uninstall was aborted. Close the app window and tray icon, stop the processor, and try again."
             ));
         }
 
@@ -333,7 +343,7 @@ pub fn run(profile_path: &Path, mode: RemoveMode) -> Result<()> {
         // Start Menu/Desktop shortcuts, and any staged update files.
         let _ = crate::autostart::uninstall_silent();
         remove_uninstall_key();
-        remove_shortcuts();
+        remove_shortcuts(&exe);
         crate::update::discard_pending(profile_path);
 
         if remove_files {
@@ -397,7 +407,7 @@ mod tests {
         // An unrelated uninstall.cmd in a portable folder is not an install marker.
         std::fs::write(dir.join("uninstall.cmd"), b"@echo off").unwrap();
         assert!(!is_installed_dir(&dir));
-        std::fs::write(dir.join(INSTALL_MARKER), b"1.0.2\n").unwrap();
+        std::fs::write(dir.join(INSTALL_MARKER), b"9.9.9\n").unwrap();
         assert!(is_installed_dir(&dir));
         let _ = std::fs::remove_dir_all(&dir);
 

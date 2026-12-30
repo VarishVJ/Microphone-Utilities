@@ -1,6 +1,6 @@
-# Known limitations (v1.0.2)
+# Known limitations (v1.0.3)
 
-v1.0.2 polishes the feature-complete v1.0.0 release; "complete" does not mean every
+v1.0.3 polishes and fixes the feature-complete v1.0.0 release; "complete" does not mean every
 part is equally validated on every platform. This page states the exact
 support boundaries so expectations stay honest.
 
@@ -71,13 +71,15 @@ support boundaries so expectations stay honest.
   viewed on a Windows desktop in this environment.
 
 
-- The MSI and legacy setup share the same default install folder. MSI install
-  removes legacy setup uninstall files and registration; installing legacy setup
-  over an MSI copy is not supported and leaves the MSI registration in place.
+- The MSI and setup EXE share the same default install folder. MSI install
+  removes legacy setup uninstall files and registration. Setup install detects a
+  folder installed by the MSI (`.mu-install` marker `msi`) and refuses it; setup
+  upgrades reuse an existing setup install folder, and MSI must be uninstalled
+  from Settings > Apps before installing setup there.
 
 ## Cross-platform support
 
-- Automated unit tests pass on Linux x64 (93 main + 6 setup stub in the release
+- Automated unit tests pass on Linux x64 (107 main + 9 setup stub in the release
   environment).
 - Windows builds are compile-checked with `--features tray --bins --tests` and
   built/tested by the Windows CI workflow.

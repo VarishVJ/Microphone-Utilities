@@ -405,6 +405,8 @@ body {
 .btn.secondary:hover { background: var(--hover); border-color: var(--accent); }
 .btn.small { height: 32px; padding: 0 13px; font-size: 13px; border-radius: 9px; font-weight: 600; }
 .btn:disabled, .btn.disabled { opacity: 0.42; cursor: default; pointer-events: none; box-shadow: none; }
+.range:disabled, .num-box:disabled { opacity: 0.45; cursor: default; }
+.check input:disabled { cursor: default; }
 
 .badge {
   display: inline-flex;
@@ -655,6 +657,7 @@ body {
 .radio-dot { width: 18px; height: 18px; border-radius: 50%; border: 1.5px solid var(--border-strong); flex: 0 0 18px; display: grid; place-items: center; }
 .choice-card.selected .radio-dot { border-color: var(--accent); }
 .choice-card.selected .radio-dot::after { content: ''; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
+.choice-card:disabled, .choice-card.disabled { opacity: 0.5; cursor: default; pointer-events: none; }
 .choice-title { font-size: 14px; font-weight: 700; line-height: 20px; }
 .choice-desc { margin-top: 2px; font-size: 13px; line-height: 18px; color: var(--muted); }
 

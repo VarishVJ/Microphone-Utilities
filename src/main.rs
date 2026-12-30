@@ -359,7 +359,7 @@ pub enum Command {
     },
     /// Show resolved settings (settings.toml + CLI overrides).
     Settings,
-    /// Send a live control command to a running instance over localhost IPC.
+    /// Send a live control command to a running instance over local IPC.
     Send {
         /// Command and arguments, e.g. "me", "not-me", "bypass", "gain 6", "status".
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
@@ -385,7 +385,7 @@ pub enum Command {
         #[arg(long, conflicts_with = "only")]
         ui: bool,
         /// Print the Feature Manager URL instead of opening the browser (with --ui).
-        #[arg(long)]
+        #[arg(long, requires = "ui")]
         no_open: bool,
     },
     /// Manage optional feature segments and unused-feature uninstall recommendations.
@@ -448,8 +448,10 @@ pub enum UpdateAction {
     /// Set when updates install: immediate, background, on-exit, or next-launch.
     Mode {
         /// Install timing.
-        #[arg(value_enum)]
-        mode: UpdateModeArg,
+        // Field name differs from the global `--mode` flag so clap arg ids
+        // do not collide (the positional is still `update mode <MODE>`).
+        #[arg(value_enum, value_name = "MODE")]
+        timing: UpdateModeArg,
     },
 }
 
@@ -646,7 +648,9 @@ fn resolve_config(cli: &Cli) -> Result<(PathBuf, PathBuf, Config)> {
     let mut cfg = Config::load(&settings_path)?;
     cfg.apply_cli(cli);
     if cli.save_settings {
-        cfg.save(&settings_path)?;
+        // Save under the shared settings lock and apply the CLI overrides to
+        // the latest file so concurrent processor/GUI edits are not lost.
+        cfg = Config::update_settings(&settings_path, |disk| disk.apply_cli(cli))?;
         println!("Saved settings to {}", settings_path.display());
     }
     Ok((profile_path, settings_path, cfg))
@@ -974,9 +978,13 @@ fn main() -> Result<()> {
                     let _instance = acquire_profile_writer()?;
                     let saved = profiles::save_named(&profile_path, &clean)?;
                     let settings_path = config::settings_path(&profile_path);
-                    if let Ok(mut cfg) = Config::load(&settings_path) {
+                    if let Err(e) = Config::update_settings(&settings_path, |cfg| {
                         cfg.profile_name = saved.name.clone();
-                        let _ = cfg.save(&settings_path);
+                    }) {
+                        eprintln!(
+                            "[Microphone Utilities] warning: saved profile '{}' but could not update settings.toml: {:#}",
+                            saved.name, e
+                        );
                     }
                     println!(
                         "Saved active profile as '{}' ({} me frames, {} not-me frames)",
@@ -1004,9 +1012,13 @@ fn main() -> Result<()> {
                     let _instance = acquire_profile_writer()?;
                     let profile = profiles::use_named(&profile_path, &clean)?;
                     let settings_path = config::settings_path(&profile_path);
-                    if let Ok(mut cfg) = Config::load(&settings_path) {
+                    if let Err(e) = Config::update_settings(&settings_path, |cfg| {
                         cfg.profile_name = clean.clone();
-                        let _ = cfg.save(&settings_path);
+                    }) {
+                        eprintln!(
+                            "[Microphone Utilities] warning: activated profile '{}' but could not update settings.toml: {:#}",
+                            clean, e
+                        );
                     }
                     features::mark_features_used(&profile_path, &["voice-isolation"], now)?;
                     println!(
@@ -1036,8 +1048,28 @@ fn main() -> Result<()> {
                 }
             }
             ProfileAction::Remove { name } => {
-                profiles::remove_named(&profile_path, &name)?;
-                println!("Removed named profile '{}'", name);
+                let clean = profiles::validate_name(&name)?;
+                profiles::remove_named(&profile_path, &clean)?;
+                let settings_path = config::settings_path(&profile_path);
+                if let Ok(cfg) = Config::load(&settings_path) {
+                    if cfg.profile_name.eq_ignore_ascii_case(&clean) {
+                        if let Err(e) = Config::update_settings(&settings_path, |cfg| {
+                            cfg.profile_name = "default".to_string();
+                        }) {
+                            eprintln!(
+                                "[Microphone Utilities] removed profile '{}' but could not reset the active profile name: {:#}",
+                                clean, e
+                            );
+                        } else {
+                            println!(
+                                "Removed named profile '{}' (the active profile data is still loaded as the default profile)",
+                                clean
+                            );
+                        }
+                        return Ok(());
+                    }
+                }
+                println!("Removed named profile '{}'", clean);
             }
         },
         Command::Bench { dir, json, seconds } => {
@@ -1209,18 +1241,12 @@ fn main() -> Result<()> {
                 UpdateAction::Status => {
                     print!("{}", update::format_status(&profile_path));
                 }
-                UpdateAction::Mode { mode } => {
+                UpdateAction::Mode { timing } => {
                     let settings = config::settings_path(&profile_path);
-                    let _lock = crate::instance::lock_wait(
-                        "Local\\Microphone Utilities settings",
-                        2000,
-                    )
-                    .ok()
-                    .flatten();
-                    let mut cfg = Config::load(&settings)?;
-                    cfg.update_mode = mode.as_str().to_string();
-                    cfg.save(&settings)?;
-                    println!("Update install timing set to '{}'.", mode.as_str());
+                    Config::update_settings(&settings, |cfg| {
+                        cfg.update_mode = timing.as_str().to_string();
+                    })?;
+                    println!("Update install timing set to '{}'.", timing.as_str());
                 }
             }
             features::mark_features_used(&profile_path, &["auto-update"], now)?;
@@ -1317,25 +1343,31 @@ fn run_feature_ui(profile_path: PathBuf, mode: &'static str, no_open: bool) -> R
         println!("Could not launch a browser automatically; open the URL above. Press Ctrl+C to stop.");
     }
     let settings_path = config::settings_path(&profile_path);
-    let update_feature = FeatureState::load_or_default(&profile_path, features::now_unix())
+    let mut update_feature = FeatureState::load_or_default(&profile_path, features::now_unix())
         .map(|s| s.is_installed("auto-update"))
         .unwrap_or(false);
     let mut poll = 0u32;
     while !stop.load(Ordering::SeqCst) {
         thread::sleep(Duration::from_millis(100));
         poll += 1;
-        // The standalone manager has no control loop; honor immediate timing
-        // while it is open by scheduling a swap as soon as an update is staged.
-        if poll % 10 == 0 && update_feature && update::has_newer_staged_update(&profile_path) {
-            let cfg = Config::load(&settings_path).unwrap_or_default();
-            if update::UpdateMode::from_config(&cfg) == update::UpdateMode::Immediate {
-                match update::apply_pending_after_exit(&profile_path, true) {
-                    Ok(true) => {
-                        println!("Installing update v{} and restarting Microphone Utilities...", update::staged_update(&profile_path).map(|s| s.version).unwrap_or_default());
-                        break;
+        // The standalone manager has no control loop; refresh feature state
+        // while it is open and honor immediate timing as soon as a newer update
+        // is staged.
+        if poll % 10 == 0 {
+            update_feature = FeatureState::load_or_default(&profile_path, features::now_unix())
+                .map(|s| s.is_installed("auto-update"))
+                .unwrap_or(false);
+            if update_feature && update::has_newer_staged_update(&profile_path) {
+                let cfg = Config::load(&settings_path).unwrap_or_default();
+                if update::UpdateMode::from_config(&cfg) == update::UpdateMode::Immediate {
+                    match update::apply_pending_after_exit(&profile_path, true) {
+                        Ok(true) => {
+                            println!("Installing update v{} and restarting Microphone Utilities...", update::staged_update(&profile_path).map(|s| s.version).unwrap_or_default());
+                            break;
+                        }
+                        Ok(false) => {}
+                        Err(e) => eprintln!("Could not schedule update install: {:#}", e),
                     }
-                    Ok(false) => {}
-                    Err(e) => eprintln!("Could not schedule update install: {:#}", e),
                 }
             }
         }
@@ -1536,7 +1568,7 @@ fn run_processor_with(
         })
         .context("failed to spawn audio thread")?;
 
-    // Start localhost IPC control server (`microphone-utilities send ...`) only
+    // Start local IPC control server (per-user pipe or localhost fallback) only
     // when the ipc-control feature is installed.
     let token_path = config::ipc_token_path(&profile_path);
     let ipc_handle = if feature_state.is_installed("ipc-control") {
@@ -1685,12 +1717,18 @@ fn run_processor_with(
     }
 
     // Install a staged update now when the selected timing asks for it at exit.
-    // Use the effective run config so a --update-mode override is honored.
+    // A --update-mode override wins; otherwise use the latest live config so
+    // settings hot-reloads (CLI mode change, Settings UI) are honored.
+    let exit_update_mode = if cli.update_mode.is_some() {
+        cfg.update_mode.clone()
+    } else {
+        processor.lock().config.update_mode.clone()
+    };
     apply_update_on_exit(
         &profile_path,
         &settings_path,
         feature_state.is_installed("auto-update"),
-        Some(cfg.update_mode.as_str()),
+        Some(exit_update_mode.as_str()),
     );
 
     eprintln!("[Microphone Utilities] Stopped.");
@@ -1704,7 +1742,7 @@ fn stop_processor_for_update(profile_path: &std::path::Path) -> Result<Option<in
     if !instance::exists(instance::INSTANCE_MUTEX_NAME) {
         return Ok(None);
     }
-    let _ = ipc::send_command(
+    let _ = ipc::request_command(
         &["quit".to_string()],
         &config::ipc_token_path(profile_path),
         None,
@@ -2303,16 +2341,56 @@ fn persist_live_change(
     last_settings: &mut String,
     mutate: impl FnOnce(&mut Config),
 ) {
-    match Config::load(settings_path) {
-        Ok(mut on_disk) => {
-            mutate(&mut on_disk);
-            match on_disk.save(settings_path) {
-                Ok(()) => {
-                    *last_settings = std::fs::read_to_string(settings_path).unwrap_or_default();
-                }
-                Err(e) => eprintln!("[Microphone Utilities] failed to save settings: {:#}", e),
-            }
+    match Config::update_settings(settings_path, mutate) {
+        Ok(_) => {
+            *last_settings = std::fs::read_to_string(settings_path).unwrap_or_default();
         }
-        Err(e) => eprintln!("[Microphone Utilities] not persisting live change: {:#}", e),
+        Err(e) => eprintln!("[Microphone Utilities] failed to save settings: {:#}", e),
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn update_mode_command_does_not_collide_with_global_mode_flag() {
+        let cli = Cli::try_parse_from(["microphone-utilities", "update", "mode", "immediate"])
+            .expect("update mode should parse");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Update {
+                action: Some(UpdateAction::Mode {
+                    timing: UpdateModeArg::Immediate
+                })
+            })
+        ));
+        assert_eq!(cli.mode, RunMode::Background);
+
+        let cli = Cli::try_parse_from([
+            "microphone-utilities",
+            "--mode",
+            "tray",
+            "update",
+            "mode",
+            "next-launch",
+        ])
+        .expect("global --mode with update mode should parse");
+        assert_eq!(cli.mode, RunMode::Tray);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Update {
+                action: Some(UpdateAction::Mode {
+                    timing: UpdateModeArg::NextLaunch
+                })
+            })
+        ));
+
+        assert!(Cli::try_parse_from(["microphone-utilities", "update", "mode", "bogus"]).is_err());
+        assert!(Cli::try_parse_from(["microphone-utilities", "install", "--no-open"]).is_err());
+        assert!(
+            Cli::try_parse_from(["microphone-utilities", "install", "--ui", "--no-open"]).is_ok()
+        );
     }
 }

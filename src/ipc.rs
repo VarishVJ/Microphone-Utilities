@@ -159,10 +159,9 @@ fn generate_token(token_path: &Path) -> Result<String> {
 }
 
 fn write_token_file(path: &Path, token: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, token).with_context(|| format!("failed to write IPC token {}", path.display()))?;
+    // Atomic replace so a crash can never leave a half-written token file.
+    crate::config::write_atomic(path, token)
+        .with_context(|| format!("failed to write IPC token {}", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -211,8 +210,9 @@ fn handle_lines(
         return vec!["auth failed".into()];
     }
     responses.push("ok".into());
-    let cmd = lines.get(1).map(|s| s.trim().to_lowercase()).unwrap_or_default();
-    if !cmd.is_empty() {
+    let cmd_raw = lines.get(1).map(|s| s.trim()).unwrap_or("");
+    let cmd = cmd_raw.to_ascii_lowercase();
+    if !cmd_raw.is_empty() {
         state.ipc_used.store(true, Ordering::SeqCst);
     }
     let response = if cmd == "status" || cmd == "stats" {
@@ -274,13 +274,13 @@ fn handle_lines(
         }
         names.sort();
         format!("profiles={}", names.join(","))
-    } else if let Some(msg) = parse_command(&cmd) {
+    } else if let Some(msg) = parse_command(cmd_raw) {
         match tx.send(msg) {
             Ok(_) => "ok".into(),
             Err(_) => "control channel closed".into(),
         }
     } else {
-        "unknown command (try: me, not-me, bypass, gain N, isolation N, auto-level on|off, presence on|off, presence-strength N, noise-reset, noise-status, profile NAME, profiles, status, quit)".into()
+        "unknown command (try: me, not-me, label me|not-me, bypass, gain N, isolation N, auto-level on|off, presence on|off, presence-strength N, noise-reset, noise-status, profile NAME, profile-save NAME, profiles, status, quit)".into()
     };
     responses.push(response);
     responses
@@ -331,6 +331,9 @@ pub fn request_command(args: &[String], token_path: &Path, token_override: Optio
         return Err(anyhow!(
             "usage: microphone-utilities send <me|not-me|bypass|gain N|isolation N|auto-level on|off|presence on|off|presence-strength N|noise-reset|noise-status|profile NAME|profile-save NAME|profiles|status|quit>"
         ));
+    }
+    if args.iter().any(|a| a.contains(['\r', '\n'])) {
+        return Err(anyhow!("IPC command arguments cannot contain newlines"));
     }
     let token = load_token(token_override, token_path)?;
     let command = args.join(" ");
@@ -473,39 +476,53 @@ pub fn parse_status_line(line: &str) -> Option<LiveStatus> {
 
 /// Parse a raw IPC line into a ControlMsg (used by the server and unit tests).
 pub fn parse_command(line: &str) -> Option<ControlMsg> {
-    let lowered = line.trim().to_lowercase();
-    let parts: Vec<&str> = lowered.split_whitespace().collect();
+    let parts: Vec<&str> = line.trim().split_whitespace().collect();
+    let head = parts.first()?.to_ascii_lowercase();
+    let second = parts.get(1).map(|v| v.to_ascii_lowercase());
     let parse_bool = |v: &str| match v {
         "on" | "true" | "1" => Some(true),
         "off" | "false" | "0" => Some(false),
         _ => None,
     };
     let parse_num = |v: &str| v.parse::<f32>().ok().filter(|x| x.is_finite());
-    match parts.as_slice() {
-        ["me"] | ["label", "me"] => Some(ControlMsg::LabelMe),
-        ["not-me"] | ["not_me"] | ["label", "not-me"] | ["label", "not_me"] => Some(ControlMsg::LabelNotMe),
-        ["bypass"] | ["toggle"] => Some(ControlMsg::ToggleBypass),
-        ["gain", v] => parse_num(v).map(ControlMsg::SetGainDb),
-        ["isolation", v] => parse_num(v).map(ControlMsg::SetIsolation),
-        ["auto-level", v] | ["auto_level", v] => parse_bool(v).map(ControlMsg::SetAutoLevel),
-        ["presence", v] => parse_bool(v).map(ControlMsg::SetPresence),
-        ["presence-strength", v] | ["presence_strength", v] => parse_num(v).map(ControlMsg::SetPresenceStrength),
-        ["noise-reset"] | ["noise_reset"] | ["reset-noise"] => Some(ControlMsg::ResetNoiseFloor),
-        ["profile", name] | ["use-profile", name] | ["switch-profile", name] => {
-            if crate::profiles::validate_name(name).is_ok() {
-                Some(ControlMsg::SwitchProfile(name.to_string()))
+    match (head.as_str(), parts.len()) {
+        ("me", 1) => Some(ControlMsg::LabelMe),
+        ("not-me", 1) | ("not_me", 1) => Some(ControlMsg::LabelNotMe),
+        ("label", 2) => match second.as_deref() {
+            Some("me") => Some(ControlMsg::LabelMe),
+            Some("not-me") | Some("not_me") => Some(ControlMsg::LabelNotMe),
+            _ => None,
+        },
+        ("bypass", 1) | ("toggle", 1) => Some(ControlMsg::ToggleBypass),
+        ("gain", 2) => parse_num(parts[1]).map(ControlMsg::SetGainDb),
+        ("isolation", 2) => parse_num(parts[1]).map(ControlMsg::SetIsolation),
+        ("auto-level", 2) | ("auto_level", 2) => {
+            parse_bool(&parts[1].to_ascii_lowercase()).map(ControlMsg::SetAutoLevel)
+        }
+        ("presence", 2) => {
+            parse_bool(&parts[1].to_ascii_lowercase()).map(ControlMsg::SetPresence)
+        }
+        ("presence-strength", 2) | ("presence_strength", 2) => {
+            parse_num(parts[1]).map(ControlMsg::SetPresenceStrength)
+        }
+        ("noise-reset", 1) | ("noise_reset", 1) | ("reset-noise", 1) => {
+            Some(ControlMsg::ResetNoiseFloor)
+        }
+        ("profile", 2) | ("use-profile", 2) | ("switch-profile", 2) => {
+            if crate::profiles::validate_name(parts[1]).is_ok() {
+                Some(ControlMsg::SwitchProfile(parts[1].to_string()))
             } else {
                 None
             }
         }
-        ["profile-save", name] | ["save-profile", name] => {
-            if crate::profiles::validate_name(name).is_ok() {
-                Some(ControlMsg::SaveProfile(name.to_string()))
+        ("profile-save", 2) | ("save-profile", 2) => {
+            if crate::profiles::validate_name(parts[1]).is_ok() {
+                Some(ControlMsg::SaveProfile(parts[1].to_string()))
             } else {
                 None
             }
         }
-        ["quit"] | ["stop"] => Some(ControlMsg::Quit),
+        ("quit", 1) | ("stop", 1) => Some(ControlMsg::Quit),
         _ => None,
     }
 }
@@ -866,6 +883,9 @@ mod tests {
         assert!(matches!(parse_command("presence-strength 0.4"), Some(ControlMsg::SetPresenceStrength(v)) if v == 0.4));
         assert!(matches!(parse_command("noise-reset"), Some(ControlMsg::ResetNoiseFloor)));
         assert!(matches!(parse_command("profile office"), Some(ControlMsg::SwitchProfile(name)) if name == "office"));
+        assert!(matches!(parse_command("PROFILE Office"), Some(ControlMsg::SwitchProfile(name)) if name == "Office"));
+        assert!(matches!(parse_command("profile-save Desk-2"), Some(ControlMsg::SaveProfile(name)) if name == "Desk-2"));
+        assert!(matches!(parse_command("LABEL NOT-ME"), Some(ControlMsg::LabelNotMe)));
         assert!(matches!(parse_command("profile-save desk"), Some(ControlMsg::SaveProfile(name)) if name == "desk"));
         assert_eq!(parse_command("profile ../bad"), None);
         assert_eq!(parse_command("profile-save ../bad"), None);

@@ -9,8 +9,13 @@ fn main() {
     if target_os == "windows" && host.contains("windows") {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/icon.ico");
+        let version = env!("CARGO_PKG_VERSION");
         res.set("ProductName", "Microphone Utilities");
         res.set("FileDescription", "Microphone Utilities");
+        res.set("CompanyName", "VarishVJ");
+        res.set("LegalCopyright", "Copyright (C) 2026 VarishVJ");
+        res.set("FileVersion", version);
+        res.set("ProductVersion", version);
         res.compile().expect("failed to compile Windows icon resource");
     }
 }

@@ -164,6 +164,9 @@ pub struct CaptureBuffer {
     pub samples: Vec<f32>,
     partial_sum: f32,
     partial_ch: usize,
+    /// Preallocated frame bound; callbacks drop excess frames instead of
+    /// growing the Vec on the real-time thread.
+    max_samples: usize,
 }
 
 impl std::ops::Deref for CaptureBuffer {
@@ -189,11 +192,18 @@ pub fn open_capture(input: Option<&str>, capacity_frames: usize) -> Result<(cpal
     let cfg = sup.config();
     let sample_rate = cfg.sample_rate.0;
     let channels = cfg.channels as usize;
+    // Callers size capture buffers for 48 kHz; scale for the actual device
+    // rate so higher-rate devices never trigger a callback allocation.
+    let max_samples = ((capacity_frames as u64)
+        .saturating_mul(sample_rate as u64)
+        / 48_000)
+        .max(1) as usize;
 
     let captured = Arc::new(Mutex::new(CaptureBuffer {
-        samples: Vec::with_capacity(capacity_frames),
+        samples: Vec::with_capacity(max_samples),
         partial_sum: 0.0,
         partial_ch: 0,
+        max_samples,
     }));
     let captured_cb = captured.clone();
     let err_fn = |e| eprintln!("[Microphone Utilities] input stream error: {}", e);
@@ -301,18 +311,30 @@ pub fn enroll(input: Option<&str>, profile: &mut VoiceProfile, seconds: u32, sam
 fn push_capture<I: Iterator<Item = f32>>(samples: I, channels: usize, out: &Arc<Mutex<CaptureBuffer>>) {
     let ch = channels.max(1);
     let mut g = out.lock();
+    let max = g.max_samples;
     if ch == 1 {
-        g.samples.extend(samples);
+        for s in samples {
+            if g.samples.len() >= max {
+                break;
+            }
+            g.samples.push(if s.is_finite() { s } else { 0.0 });
+        }
+        return;
+    }
+    if g.samples.len() >= max {
         return;
     }
     for s in samples {
-        g.partial_sum += s;
+        g.partial_sum += if s.is_finite() { s } else { 0.0 };
         g.partial_ch += 1;
         if g.partial_ch == ch {
             let avg = g.partial_sum / ch as f32;
             g.samples.push(avg);
             g.partial_sum = 0.0;
             g.partial_ch = 0;
+            if g.samples.len() >= max {
+                break;
+            }
         }
     }
 }
@@ -367,7 +389,8 @@ impl Resampler {
     /// Outputs are anchored to absolute input-sample coordinates, so the result
     /// is identical regardless of how the input is split into chunks.
     pub fn push(&mut self, chunk: &[f32], out: &mut Vec<f32>) {
-        self.history.extend_from_slice(chunk);
+        self.history
+            .extend(chunk.iter().map(|&s| if s.is_finite() { s } else { 0.0 }));
         let total_in = self.history_start + self.history.len() as i64;
         while self.next_out_pos + SINC_HALF as f64 <= total_in as f64 {
             let base = self.next_out_pos.floor() as i64;
@@ -450,11 +473,17 @@ impl SpatialWidener {
     /// Update the fractional delay without reallocating (safe from callbacks).
     pub fn set_itd_us(&mut self, itd_us: f32) {
         let max_delay = (Self::MAX_DELAY_SAMPLES - 3) as f32;
-        let samples = itd_us.clamp(0.0, 60.0) * self.sample_rate as f32 / 1_000_000.0;
+        let itd_us = if itd_us.is_finite() {
+            itd_us.clamp(0.0, 60.0)
+        } else {
+            0.0
+        };
+        let samples = itd_us * self.sample_rate as f32 / 1_000_000.0;
         self.delay_samples = samples.clamp(0.0, max_delay);
     }
 
     pub fn process(&mut self, s: f32, width: f32, ceiling: f32, out_l: &mut f32, out_r: &mut f32) {
+        let s = if s.is_finite() { s } else { 0.0 };
         let len = self.buffer.len();
         self.buffer[self.write_pos] = s;
         let d = self.delay_samples;
@@ -1083,6 +1112,9 @@ fn run_live_once(
     if state.audio_restart.load(Ordering::SeqCst) {
         return Ok(());
     }
+    // Drop stale far-end samples buffered while no input stream was consuming
+    // them (startup/backoff); otherwise AEC would align echo against old audio.
+    state.far_end.clear();
     in_stream.play()?;
     // Pre-fill the ring so the first output callbacks don't underrun while the
     // input stream is still spinning up.
@@ -1169,6 +1201,7 @@ fn handle_input<I: Iterator<Item = f32>>(
 ) {
     let ch = in_channels.max(1);
     for s in samples {
+        let s = if s.is_finite() { s } else { 0.0 };
         chain.partial_sum += s;
         chain.partial_ch += 1;
         if chain.partial_ch < ch {
@@ -1207,8 +1240,9 @@ fn handle_input<I: Iterator<Item = f32>>(
         if chain.in_accum.len() == fft_len {
             let bypass = state.bypass.load(Ordering::Relaxed);
             if bypass != chain.was_bypass {
-                // Clear buffered overlap-add and smoothing state so the transition is click-free.
-                proc.lock().reset();
+                // Clear buffered overlap-add and smoothing state so the transition is
+                // click-free, but keep the learned adaptive noise floor and profile.
+                proc.lock().reset_stream_state();
                 chain.resampler.reset();
                 chain.spatial.reset();
                 chain.was_bypass = bypass;
@@ -1423,6 +1457,40 @@ mod tests {
     }
 
     #[test]
+    fn process_wav_resamples_without_truncating_rate_or_tail() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let in_path = dir.join(format!("mu_process_wav_rate_in_{pid}.wav"));
+        let out_path = dir.join(format!("mu_process_wav_rate_out_{pid}.wav"));
+        let rate = 44100u32;
+        let n = rate as usize / 2;
+        let input: Vec<f32> = (0..n)
+            .map(|i| 0.2 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / rate as f32).sin())
+            .collect();
+        write_wav_mono(&in_path, rate, &input).unwrap();
+        let cfg = Config {
+            isolation: 0.0,
+            auto_level: false,
+            presence: false,
+            gain_db: 0.0,
+            adaptive_noise_floor: false,
+            transient_suppression: false,
+            fft_len: 512,
+            hop: 128,
+            ..Config::default()
+        };
+        process_wav(&in_path, &out_path, &VoiceProfile::default(), cfg).unwrap();
+        let (output, out_rate) = read_wav_mono(&out_path).unwrap();
+        let _ = std::fs::remove_file(&in_path);
+        let _ = std::fs::remove_file(&out_path);
+        assert_eq!(out_rate, rate);
+        assert_eq!(output.len(), input.len(), "resampled output length changed");
+        let tail = &output[output.len() - 2205..];
+        let rms = (tail.iter().map(|x| x * x).sum::<f32>() / tail.len() as f32).sqrt();
+        assert!(rms > 0.1, "resampled tail was truncated or silent: {rms:.4}");
+    }
+
+    #[test]
     fn batch_output_paths_never_overwrite_existing_files() {
         let dir = std::env::temp_dir().join(format!("mu_batch_paths_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1481,9 +1549,10 @@ mod tests {
     #[test]
     fn capture_buffer_carries_partial_channels_across_callbacks() {
         let cap = Arc::new(Mutex::new(CaptureBuffer {
-            samples: Vec::new(),
+            samples: Vec::with_capacity(2),
             partial_sum: 0.0,
             partial_ch: 0,
+            max_samples: 2,
         }));
         push_capture([1.0f32, 3.0].into_iter(), 2, &cap);
         assert_eq!(cap.lock().samples, vec![2.0]);
@@ -1491,5 +1560,74 @@ mod tests {
         push_capture([2.0f32].into_iter(), 2, &cap);
         push_capture([4.0f32].into_iter(), 2, &cap);
         assert_eq!(cap.lock().samples, vec![2.0, 3.0]);
+        // The preallocated bound drops extra frames instead of reallocating,
+        // and non-finite samples are sanitized.
+        let before = cap.lock().samples.capacity();
+        push_capture([f32::NAN, 1.0, 2.0, 3.0, 4.0].into_iter(), 1, &cap);
+        let g = cap.lock();
+        assert_eq!(g.samples.len(), 2);
+        assert_eq!(g.samples.capacity(), before);
+    }
+
+    #[test]
+    fn resampler_sanitizes_non_finite_input() {
+        let mut r = Resampler::new(44100, 48000);
+        let mut out = Vec::new();
+        r.push(&[0.5f32; 32], &mut out);
+        r.push(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.25], &mut out);
+        r.push(&[0.25f32; 64], &mut out);
+        assert!(out.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn bypass_transition_preserves_learned_noise_floor() {
+        let cfg = Config {
+            fft_len: 256,
+            hop: 64,
+            aec_enabled: false,
+            ..Config::default()
+        };
+        let fft_len = 256usize;
+        let hop = cfg.hop;
+        let itd = cfg.spatial_itd_us;
+        let processor = Arc::new(Mutex::new(Processor::new(cfg, VoiceProfile::default())));
+        {
+            let mut p = processor.lock();
+            p.import_noise_state(&[0.125f32; crate::dsp::NOISE_BANDS], -38.0);
+        }
+        let state = crate::SharedState::new(PathBuf::from("unused-profile.toml"));
+        state.bypass.store(true, Ordering::Relaxed);
+        let ring = Arc::new(Mutex::new(AudioRing::new(2, 48_000)));
+        let mut chain = InputChain {
+            in_accum: Vec::with_capacity(fft_len + 1),
+            frame_buf: vec![0.0; fft_len],
+            hop_out: vec![0.0; hop],
+            scratch: Vec::with_capacity(512),
+            resampler: Resampler::new(48_000, 48_000),
+            spatial: SpatialWidener::new(48_000, itd),
+            target_frames: 1024,
+            partial_sum: 0.0,
+            partial_ch: 0,
+            was_bypass: false,
+            aec: None,
+            ref_buf: vec![0.0; 128],
+            ref_pos: 128,
+        };
+        let samples = vec![0.1f32; fft_len + hop];
+        handle_input(
+            samples.into_iter(),
+            1,
+            fft_len,
+            hop,
+            &processor,
+            &state,
+            48_000,
+            2,
+            &ring,
+            &mut chain,
+        );
+        let snap = processor.lock().noise_snapshot();
+        assert_eq!(snap.learned_bands, crate::dsp::NOISE_BANDS);
+        assert!((snap.noise_ema_dbfs + 38.0).abs() < 0.1, "ema={}", snap.noise_ema_dbfs);
     }
 }

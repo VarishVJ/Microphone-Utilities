@@ -63,14 +63,14 @@ pub fn catalog() -> Vec<FeatureDef> {
         FeatureDef {
             id: "ipc-control",
             name: "Live IPC control",
-            description: "Authenticated localhost IPC for `send` commands, scripts and hotkeys, plus status telemetry.",
+            description: "Authenticated local IPC (per-user named pipe, localhost fallback) for `send` commands, scripts and hotkeys, plus status telemetry.",
             core: false,
             available: true,
         },
         FeatureDef {
             id: "offline-processing",
             name: "Offline WAV processing",
-            description: "`process in.wav out.wav` batch cleanup using the exact same DSP pipeline.",
+            description: "`process in.wav out.wav` single-file cleanup and folder batch processing using the exact same DSP pipeline.",
             core: false,
             available: true,
         },
@@ -126,7 +126,7 @@ pub fn catalog() -> Vec<FeatureDef> {
         FeatureDef {
             id: "debug-capture",
             name: "Diagnostics capture",
-            description: "Opt-in, bounded raw + processed WAV snippets for low voice probability (`--record-debug <DIR>`). Never uploads anything.",
+            description: "Opt-in, bounded raw + processed WAV snippets for low voice probability (`--record-debug`; bounds via `--debug-max-files` / `--debug-seconds`). Never uploads anything.",
             core: false,
             available: true,
         },
@@ -280,6 +280,14 @@ impl FeatureState {
             Ok(text) => {
                 let s: Self = toml::from_str(&text)
                     .with_context(|| format!("failed to parse feature state {}", path.display()))?;
+                if s.version > STATE_VERSION {
+                    return Err(anyhow!(
+                        "feature state {} uses schema version {}, but this build only supports up to version {}; upgrade Microphone Utilities instead of overwriting it",
+                        path.display(),
+                        s.version,
+                        STATE_VERSION
+                    ));
+                }
                 Ok(Some(s))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -288,8 +296,21 @@ impl FeatureState {
     }
 
     pub fn save(&self, profile_path: &Path) -> Result<()> {
-        let text = toml::to_string_pretty(self).context("failed to serialize feature state")?;
-        config::write_atomic(&state_path(profile_path), &text)
+        // Preserve unknown top-level keys written by newer builds so an older
+        // executable does not drop settings it does not understand.
+        let known_text = toml::to_string(self).context("failed to serialize feature state")?;
+        let known: toml::Table =
+            toml::from_str(&known_text).context("failed to read serialized feature state")?;
+        let path = state_path(profile_path);
+        let mut merged: toml::Table = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| text.parse::<toml::Table>().ok())
+            .unwrap_or_default();
+        for (key, value) in known {
+            merged.insert(key, value);
+        }
+        let text = toml::to_string_pretty(&merged).context("failed to serialize feature state")?;
+        config::write_atomic(&path, &text)
     }
 
     /// Drop unknown/unavailable entries, fix timestamp maps, clamp settings.
@@ -561,63 +582,35 @@ pub fn apply_uninstall_side_effects(profile_path: &Path, removed: &[String]) {
     });
     if touch_audio {
         let settings_path = config::settings_path(profile_path);
-        // Config::load yields defaults when settings.toml does not exist yet;
-        // still persist the turned-off values so later live-settings writes
-        // (which read-modify-write settings.toml) cannot resurrect them.
-        match Config::load(&settings_path) {
-            Ok(mut cfg) => {
-                let before = (
-                    cfg.isolation,
-                    cfg.auto_level,
-                    cfg.presence,
-                    cfg.ml_enabled,
-                    cfg.neural_vad,
-                    cfg.aec_enabled,
-                    cfg.loopback_reference,
-                );
-                if removed.iter().any(|id| id == "auto-level") {
-                    cfg.auto_level = false;
-                }
-                if removed.iter().any(|id| id == "stereo-presence") {
-                    cfg.presence = false;
-                }
-                if removed.iter().any(|id| id == "voice-isolation") {
-                    cfg.isolation = 0.0;
-                }
-                if removed.iter().any(|id| id == "neural-isolation") {
-                    cfg.ml_enabled = false;
-                }
-                if removed.iter().any(|id| id == "neural-vad") {
-                    cfg.neural_vad = false;
-                }
-                if removed.iter().any(|id| id == "echo-cancellation") {
-                    cfg.aec_enabled = false;
-                }
-                if removed.iter().any(|id| id == "loopback-reference") {
-                    cfg.loopback_reference = false;
-                }
-                if (
-                    cfg.isolation,
-                    cfg.auto_level,
-                    cfg.presence,
-                    cfg.ml_enabled,
-                    cfg.neural_vad,
-                    cfg.aec_enabled,
-                    cfg.loopback_reference,
-                ) != before
-                {
-                    if let Err(e) = cfg.save(&settings_path) {
-                        eprintln!(
-                            "[Microphone Utilities] could not update settings after uninstall: {:#}",
-                            e
-                        );
-                    }
-                }
+        // Persist the turned-off values under the shared settings lock so a
+        // concurrent live/GUI save cannot resurrect an uninstalled segment.
+        if let Err(e) = Config::update_settings(&settings_path, |cfg| {
+            if removed.iter().any(|id| id == "auto-level") {
+                cfg.auto_level = false;
             }
-            Err(e) => eprintln!(
+            if removed.iter().any(|id| id == "stereo-presence") {
+                cfg.presence = false;
+            }
+            if removed.iter().any(|id| id == "voice-isolation") {
+                cfg.isolation = 0.0;
+            }
+            if removed.iter().any(|id| id == "neural-isolation") {
+                cfg.ml_enabled = false;
+            }
+            if removed.iter().any(|id| id == "neural-vad") {
+                cfg.neural_vad = false;
+            }
+            if removed.iter().any(|id| id == "echo-cancellation") {
+                cfg.aec_enabled = false;
+            }
+            if removed.iter().any(|id| id == "loopback-reference") {
+                cfg.loopback_reference = false;
+            }
+        }) {
+            eprintln!(
                 "[Microphone Utilities] could not update settings after uninstall: {:#}",
                 e
-            ),
+            );
         }
     }
     if removed.iter().any(|id| id == "auto-update") {
@@ -1200,6 +1193,34 @@ mod tests {
         let changes = apply_gates(&mut cfg, &trimmed);
         assert!(changes.ml && changes.neural_vad && changes.aec && changes.loopback);
         assert!(!cfg.ml_enabled && !cfg.neural_vad && !cfg.aec_enabled && !cfg.loopback_reference);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn future_state_version_is_rejected_and_unknown_keys_are_preserved() {
+        let dir = temp_dir("future");
+        let profile = dir.join("profile.toml");
+        std::fs::write(
+            state_path(&profile),
+            "version = 999\ninstalled = [\"voice-isolation\"]\nfuture_key = \"keep\"\n",
+        )
+        .unwrap();
+        let err = FeatureState::load_or_default(&profile, 100).unwrap_err().to_string();
+        assert!(err.contains("schema version"), "unexpected error: {err}");
+        // Older schema with an unknown key can be loaded and saved without losing it.
+        let mut state = FeatureState::default();
+        state.version = STATE_VERSION;
+        state.installed = vec!["voice-isolation".to_string()];
+        state.save(&profile).unwrap();
+        let text = std::fs::read_to_string(state_path(&profile)).unwrap();
+        let mut table: toml::Table = text.parse().unwrap();
+        table.insert("future_key".into(), toml::Value::String("keep".into()));
+        std::fs::write(state_path(&profile), toml::to_string(&table).unwrap()).unwrap();
+        let mut loaded = FeatureState::load_or_default(&profile, 100).unwrap();
+        loaded.install(&["auto-level".to_string()], 100).unwrap();
+        loaded.save(&profile).unwrap();
+        let saved: toml::Table = std::fs::read_to_string(state_path(&profile)).unwrap().parse().unwrap();
+        assert_eq!(saved.get("future_key").and_then(|v| v.as_str()), Some("keep"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

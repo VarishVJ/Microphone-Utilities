@@ -33,7 +33,6 @@ const APPLY_LOG_FILE: &str = "apply-update.log";
 const UPDATE_CHECK_LOCK: &str = "Local\\Microphone Utilities update check";
 const UPDATE_STAGE_LOCK: &str = "Local\\Microphone Utilities update stage";
 const UPDATE_APPLY_LOCK: &str = "Local\\Microphone Utilities update apply";
-const UPDATE_SETTINGS_LOCK: &str = "Local\\Microphone Utilities settings";
 const CHILD_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_UPDATE_BYTES: &str = "209715200";
 const AUTO_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -172,6 +171,11 @@ fn save_status(profile_path: &Path, status: &UpdateStatus) {
     if let Ok(text) = toml::to_string_pretty(status) {
         let _ = config::write_atomic(&dir.join(STATUS_FILE), &text);
     }
+}
+
+fn save_current_status(profile_path: &Path) {
+    let status = status_snapshot();
+    save_status(profile_path, &status);
 }
 
 fn load_persisted_status(profile_path: &Path) -> Option<UpdateStatus> {
@@ -634,18 +638,19 @@ fn find_asset<'a>(assets: &'a [ReleaseAsset], name: &str) -> Option<&'a ReleaseA
 
 fn select_update_asset<'a>(assets: &'a [ReleaseAsset], tray: bool) -> Option<&'a ReleaseAsset> {
     let lower = |a: &&ReleaseAsset| a.name.to_ascii_lowercase();
-    if tray {
-        assets
-            .iter()
-            .find(|a| lower(a).ends_with("-tray.zip"))
-            .or_else(|| assets.iter().find(|a| lower(a).ends_with("-lean.zip")))
-    } else {
-        assets
-            .iter()
-            .find(|a| lower(a).ends_with("-lean.zip"))
-            .or_else(|| assets.iter().find(|a| lower(a).ends_with("-tray.zip")))
-    }
-    .or_else(|| assets.iter().find(|a| lower(a).ends_with(".zip")))
+    let preferred = if tray { "-tray.zip" } else { "-lean.zip" };
+    let fallback = if tray { "-lean.zip" } else { "-tray.zip" };
+    let is_windows_x64 = |a: &&ReleaseAsset| lower(a).contains("windows-x64");
+    // Prefer the Windows x64 package named for this build; ignore unrelated
+    // architectures (for example windows-arm64) when a matching x64 asset exists.
+    assets
+        .iter()
+        .find(|a| is_windows_x64(a) && lower(a).ends_with(preferred))
+        .or_else(|| assets.iter().find(|a| is_windows_x64(a) && lower(a).ends_with(fallback)))
+        .or_else(|| assets.iter().find(|a| lower(a).ends_with(preferred)))
+        .or_else(|| assets.iter().find(|a| lower(a).ends_with(fallback)))
+        .or_else(|| assets.iter().find(|a| is_windows_x64(a) && lower(a).ends_with(".zip")))
+        .or_else(|| assets.iter().find(|a| lower(a).ends_with(".zip")))
 }
 
 fn sha256_for(sums_text: &str, file_name: &str) -> Option<String> {
@@ -947,6 +952,7 @@ fn run_check_inner(profile_path: &Path) -> Result<String> {
     let cfg = Config::load(&settings).unwrap_or_default();
     let mode = UpdateMode::from_config(&cfg);
     set_status("checking", "Checking for updates...".to_string(), None, None);
+    save_current_status(profile_path);
 
     let json = fetch_release_json()?;
     let release = parse_release(&json)?;
@@ -957,10 +963,16 @@ fn run_check_inner(profile_path: &Path) -> Result<String> {
         Some(release.version.clone()),
         Some(now),
     );
+    save_current_status(profile_path);
 
     if !is_newer(&release.version, CURRENT_VERSION) {
         let msg = format!("You are on the latest version (v{}).", CURRENT_VERSION);
-        set_status("up-to-date", msg.clone(), None, Some(now));
+        set_status(
+            "up-to-date",
+            msg.clone(),
+            Some(CURRENT_VERSION.to_string()),
+            Some(now),
+        );
         return Ok(msg);
     }
 
@@ -989,6 +1001,7 @@ fn run_check_inner(profile_path: &Path) -> Result<String> {
         Some(version.clone()),
         Some(now),
     );
+    save_current_status(profile_path);
     let staged = download_and_stage(
         profile_path,
         &version,
@@ -1023,6 +1036,9 @@ pub fn check_blocking(profile_path: &Path) -> Result<String> {
     if !cfg!(windows) {
         bail!("automatic updates are only supported on Windows builds");
     }
+    if !update_feature_installed(profile_path) {
+        bail!("the auto-update feature is not installed; install it before checking for updates");
+    }
     if CHECKING.swap(true, Ordering::SeqCst) {
         bail!("an update check is already running");
     }
@@ -1036,6 +1052,9 @@ pub fn check_blocking(profile_path: &Path) -> Result<String> {
 pub fn request_check(profile_path: &Path) -> Result<String> {
     if !cfg!(windows) {
         bail!("automatic updates are only supported on Windows builds");
+    }
+    if !update_feature_installed(profile_path) {
+        bail!("the auto-update feature is not installed; install it before checking for updates");
     }
     if CHECKING.swap(true, Ordering::SeqCst) {
         return Ok("An update check is already running.".to_string());
@@ -1051,15 +1070,16 @@ pub fn request_check(profile_path: &Path) -> Result<String> {
             let _lock = match crate::instance::lock_wait(UPDATE_CHECK_LOCK, 2000) {
                 Ok(Some(lock)) => lock,
                 Ok(None) => {
+                    // Do not leave the UI stuck on "Checking..." when another
+                    // process owns the check. Keep a non-busy local state and
+                    // do not overwrite the other process's persisted status.
                     set_status(
-                        "checking",
+                        "idle",
                         "Another Microphone Utilities process is already checking for updates."
                             .to_string(),
                         None,
                         None,
                     );
-                    let status = status_snapshot();
-                    save_status(&path, &status);
                     return;
                 }
                 Err(e) => {
@@ -1128,12 +1148,49 @@ fn quote_win_arg(arg: &str) -> String {
 /// `update [install]` subcommand tokens while keeping every global option,
 /// including options written after the subcommand.
 #[cfg(any(windows, test))]
+const RESTART_VALUE_OPTIONS: &[&str] = &[
+    "--mode",
+    "--input",
+    "--output",
+    "--gain-db",
+    "--target-dbfs",
+    "--isolation",
+    "--presence-strength",
+    "--spatial-itd-us",
+    "--token",
+    "--log-file",
+    "--limiter-dbfs",
+    "--latency-ms",
+    "--noise-gate-strength",
+    "--noise-gate-attack",
+    "--update-mode",
+    "--profile",
+    "--ml-strength",
+    "--ml-model",
+    "--vad-model",
+    "--aec-taps",
+    "--debug-max-files",
+    "--debug-seconds",
+    "--seconds",
+    "--sample-out",
+    "--as",
+    "--dir",
+];
+
+#[cfg(any(windows, test))]
 fn restart_args_kept(args: &[String]) -> Vec<String> {
     let mut kept = Vec::new();
     let mut dropped_subcommand = false;
+    let mut expect_value = false;
     let mut i = 0usize;
     while i < args.len() {
         let arg = &args[i];
+        if expect_value {
+            kept.push(arg.clone());
+            expect_value = false;
+            i += 1;
+            continue;
+        }
         if !dropped_subcommand && (arg == "run" || arg == "update") {
             dropped_subcommand = true;
             if arg == "update" && args.get(i + 1).map(String::as_str) == Some("install") {
@@ -1144,6 +1201,9 @@ fn restart_args_kept(args: &[String]) -> Vec<String> {
             continue;
         }
         kept.push(arg.clone());
+        if RESTART_VALUE_OPTIONS.contains(&arg.as_str()) {
+            expect_value = true;
+        }
         i += 1;
     }
     kept
@@ -1169,6 +1229,7 @@ fn restart_args() -> String {
 fn build_swap_script(
     wait_pid: u32,
     source: &Path,
+    sha256: &str,
     target: &Path,
     args: &str,
     workdir: &Path,
@@ -1206,6 +1267,21 @@ fn build_swap_script(
     ));
     s.push_str(&format!("$staged = {}\r\n", ps_quote(&source.to_string_lossy())));
     s.push_str("if (-not (Test-Path -LiteralPath $src)) { Add-Content -LiteralPath $log -Value ((Get-Date).ToString('o') + ' update swap failed: staged executable is missing'); Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue; exit 0 }\r\n");
+    // Verify the staged executable again right before the swap. This catches
+    // local tampering or bit rot that happened after the download check.
+    s.push_str(&format!("$expected = {}\r\n", ps_quote(sha256)));
+    s.push_str("$actual = ''\r\n");
+    s.push_str("try { $actual = (Get-FileHash -LiteralPath $src -Algorithm SHA256 -ErrorAction Stop).Hash } catch { }\r\n");
+    s.push_str("if (-not $actual -or $actual -ne $expected) {\r\n");
+    s.push_str("  Add-Content -LiteralPath $log -Value ((Get-Date).ToString('o') + ' update swap failed: staged executable checksum mismatch') -ErrorAction SilentlyContinue\r\n");
+    s.push_str("  Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue\r\n");
+    s.push_str(&format!(
+        "  Remove-Item -LiteralPath {} -Force -ErrorAction SilentlyContinue\r\n",
+        ps_quote(&pending.to_string_lossy())
+    ));
+    s.push_str("  Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue\r\n");
+    s.push_str("  exit 0\r\n");
+    s.push_str("}\r\n");
     s.push_str("$ok = $false\r\n");
     s.push_str("$lastError = ''\r\n");
     s.push_str("for ($i = 0; $i -lt 120; $i++) { try { Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop; $ok = $true; break } catch { $lastError = $_.Exception.Message; Start-Sleep -Milliseconds 250 } }\r\n");
@@ -1215,11 +1291,18 @@ fn build_swap_script(
         ps_quote(&pending.to_string_lossy())
     ));
     if restart {
-        s.push_str(&format!(
-            "  Start-Process -FilePath $dst -ArgumentList {} -WorkingDirectory {}\r\n",
-            ps_quote(args),
-            ps_quote(&workdir.to_string_lossy())
-        ));
+        if args.trim().is_empty() {
+            s.push_str(&format!(
+                "  Start-Process -FilePath $dst -WorkingDirectory {}\r\n",
+                ps_quote(&workdir.to_string_lossy())
+            ));
+        } else {
+            s.push_str(&format!(
+                "  Start-Process -FilePath $dst -ArgumentList {} -WorkingDirectory {}\r\n",
+                ps_quote(args),
+                ps_quote(&workdir.to_string_lossy())
+            ));
+        }
     }
     s.push_str("  Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue\r\n");
     s.push_str("  Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue\r\n");
@@ -1250,6 +1333,7 @@ fn apply_lock_recent(profile_path: &Path) -> bool {
 fn spawn_swap_script(
     profile_path: &Path,
     source: &Path,
+    sha256: &str,
     target: &Path,
     args: &str,
     restart: bool,
@@ -1266,6 +1350,7 @@ fn spawn_swap_script(
     let script = build_swap_script(
         std::process::id(),
         source,
+        sha256,
         target,
         args,
         &workdir,
@@ -1333,7 +1418,7 @@ pub fn apply_pending_after_exit(profile_path: &Path, restart: bool) -> Result<bo
             let source = updates_dir(profile_path).join(&staged.exe);
             let target = std::env::current_exe().context("failed to locate the current executable")?;
             let args = restart_args();
-            spawn_swap_script(profile_path, &source, &target, &args, restart)?;
+            spawn_swap_script(profile_path, &source, &staged.sha256, &target, &args, restart)?;
             Ok(true)
         })();
         match schedule {
@@ -1468,9 +1553,8 @@ pub fn state_json(profile_path: &Path) -> String {
     out
 }
 
-/// Save update preferences (used by the native UI).
-#[cfg(all(feature = "gui", windows))]
-pub fn save_preferences(
+/// Save update preferences under the shared settings lock.
+pub fn save_update_preferences(
     profile_path: &Path,
     auto_update: Option<bool>,
     update_mode: Option<&str>,
@@ -1482,18 +1566,14 @@ pub fn save_preferences(
         None => None,
     };
     let settings = config::settings_path(profile_path);
-    // Best-effort cross-process settings lock; the live control loop uses the
-    // same named mutex for its read-modify-write settings changes.
-    let _settings_lock = crate::instance::lock_wait(UPDATE_SETTINGS_LOCK, 2000).ok().flatten();
-    let mut cfg = Config::load(&settings)?;
-    if let Some(auto) = auto_update {
-        cfg.auto_update = auto;
-    }
-    if let Some(mode) = mode {
-        cfg.update_mode = mode.as_str().to_string();
-    }
-    cfg.sanitize();
-    cfg.save(&settings)?;
+    let cfg = Config::update_settings(&settings, |cfg| {
+        if let Some(auto) = auto_update {
+            cfg.auto_update = auto;
+        }
+        if let Some(mode) = mode {
+            cfg.update_mode = mode.as_str().to_string();
+        }
+    })?;
     let now = features::now_unix();
     let _ = features::mark_features_used(profile_path, &["auto-update"], now);
     Ok(format!(
@@ -1501,6 +1581,16 @@ pub fn save_preferences(
         if cfg.auto_update { "on" } else { "off" },
         cfg.update_mode
     ))
+}
+
+/// Save update preferences (used by the native UI).
+#[cfg(all(feature = "gui", windows))]
+pub fn save_preferences(
+    profile_path: &Path,
+    auto_update: Option<bool>,
+    update_mode: Option<&str>,
+) -> Result<String> {
+    save_update_preferences(profile_path, auto_update, update_mode)
 }
 
 /// Snapshot for the native GUI.
@@ -1615,6 +1705,20 @@ mod tests {
         );
         assert!(find_asset(&release.assets, "sha256sums.txt").is_some());
         assert!(parse_release("{\"tag_name\":\"not-a-version\"}").is_err());
+        let mixed = vec![
+            ReleaseAsset {
+                name: "microphone-utilities-v1.2.3-windows-arm64-tray.zip".into(),
+                url: "https://example.com/arm.zip".into(),
+            },
+            ReleaseAsset {
+                name: "microphone-utilities-v1.2.3-windows-x64-tray.zip".into(),
+                url: "https://example.com/x64.zip".into(),
+            },
+        ];
+        assert_eq!(
+            select_update_asset(&mixed, true).unwrap().name,
+            "microphone-utilities-v1.2.3-windows-x64-tray.zip"
+        );
     }
 
     #[test]
@@ -1697,6 +1801,23 @@ mod tests {
         assert_eq!(quote_win_arg("C:\\Program Files\\MU"), "\"C:\\Program Files\\MU\"");
         assert_eq!(quote_win_arg("plain"), "plain");
         assert_eq!(quote_win_arg(""), "\"\"");
+        // A value that looks like a subcommand stays attached to its option.
+        let profile_update = vec![
+            "--profile".to_string(),
+            "update".to_string(),
+            "run".to_string(),
+            "--stats".to_string(),
+        ];
+        assert_eq!(
+            restart_args_string(&profile_update),
+            "--profile update --stats"
+        );
+        let after_run = vec![
+            "run".to_string(),
+            "--profile".to_string(),
+            "update".to_string(),
+        ];
+        assert_eq!(restart_args_string(&after_run), "--profile update");
     }
 
     #[test]
@@ -1730,20 +1851,26 @@ mod tests {
         assert_eq!(read.version, "99.0.0");
         assert!(has_newer_staged_update(&profile));
         assert!(state_json(&profile).contains("\"pending_version\":\"99.0.0\""));
-        assert!(build_swap_script(
+        let test_hash = "a".repeat(64);
+        let swap = build_swap_script(
             42,
             &updates.join("microphone-utilities.exe"),
+            &test_hash,
             &dir.join("app.exe"),
             "--mode tray",
             &dir,
             &pending_path(&profile),
             &updates.join("apply-update.ps1"),
             true
-        )
-        .contains("Start-Process"));
+        );
+        assert!(swap.contains("Start-Process"));
+        assert!(swap.contains("Get-FileHash"));
+        assert!(swap.contains("checksum mismatch"));
+        assert!(swap.contains(&test_hash));
         let script = build_swap_script(
             42,
             &updates.join("microphone-utilities.exe"),
+            &test_hash,
             &dir.join("app.exe"),
             "--mode tray",
             &dir,
@@ -1755,6 +1882,20 @@ mod tests {
         assert!(script.contains("update swap failed"));
         assert!(script.contains("apply-update.lock"));
         assert!(!script.contains("Start-Process"));
+        // Restart with no extra arguments must not pass an empty ArgumentList.
+        let default_script = build_swap_script(
+            42,
+            &updates.join("microphone-utilities.exe"),
+            &test_hash,
+            &dir.join("app.exe"),
+            "",
+            &dir,
+            &pending_path(&profile),
+            &updates.join("apply-update.ps1"),
+            true,
+        );
+        assert!(default_script.contains("Start-Process -FilePath $dst -WorkingDirectory"));
+        assert!(!default_script.contains("-ArgumentList"));
         discard_pending(&profile);
         assert!(staged_update(&profile).is_none());
         // Versioned staged executables are removed too.

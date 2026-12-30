@@ -11,7 +11,7 @@ pub const SERVICE_NAME: &str = "MicrophoneUtilities";
 pub const SERVICE_DISPLAY_NAME: &str = "Microphone Utilities";
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const SERVICE_DESCRIPTION: &str =
-    "Runs the Microphone Utilities audio processor in the background at sign-in.";
+    "Runs the Microphone Utilities audio processor in the background at system startup.";
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 

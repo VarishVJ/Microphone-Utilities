@@ -402,8 +402,25 @@ pub fn synthetic_fixture(seconds: f32, sample_rate: u32) -> Fixture {
     }
 }
 
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Entry point for the `bench` subcommand.
 pub fn run_bench(dir: Option<&Path>, json: bool, seconds: f32) -> Result<()> {
+    let seconds = if seconds.is_finite() { seconds } else { 4.0 };
     let fixtures = match dir {
         Some(d) => load_fixtures(d)?,
         None => {
@@ -431,7 +448,7 @@ pub fn run_bench(dir: Option<&Path>, json: bool, seconds: f32) -> Result<()> {
         for (fx, o) in &results {
             rows.push(format!(
                 "{{\"fixture\":\"{}\",\"sample_rate\":{},\"frames\":{},\"si_sdr_db\":{:.2},\"si_sdr_improvement_db\":{:.2},\"snr_db\":{:.2},\"snr_improvement_db\":{:.2},\"seg_snr_db\":{:.2},\"stoi\":{:.3},\"noisy_stoi\":{:.3},\"avg_frame_us\":{:.1},\"cpu_percent\":{:.2}}}",
-                fx.name,
+                json_escape(&fx.name),
                 fx.sample_rate,
                 o.frames,
                 o.metrics.si_sdr_db,
@@ -490,6 +507,11 @@ mod tests {
                 0.4 * (2.0 * std::f32::consts::PI * 220.0 * i as f32 / rate as f32).sin()
             })
             .collect()
+    }
+
+    #[test]
+    fn json_escape_handles_quotes_and_controls() {
+        assert_eq!(json_escape("a\"b\\c\nd\u{1}"), "a\\\"b\\\\c\\nd\\u0001");
     }
 
     #[test]

@@ -260,6 +260,16 @@ pub const KEYS: &[&str] = &[
     "tray.tooltip_running",
     "tray.tooltip_stopped",
     "autoscroll.hint",
+    "home.ipc_missing",
+    "home.tray_hint",
+    "home.high_gain_warning",
+    "home.gated_hint",
+    "home.stop_before_enroll",
+    "home.voice_not_installed",
+    "home.custom_device",
+    "updates.feature_missing",
+    "tray.open_unused_one",
+    "tray.open_unused_many",
     "status.running",
     "status.stopped",
 ];
@@ -477,6 +487,16 @@ pub fn translate(lang: Lang, key: &str) -> &'static str {
         "tray.tooltip_running" => match lang { Lang::Es => "Microphone Utilities: procesador en ejecución", Lang::De => "Microphone Utilities: Prozessor läuft", _ => "Microphone Utilities: processor running" },
         "tray.tooltip_stopped" => match lang { Lang::Es => "Microphone Utilities: procesador detenido", Lang::De => "Microphone Utilities: Prozessor gestoppt", _ => "Microphone Utilities: processor stopped" },
         "autoscroll.hint" => match lang { Lang::Es => "Desplazamiento automático activo · clic para detener", Lang::De => "Autoscroll aktiv · Klick zum Beenden", _ => "Autoscroll active · click to stop" },
+        "home.ipc_missing" => match lang { Lang::Es => "Instala 'Control IPC en vivo' en Funciones para iniciar y detener el procesamiento de voz desde esta app.", Lang::De => "Installiere 'Live-IPC-Steuerung' unter Funktionen, um die Sprachverarbeitung in dieser App zu starten und zu stoppen.", _ => "Install 'Live IPC control' in Features to start and stop voice processing from this app." },
+        "home.tray_hint" => match lang { Lang::Es => "Puedes minimizar o cerrar esta ventana a la bandeja cuando quieras. El procesador sigue en segundo plano.", Lang::De => "Du kannst dieses Fenster jederzeit in den Infobereich minimieren oder schließen. Der Prozessor läuft im Hintergrund weiter.", _ => "You can minimize or close this window to the tray at any time. The processor keeps running in the background." },
+        "home.high_gain_warning" => match lang { Lang::Es => "La ganancia alta puede amplificar el ruido de fondo; el limitador protege los picos.", Lang::De => "Hohe Verstärkung kann Hintergrundgeräusche verstärken; der Limiter schützt Spitzen.", _ => "High gain can amplify background noise; the limiter protects peaks." },
+        "home.gated_hint" => match lang { Lang::Es => "Algunos controles están desactivados porque sus módulos no están instalados.", Lang::De => "Einige Steuerelemente sind deaktiviert, weil ihre Module nicht installiert sind.", _ => "Some controls are disabled because their feature modules are not installed." },
+        "home.stop_before_enroll" => match lang { Lang::Es => "Detén el procesador antes de inscribir la voz.", Lang::De => "Stoppe den Prozessor, bevor du deine Stimme aufnimmst.", _ => "Stop the processor before enrolling." },
+        "home.voice_not_installed" => match lang { Lang::Es => "El aislamiento de voz no está instalado.", Lang::De => "Sprachisolation ist nicht installiert.", _ => "Voice isolation is not installed." },
+        "home.custom_device" => match lang { Lang::Es => "Personalizado: {name}", Lang::De => "Benutzerdefiniert: {name}", _ => "Custom: {name}" },
+        "updates.feature_missing" => match lang { Lang::Es => "Instala la función 'Actualizaciones automáticas' en la página Funciones para buscar actualizaciones y cambiar los ajustes.", Lang::De => "Installiere die Funktion 'Automatische Updates' auf der Seite Funktionen, um nach Updates zu suchen und Einstellungen zu ändern.", _ => "Install the 'Automatic updates' feature on the Features page to check for updates and change update settings." },
+        "tray.open_unused_one" => match lang { Lang::Es => "Abrir Microphone Utilities (1 función sin uso)…", Lang::De => "Microphone Utilities öffnen (1 ungenutzte Funktion)…", _ => "Open Microphone Utilities (1 unused feature)..." },
+        "tray.open_unused_many" => match lang { Lang::Es => "Abrir Microphone Utilities ({n} funciones sin uso)…", Lang::De => "Microphone Utilities öffnen ({n} ungenutzte Funktionen)…", _ => "Open Microphone Utilities ({n} unused features)..." },
         "status.running" => match lang { Lang::Es => "Procesador en ejecución", Lang::De => "Prozessor läuft", _ => "Processor running" },
         "status.stopped" => match lang { Lang::Es => "Procesador detenido", Lang::De => "Prozessor gestoppt", _ => "Processor stopped" },
         _ => "???",
@@ -519,5 +539,36 @@ mod tests {
         }
         let hint = fmt("en", "recs.unused_days", &[("n", "42")]);
         assert_eq!(hint, "Not used for 42 days.");
+        let custom = fmt("es", "home.custom_device", &[("name", "USB mic")]);
+        assert!(custom.contains("USB mic"), "{custom}");
+    }
+
+    #[test]
+    fn placeholders_match_across_locales() {
+        let with_placeholders = [
+            ("calibration.profile_range", &["min", "max"][..]),
+            ("home.enroll_remaining", &["n"][..]),
+            ("home.custom_device", &["name"][..]),
+            ("settings.accent_follows", &["hex"][..]),
+            ("settings.about_text", &["v"][..]),
+            ("settings.folder", &["path"][..]),
+            ("features.last_used", &["age"][..]),
+            ("updates.latest", &["v"][..]),
+            ("updates.staged", &["v"][..]),
+            ("updates.last_checked", &["age"][..]),
+            ("recs.uninstall_unused", &["name"][..]),
+            ("recs.unused_days", &["n"][..]),
+            ("tray.tooltip_unused_many", &["n"][..]),
+            ("tray.open_unused_many", &["n"][..]),
+        ];
+        for (key, names) in with_placeholders {
+            for lang in [Lang::En, Lang::Es, Lang::De] {
+                let text = translate(lang, key);
+                for name in names {
+                    let needle = format!("{{{name}}}");
+                    assert!(text.contains(&needle), "{key} {lang:?} missing {needle}: {text}");
+                }
+            }
+        }
     }
 }

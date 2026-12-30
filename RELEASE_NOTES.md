@@ -1,10 +1,10 @@
-# Microphone Utilities v1.0.2
+# Microphone Utilities v1.0.3
 
-**v1.0.2 is a security, reliability, and bug-fix update.** It fixes issues raised by automated code reviews across earlier pull requests: release-workflow hardening, installer/uninstaller safety and argument handling, updater races and timeout handling, MSI wizard flow, GUI contrast/eyedropper/settings-merge bugs, and more.
+**v1.0.3 is a full-project polish and bug-fix update.** It fixes setup, installer, uninstaller, updater, settings, tray, GUI, localization, web-preview, audio, loopback, and ML issues, and makes the docs, tests, version strings, and release assets consistent. All TODO action items are complete.
 
 ## Download and install (Windows 10/11 x64)
 
-1. Download **`microphone-utilities-v1.0.2-windows-x64.msi`** from the assets below.
+1. Download **`microphone-utilities-v1.0.3-windows-x64.msi`** from the assets below.
 2. Verify the checksum if you want (see [Checksums](#checksums)).
 3. Double-click the `.msi`. No administrator rights are needed.
 4. Follow the standard installer wizard:
@@ -14,85 +14,95 @@
    - **Ready to Install** -> **Install** -> **Finish**.
 5. Launch **Microphone Utilities** from the Start Menu or Desktop shortcut.
 
-Upgrading from v1.0.0 or v1.0.1 is automatic: the new MSI replaces the older installed version and keeps your voice profile, settings, feature state, and noise profiles in `%APPDATA%`.
+Upgrading from an earlier version is automatic: the new MSI replaces the older installed version and keeps your voice profile, settings, feature state, and noise profiles in `%APPDATA%`.
 
-### Legacy setup EXE
+### Setup EXE
 
-`microphone-utilities-v1.0.2-windows-x64-setup.exe` is also available. Double-click it for the windowed setup wizard (install folder, shortcuts, and Start with Windows mode). It refuses a non-empty folder that is not an existing Microphone Utilities install.
+`microphone-utilities-v1.0.3-windows-x64-setup.exe` is also available. Double-click it for the windowed setup (install folder, shortcuts, and Start with Windows mode). It refuses a non-empty folder that is not an existing Microphone Utilities install, and refuses a folder installed by the MSI (uninstall the MSI copy first). Upgrading an existing setup install reuses its folder; silent setup also updates that folder when `/DIR` is not given.
 
 ### Uninstall
 
 Use **Settings -> Apps -> Installed apps -> Microphone Utilities -> Uninstall**, or run:
 
 ```powershell
-msiexec /x .\microphone-utilities-v1.0.2-windows-x64.msi /qn /norestart
+msiexec /x .\microphone-utilities-v1.0.3-windows-x64.msi /qn /norestart
 ```
 
-Uninstall removes the installed files, shortcuts, startup entry, and the Installed apps entry. Your voice profile, settings, feature state, and noise profiles in `%APPDATA%` are kept. MSI uninstall also clears the app's HKCU startup entry and staged updates.
+Uninstall removes the installed files, shortcuts, startup entry, and the Installed apps entry. Your voice profile, settings, feature state, and noise profiles in `%APPDATA%` are kept. MSI uninstall also clears the app's HKCU startup entry and staged updates. For a setup install, run `microphone-utilities --uninstall` or `uninstall.cmd` in the install folder.
 
 ### Silent / scripted install
 
 ```powershell
-msiexec /i .\microphone-utilities-v1.0.2-windows-x64.msi /qn /norestart
-msiexec /i .\microphone-utilities-v1.0.2-windows-x64.msi /qn /norestart INSTALLFOLDER="D:\Apps\Microphone Utilities" DESKTOP_SHORTCUT=1
+msiexec /i .\microphone-utilities-v1.0.3-windows-x64.msi /qn /norestart
+msiexec /i .\microphone-utilities-v1.0.3-windows-x64.msi /qn /norestart INSTALLFOLDER="D:\Apps\Microphone Utilities" DESKTOP_SHORTCUT=1
 ```
 
 - `INSTALLFOLDER=<path>` sets a custom install folder in silent mode.
 - `DESKTOP_SHORTCUT=1` creates the Desktop shortcut (default is `0`).
+- `msiexec` exit code `3010` (reboot required) is treated as success.
 
-## What changed in v1.0.2
+Setup EXE silent examples:
 
-### Security
+```powershell
+.\microphone-utilities-v1.0.3-windows-x64-setup.exe /S
+.\microphone-utilities-v1.0.3-windows-x64-setup.exe /S /DIR="D:\Apps\Microphone Utilities" /STARTUP=core /DESKTOP /STARTMENU
+.\microphone-utilities-v1.0.3-windows-x64-setup.exe /S /AUTOSTART_TRAY /DESKTOP /STARTMENU
+```
 
-- **Release workflow**: the checkout no longer persists the GitHub token; the token is read-only by default with write access only for publishing; manual runs are limited to `main`; every release commit must be reachable from `main` and tags must match `Cargo.toml`; all release runs are serialized; existing releases are checked against the explicit 13 expected asset names; retries upload only missing assets.
-- **Installer/uninstaller**:
-  - Removed command injection through `uninstall.cmd` arguments. The generated `.cmd` now launches a companion PowerShell helper without expanding user arguments in the batch line; the helper classifies `/S`, `/KEEP`, and related switches from the parent command line.
-  - Installer refuses to write into a non-empty folder unless it already has the `.mu-install` marker. Uninstall only deletes folders with the matching marker, aborts if the live processor does not exit, and never deletes portable copies.
-  - Portable copies no longer remove shared shortcuts, auto-start entries, registration, or staged updates.
-  - MSI installs are detected and uninstalled through `msiexec`; MSI uninstall runs the app with `--cleanup-autostart` to remove HKCU startup and staged updates.
-  - MSI adds the `.mu-install` marker and removes legacy setup uninstall files/registration on install.
-  - The MSI folder picker now runs on a dedicated STA thread even when invoked from an MTA custom-action thread.
-  - The setup wizard no longer falls back to unattended console installs when no terminal is available; batch fallback in ask mode does not delete files without consent.
-- **Settings**: saving `settings.toml` now preserves unknown top-level keys written by newer versions.
+Run setup with `--help` for all options (`/S`, `/DIR=<path>` or `/D=<path>`, `/NOUI`, `/STARTUP=off|core|tray`, `/AUTOSTART`, `/AUTOSTART_TRAY`, `/NOAUTOSTART`, `/DESKTOP`, `/NODESKTOP`, `/STARTMENU`, `/NOSTARTMENU`, `/NOADDREMOVE`). Silent setup defaults to startup Off, no Desktop shortcut, and a Start Menu shortcut.
 
-### Updater and feature management
+## What changed in v1.0.3
 
-- Child processes used for update checks/downloads now have a timeout and are killed if hung; the checking state always clears.
-- Update checks, staging, and application take cross-process locks; staged executables use version-specific names and are published atomically; old stages stay intact on failure; uninstalling `auto-update` discards all staged files and script.
-- Startup application respects `update_mode` (does not auto-install `on-exit` updates at launch); exit handling honors the CLI `--update-mode` override.
-- Version arguments are preserved across restarts; scheduled-update state resets on every failure; swap failures are logged to `apply-update.log` and keep the pending update for retry.
-- Update status is persisted so the GUI/tray sees check results from the background processor.
-- `auto-update` feature usage is marked on checks and preference saves; old feature-state migration installs all available non-core features, including `auto-update`, `ipc-control`, `autostart`, `tray-ui`, `offline-processing`, and `calibration`.
-- The standalone Feature Manager disables update controls when `auto-update` is uninstalled and honors update timing.
-- The GUI schedules automatic update checks even without a running processor and applies immediate updates when no processor is active.
-- `ipc-control` removal while the processor runs stops the processor cleanly instead of leaving it uncontrollable; `update install` stops the running processor before scheduling the swap.
-- Settings hot-reload no longer caches a signature when the read fails.
+### Setup, MSI, and uninstaller
 
-### GUI, tray, and web preview
+- Setup detects an existing setup install from Apps & Features and upgrades that folder instead of installing a second copy in the default location. `/DIR` still overrides it.
+- Setup and manual uninstall refuse a folder installed by the MSI (`.mu-install` marker `msi`) and explain how to remove it from Settings > Apps > Installed apps.
+- Install and wizard folder validation is consistent: rejects files, non-empty unmarked folders, relative/empty/missing-base paths, invalid folder names, and trailing dots/spaces; supports quoted `/DIR` and `/D=`; centers prompts and keeps the wizard usable at higher DPI.
+- Reinstall cleans old owned shortcuts that were unticked, removes the old auto-start entry when startup is set to Off, and removes a stale Apps & Features entry when `/NOADDREMOVE` is set. Uninstall removes only shortcuts that point at its own install folder.
+- Tray start-with-Windows now installs the `tray-ui` feature with `autostart`, so the tray icon actually appears. An auto-start failure warns after installation instead of failing silently.
+- The `.mu-install` marker has a unique nonce and is written first, so an old asynchronous cleanup cannot delete a fresh reinstall.
+- `uninstall.cmd` works with install paths containing `!` (no delayed expansion) and exits on the same compound line, avoiding cmd.exe read errors after it deletes itself. `/S`, `/KEEP`, `/REMOVE`, `--silent`, and related switches are classified from the parent command line without expanding arguments in batch.
+- Publisher, Manufacturer, and URLInfoAbout are aligned to `VarishVJ` and the GitHub repository. The setup EXE and app now carry complete Windows version metadata: CompanyName, LegalCopyright, FileVersion, and ProductVersion (from `Cargo.toml`).
+- The MSI wizard wording/help matches the setup wizard, accepts `msiexec` exit code 3010, and tests verify the `msi` marker and Publisher. Installer and release smoke tests cover more of the above.
 
-- **Contrast**: `ensure_contrast` chooses black or white by actual contrast (fixes midtone colors); custom themes and all presets enforce readable text, headings, muted text, accents, and selected navigation rows on background, card, and input surfaces.
-- **Eyedropper**: invalid pixel reads no longer apply a stale color; clicks while picking no longer activate Settings controls.
-- **Settings safety**: GUI saves reload the latest `settings.toml` and change only edited fields, so concurrent changes from the CLI/processor are not overwritten. Enrollment saves the selected microphone first.
-- **Recommendations**: auto-save submits only changed fields; dirty day thresholds flush when leaving the tab.
-- **Gated controls**: Isolation and Presence strength sliders are disabled when their features are uninstalled and are not applied/persisted.
-- **Responsiveness**: live status polling, Start/Stop, Apply Sound, and live commands run on background threads instead of blocking the UI thread.
-- **Window shape**: native snapped/maximized windows get square corners; failed region updates do not poison the cache.
-- **Legacy shortcuts**: shortcuts from older releases that launched `--mode tray` are rewritten on GUI startup to open the app normally.
-- **Web preview**: mock enrollment now completes or can be cancelled; contrast helper matches the app.
-- **Tests**: added tests for unknown settings keys, midtone/custom/accent/nav contrast, rendered heading font, line scroll speed, recommendation merging, and picker guard behavior.
+### Core, updater, features, and IPC
 
-### MSI installer
+- Settings saves use the shared cross-process settings lock (`Config::update_settings` / `SETTINGS_LOCK_NAME`) in the GUI, CLI, tray, live processor, feature side effects, and update preferences. The GUI fallbacks keep the same lock, so concurrent edits from two processes no longer overwrite each other.
+- Fixed the `update mode <MODE>` command crashing because its clap argument id collided with the global `--mode` flag. `install --no-open` requires `--ui`. `--save-settings` and update timing changes save under the shared settings lock.
+- Update exit scheduling honors the CLI `--update-mode` and live mode; update status transitions, feature checks, restart arguments with options, and Windows x64 asset selection are fixed; preference saves work without overwriting other settings.
+- The update swap helper re-verifies the staged executable's SHA-256 right before replacing the app. A mismatch logs `staged executable checksum mismatch`, removes the bad staged file and pending metadata, and does not swap.
+- Feature state rejects newer schemas, preserves unknown keys, and uses side-effect locking. The Feature Manager uses locked settings updates, constant-time token checks, and security headers.
+- IPC preserves profile-name case, rejects newlines, and writes the token file atomically. Auto-start values flatten options and CR/LF. Diagnostics use `try_lock`. Benchmark JSON escapes non-finite values and strings. Service wording is corrected.
 
-- Added the missing `InstallUISequence` so the Welcome dialog launches for interactive installs and repairs enter the maintenance flow.
-- `scripts/test-installer.ps1` now matches the MSI product by its actual ProductCode instead of any product named Microphone Utilities.
-- Added the `.mu-install` marker component and uninstall startup cleanup action.
+### GUI, tray, localization, and web preview
+
+- More English/Spanish/German strings, with a parity test for placeholders. Singular/plural fixes in status text.
+- Fixed the Home meter label, accent display and follow behavior, auto-update `last_checked` throttling, keyboard flush while Recommendations are dirty, F5 and color-picker guards, startup-mode re-click, folder-picker cancel ordering, and native maximized/titlebar restore.
+- Neural and AEC controls are gated by installed features and are disabled/not persisted when unavailable. Profile save and profile use run asynchronously through IPC. Enrollment blocks close-to-tray and immediate update.
+- Tray helper: fixed feature gating, update enablement, language handling, and profile handling.
+- Web test preview now matches the app's feature gates, side effects, profiles, enrollment, and disabled controls.
+
+### Audio, DSP, loopback, and ML
+
+- DSP guards for non-finite input, spectral flatness, soft limiting, neural masks, window edges, and bypass transitions, with regression tests.
+- Bypass preserves the noise floor and clears far-end samples. Capture buffering is bounded and sanitizes non-finite samples. Fixed a NaN ITD bug. AEC double-talk handling improved.
+- ML models are validated before use; failures fall back safely to DSP.
+- WASAPI loopback uses proper COM/format lifetime handling (RAII), the full subformat GUID, supports 24-bit and 32-bit formats, sanitizes RMS, and reads unaligned fields safely.
+- Noise-profile storage evicts the oldest entry. The fixture generator now creates deterministic non-silent noise files (about -20 dBFS RMS), and `fixtures/README.md` documents them.
+
+### Docs and tests
+
+- Version 1.0.3 in Cargo, the lockfile, WiX project, README, docs, issue template, and web preview.
+- `TODO.md` now lists only completed work; unscheduled ideas moved to `docs/IDEAS.md`.
+- Known limitations, release checklist, and audio-quality measurements are refreshed.
+- Linux tests: **107 main + 9 setup-stub tests pass**. Windows cross-target check with `--features tray --bins --tests` passes.
 
 ## Honest limitations (read before relying on the AI features)
 
 - Neural isolation/VAD are compact quantized MLPs trained on synthetic features, **not** production speech models. They are optional and off by default; treat them as experimental.
 - AEC needs the Windows WASAPI loopback reference; on non-Windows it runs with a silent reference. Real echo paths and loopback capture were not executed on physical Windows hardware in the release environment.
 - Native Windows GUI rendering, tray menu clicks, WASAPI loopback reconnect, Windows accent live refresh, named-pipe IPC, PowerShell uninstall helpers, and the installers' interactive visuals are compile-checked and/or unit-tested here but should be confirmed on a Windows desktop.
-- The MSI and legacy setup coordinate shared-folder ownership one way: MSI install removes legacy setup files/registration. Installing legacy setup over an MSI copy is not supported and leaves the MSI registration in place.
+- The MSI and setup EXE share the same default install folder. MSI install removes legacy setup files/registration; setup refuses a folder installed by the MSI. Uninstall the MSI copy before installing setup there.
 - Localization covers navigation, main pages, tray, and key status text; some long descriptions and status messages stay in English.
 - Full details: [docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md).
 
@@ -101,19 +111,19 @@ msiexec /i .\microphone-utilities-v1.0.2-windows-x64.msi /qn /norestart INSTALLF
 Each release asset has a matching `.sha256` file, and the main packaged assets are listed in `SHA256SUMS.txt`. Verify the MSI from PowerShell with:
 
 ```powershell
-Get-FileHash .\microphone-utilities-v1.0.2-windows-x64.msi -Algorithm SHA256
+Get-FileHash .\microphone-utilities-v1.0.3-windows-x64.msi -Algorithm SHA256
 ```
 
-Compare the value with `microphone-utilities-v1.0.2-windows-x64.msi.sha256` or `SHA256SUMS.txt`. The exact MSI SHA-256 value is also printed in the release workflow log.
+Compare the value with `microphone-utilities-v1.0.3-windows-x64.msi.sha256` or `SHA256SUMS.txt`. The exact MSI SHA-256 value is also printed in the release workflow log.
 
 ## Assets
 
 | Asset | Description |
 | --- | --- |
-| `microphone-utilities-v1.0.2-windows-x64.msi` | Per-user WiX v7 MSI installer with standard wizard, modern Explorer folder picker, Start Menu + optional Desktop shortcut, Installed apps registration, and clean uninstall. |
-| `microphone-utilities-v1.0.2-windows-x64-setup.exe` | Per-user self-extracting setup EXE with the WinForms wizard (install folder, shortcuts, Start with Windows mode); installs the full native desktop app build. |
-| `microphone-utilities-v1.0.2-windows-x64-tray.zip` | Portable build with the native app, tray helper, and core processor. |
-| `microphone-utilities-v1.0.2-windows-x64-lean.zip` | Portable background/CLI-only build (no window or tray). |
+| `microphone-utilities-v1.0.3-windows-x64.msi` | Per-user WiX v7 MSI installer with standard wizard, modern Explorer folder picker, Start Menu + optional Desktop shortcut, Installed apps registration, and clean uninstall. |
+| `microphone-utilities-v1.0.3-windows-x64-setup.exe` | Per-user self-extracting setup EXE with the WinForms wizard (install folder, shortcuts, Start with Windows mode); installs the full native desktop app build. |
+| `microphone-utilities-v1.0.3-windows-x64-tray.zip` | Portable build with the native app, tray helper, and core processor. |
+| `microphone-utilities-v1.0.3-windows-x64-lean.zip` | Portable background/CLI-only build (no window or tray). |
 | `SHA256SUMS.txt`, `*.sha256` | SHA-256 hashes for the release assets. |
 | `VarishVJ.MicrophoneUtilities*.yaml` | winget manifests (version, installer, en-US locale) with the MSI SHA-256. |
 | `microphone-utilities.json` | Scoop manifest pointing at the tray ZIP with its SHA-256. |
@@ -126,4 +136,4 @@ Compare the value with `microphone-utilities-v1.0.2-windows-x64.msi.sha256` or `
 
 ## History
 
-v1.0.2 builds on v1.0.1 (localization, visual polish, bypass/loopback/profile/IPC fixes), v1.0.0 (feature-complete release: neural AI opt-in, AEC, loopback reference, Calibration page, named profiles, Windows accent, autoscroll, debug capture, benchmark, named-pipe IPC, winget/Scoop, service, localization), v0.9.5 (five themes, accent presets, eyedropper, readable selection tint, Segoe UI Bold headings), v0.9.4 (thin scrollbar, still preview, auto-save recommendations, rounded corners), v0.9.3 (modern GUI polish), v0.9.1 (WiX v7 MSI installer), v0.9.0 (custom titlebar, tray helper, startup modes), and earlier releases.
+v1.0.3 builds on v1.0.2 (security, reliability, and review-fix update), v1.0.1 (localization, visual polish, bypass/loopback/profile/IPC fixes), v1.0.0 (feature-complete release: neural AI opt-in, AEC, loopback reference, Calibration page, named profiles, Windows accent, autoscroll, debug capture, benchmark, named-pipe IPC, winget/Scoop, service, localization), v0.9.5 (five themes, accent presets, eyedropper, readable selection tint, Segoe UI Bold headings), v0.9.4 (thin scrollbar, still preview, auto-save recommendations, rounded corners), v0.9.3 (modern GUI polish), v0.9.1 (WiX v7 MSI installer), v0.9.0 (custom titlebar, tray helper, startup modes), and earlier releases.

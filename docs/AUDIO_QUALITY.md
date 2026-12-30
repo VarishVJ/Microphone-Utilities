@@ -1,7 +1,7 @@
-# Audio quality evidence (v1.0.2)
+# Audio quality evidence (v1.0.3)
 
 This document records the measurable audio-quality and performance evidence that
-ships with v1.0.0. All numbers below were produced in the Linux build environment
+ships with v1.0.3. All numbers below were produced in the Linux build environment
 with the commands shown, so they can be reproduced.
 
 ## Reproduce
@@ -32,7 +32,7 @@ personal data are included:
 | `fixtures/speech-a-white-noisy.wav` | Voice A mixed with white noise |
 | `fixtures/speech-b-tv-clean.wav` | Synthetic speech, voice B |
 | `fixtures/speech-b-tv-noisy.wav` | Voice B mixed with TV-like babble, music tones, and hum |
-| `fixtures/noise-room.wav`, `fixtures/noise-tv.wav` | Noise-only references |
+| `fixtures/noise-room.wav`, `fixtures/noise-tv.wav` | Noise-only references (generated at about -20 dBFS RMS so the noise is audible in the mixed files) |
 
 ## Metrics
 
@@ -51,7 +51,7 @@ personal data are included:
 **PESQ is not bundled** because the ITU-T P.862 reference implementation has
 restrictive licensing. Use an external PESQ tool if your process requires it.
 
-## Results from v1.0.0 (debug build, Linux x64)
+## Results from v1.0.3 (debug build, Linux x64)
 
 The benchmark uses the default untrained generic profile with DSP isolation
 at full strength (`isolation = 1.0`), auto-level off, stereo presence off, and
@@ -60,11 +60,11 @@ the default 1024/256 FFT/hop. Measured on 2026-12-30 with
 
 | Fixture | SI-SDR (dB) | Δ SI-SDR vs noisy (dB) | SNR (dB) | Δ SNR (dB) | SegSNR (dB) | STOI-style | Noisy STOI | µs/frame |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| speech-a-room | -0.44 | -4.29 | 0.34 | -3.60 | 2.73 | 0.648 | 0.683 | 316.3 |
-| speech-a-white | 1.21 | -4.73 | 0.22 | -5.72 | 2.71 | 0.791 | 0.882 | 298.5 |
-| speech-b-tv | -0.25 | -4.07 | 0.46 | -3.34 | 2.79 | 0.613 | 0.706 | 298.5 |
+| speech-a-room | -0.44 | -4.29 | 0.34 | -3.60 | 2.74 | 0.647 | 0.683 | 537.3 |
+| speech-a-white | 1.21 | -4.73 | 0.22 | -5.72 | 2.72 | 0.791 | 0.882 | 632.9 |
+| speech-b-tv | -0.25 | -4.07 | 0.46 | -3.34 | 2.79 | 0.613 | 0.706 | 634.9 |
 
-Average: ~299 µs/frame, ~1.87% of one CPU core at 16 kHz on this machine
+Average: ~602 µs/frame, ~3.76% of one CPU core at 16 kHz on this machine
 (debug build, no optimization). The release build is faster; measure on your
 target hardware for release numbers.
 

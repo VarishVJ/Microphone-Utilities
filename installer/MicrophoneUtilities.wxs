@@ -11,7 +11,7 @@
     without elevation.
   -->
   <Package Name="Microphone Utilities"
-           Manufacturer="Microphone Utilities"
+           Manufacturer="VarishVJ"
            Version="$(var.Version)"
            UpgradeCode="3bdd4028-6523-44b5-9303-1f9d1a064790"
            Scope="perUser"
@@ -19,7 +19,7 @@
            InstallerVersion="500"
            Compressed="yes">
     <SummaryInformation Description="Microphone Utilities installer (per-user)"
-                        Manufacturer="Microphone Utilities" />
+                        Manufacturer="VarishVJ" />
 
     <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
     <MediaTemplate EmbedCab="yes" />

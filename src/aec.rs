@@ -91,14 +91,29 @@ impl Aec {
         let err = mic - echo;
         self.frames += 1;
 
-        // Normalized LMS update. Freeze during strong double-talk: if the mic
-        // signal is far above the estimated echo, updating would train on the
-        // user's voice and diverge.
-        let double_talk = mic * mic > 6.0 * echo * echo + 1e-4 && echo * echo > 1e-8;
-        if !double_talk && ref_energy > 1e-9 {
+        // Normalized LMS update. Freeze during double-talk: updating on a loud
+        // near-end voice (especially after the filter has converged) would
+        // train the echo path on the user's speech and corrupt the filter.
+        // The smoothed mic/echo power ratio catches near-end speech that the
+        // instantaneous 6x test misses; skip the ratio check during the first
+        // ~85 ms so a cold filter can converge from zero weights.
+        let instant_talk = mic * mic > 6.0 * echo * echo + 1e-4 && echo * echo > 1e-8;
+        let smoothed_talk = self.frames > 4096
+            && self.mic_power > 1.6 * self.echo_power + 1e-5;
+        // Strong instantaneous double-talk freezes fully. Mild suspected
+        // double-talk (or an echo-path gain change) slows adaptation instead
+        // of freezing forever, so the filter can still re-converge.
+        let step_scale = if instant_talk {
+            0.0
+        } else if smoothed_talk {
+            0.1
+        } else {
+            1.0
+        };
+        if step_scale > 0.0 && ref_energy > 1e-9 {
             // NLMS: w_k += mu * err * x_k / (||x||^2 + eps). The error already
             // contains the current reference, so no extra reference factor.
-            let step = self.mu * err / (ref_energy + 1e-6);
+            let step = step_scale * self.mu * err / (ref_energy + 1e-6);
             idx = self.pos;
             for w in self.weights.iter_mut() {
                 let x = self.history[idx];
@@ -181,6 +196,42 @@ mod tests {
             reduction_db > 15.0,
             "expected >15 dB echo reduction, got {reduction_db:.1} dB (telemetry {:.1})",
             aec.erle_db()
+        );
+    }
+
+    #[test]
+    fn freezes_adaptation_during_double_talk() {
+        let rate = 48000.0;
+        let reference = signal(144_000, rate);
+        let echo = synthesize_echo(&reference, 9, 0.5);
+        let voice: Vec<f32> = (0..reference.len())
+            .map(|i| {
+                let t = i as f32 / rate;
+                0.22 * (2.0 * PI * 520.0 * t).sin()
+                    + 0.12 * (2.0 * PI * 1040.0 * t + 0.7).sin()
+            })
+            .collect();
+        let mut aec = Aec::new(256, 0.35);
+        // Echo-only convergence.
+        for i in 0..48_000 {
+            aec.process_sample(echo[i], reference[i]);
+        }
+        // Double-talk: near-end voice at a similar level to the echo.
+        for i in 48_000..96_000 {
+            aec.process_sample(echo[i] + voice[i], reference[i]);
+        }
+        // Echo-only again: a frozen filter should still cancel well.
+        let mut mic_e = 0.0f32;
+        let mut out_e = 0.0f32;
+        for i in 96_000..144_000 {
+            let y = aec.process_sample(echo[i], reference[i]);
+            mic_e += echo[i] * echo[i];
+            out_e += y * y;
+        }
+        let reduction_db = 10.0 * (mic_e / out_e.max(1e-12)).log10();
+        assert!(
+            reduction_db > 12.0,
+            "near-end speech corrupted the filter: {reduction_db:.1} dB"
         );
     }
 

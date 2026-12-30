@@ -1,5 +1,5 @@
 /*
- * Test-only visual prototype for the native Microphone Utilities GUI (v1.0.2).
+ * Test-only visual prototype for the native Microphone Utilities GUI (v1.0.3).
  * This file is NOT shipped in the app or installers. It mirrors the native
  * layout, colors, typography, themes, icons, scrollbar, tooltips, Settings,
  * Updates, Features, Recommendations, Calibration, Windows accent, profiles,
@@ -84,7 +84,7 @@ const state = {
   enrollRemaining: 12,
   autoUpdate: true,
   updateMode: 'next-launch',
-  updateMessage: 'You are running v1.0.2, the latest release.',
+  updateMessage: 'You are running v1.0.3, the latest release.',
   recEnabled: true,
   recDays: 30,
   recNever: {},
@@ -362,6 +362,18 @@ function setToast(message) {
   state.toast = message;
 }
 
+function featureInstalled(id) {
+  const f = state.features.find((x) => x.id === id);
+  return !!(f && f.installed);
+}
+
+const SWITCH_FEATURES = {
+  mlEnabled: 'neural-isolation',
+  neuralVad: 'neural-vad',
+  aec: 'echo-cancellation',
+  loopback: 'loopback-reference',
+};
+
 function recomputeRecommendations() {
   const enabled = state.recEnabled;
   return state.features
@@ -406,7 +418,8 @@ function pageHead(title, subtitle) {
 
 function statusCard() {
   const running = state.running;
-  const stats = running
+  const ipc = featureInstalled('ipc-control');
+  const stats = running && ipc
     ? `
       <div class="stats-grid">
         ${[
@@ -440,8 +453,10 @@ function statusCard() {
       </div>
       <div class="live-toggles">
         <button class="btn secondary small" type="button" data-toggle="bypass">Bypass: ${state.bypass ? 'ON' : 'off'}</button>
-        <button class="btn secondary small" type="button" data-toggle="autoLevel">Auto-level: ${state.autoLevel ? 'ON' : 'off'}</button>
-        <button class="btn secondary small" type="button" data-toggle="presence">Stereo presence: ${state.presence ? 'ON' : 'off'}</button>
+        <button class="btn secondary small" type="button" data-toggle="autoLevel" ${featureInstalled('auto-level') ? '' : 'disabled'}>Auto-level: ${state.autoLevel ? 'ON' : 'off'}</button>
+        <button class="btn secondary small" type="button" data-toggle="presence" ${featureInstalled('stereo-presence') ? '' : 'disabled'}>Stereo presence: ${state.presence ? 'ON' : 'off'}</button>
+        <button class="btn secondary small" type="button" data-action="label-me" ${featureInstalled('voice-isolation') ? '' : 'disabled'}>This is me</button>
+        <button class="btn secondary small" type="button" data-action="label-not-me" ${featureInstalled('voice-isolation') ? '' : 'disabled'}>Not me</button>
       </div>`
     : '';
   return `
@@ -459,16 +474,20 @@ function statusCard() {
           </div>
         </div>
         <div class="hero-actions">
-          <button class="btn primary" type="button" data-action="start" ${running ? 'disabled' : ''}>Start</button>
-          <button class="btn secondary" type="button" data-action="stop" ${running ? '' : 'disabled'}>Stop</button>
+          <button class="btn primary" type="button" data-action="start" ${running || !ipc || state.enroll ? 'disabled' : ''}>Start</button>
+          <button class="btn secondary" type="button" data-action="stop" ${running && ipc ? '' : 'disabled'}>Stop</button>
         </div>
       </div>
-      ${running ? '<div class="tip" style="margin-top: 14px">You can minimize or close this window to the tray at any time. The processor keeps running in the background.</div>' : ''}
+      ${!ipc ? '<div class="notice warn" style="margin-top: 14px">Install \'Live IPC control\' in Features to start and stop voice processing from this app.</div>' : ''}
+      ${ipc && running ? '<div class="tip" style="margin-top: 14px">You can minimize or close this window to the tray at any time. The processor keeps running in the background.</div>' : ''}
       ${stats}
     </div>`;
 }
 
 function renderHome() {
+  const voiceOk = featureInstalled('voice-isolation');
+  const autoOk = featureInstalled('auto-level');
+  const presenceOk = featureInstalled('stereo-presence');
   return `
     ${pageHead('Voice processing', 'Control your microphone cleanup and see live status.')}
     ${statusCard()}
@@ -510,18 +529,19 @@ function renderHome() {
       </div>
       <div class="control-row">
         <span class="control-label">Isolation</span>
-        <input class="range" type="range" min="0" max="100" value="${Math.round(state.isolation * 100)}" data-range="isolation" aria-label="Isolation" />
+        <input class="range" type="range" min="0" max="100" value="${Math.round(state.isolation * 100)}" data-range="isolation" aria-label="Isolation" ${voiceOk ? '' : 'disabled'} />
         <input class="num-box" type="text" value="${state.isolation.toFixed(2)}" data-value-for="isolation" readonly aria-label="Isolation value" />
       </div>
       <div class="control-row">
         <span class="control-label">Presence strength</span>
-        <input class="range" type="range" min="0" max="100" value="${Math.round(state.presenceStrength * 100)}" data-range="presenceStrength" aria-label="Presence strength" />
+        <input class="range" type="range" min="0" max="100" value="${Math.round(state.presenceStrength * 100)}" data-range="presenceStrength" aria-label="Presence strength" ${presenceOk ? '' : 'disabled'} />
         <input class="num-box" type="text" value="${state.presenceStrength.toFixed(2)}" data-value-for="presenceStrength" readonly aria-label="Presence value" />
       </div>
       <div class="check-row">
-        <label class="check"><input type="checkbox" data-check="autoLevel" ${state.autoLevel ? 'checked' : ''} /> Auto-level (AGC)</label>
-        <label class="check"><input type="checkbox" data-check="presence" ${state.presence ? 'checked' : ''} /> Stereo presence</label>
+        <label class="check ${autoOk ? '' : 'disabled'}"><input type="checkbox" data-check="autoLevel" ${state.autoLevel ? 'checked' : ''} ${autoOk ? '' : 'disabled'} /> Auto-level (AGC)</label>
+        <label class="check ${presenceOk ? '' : 'disabled'}"><input type="checkbox" data-check="presence" ${state.presence ? 'checked' : ''} ${presenceOk ? '' : 'disabled'} /> Stereo presence</label>
       </div>
+      ${voiceOk && autoOk && presenceOk ? '' : '<div class="tip" style="margin-top: 10px">Some controls are disabled because their feature modules are not installed.</div>'}
       <div class="inline-actions" style="margin-top: 0">
         <button class="btn primary" type="button" data-action="save">Save and apply</button>
       </div>
@@ -541,12 +561,14 @@ function renderHome() {
         <div class="stack-actions">
           <span class="field-label" style="width: auto; flex-basis: auto">Sample length</span>
           <input class="num-box compact" type="text" value="20 s" aria-label="Sample length" readonly />
-          <button class="btn primary" type="button" data-action="enroll" ${state.running ? 'disabled' : ''}>Enroll my voice</button>
+          <button class="btn primary" type="button" data-action="enroll" ${state.running || !voiceOk ? 'disabled' : ''}>Enroll my voice</button>
         </div>
         <div class="tip" style="margin-top: 10px">${
           state.running
             ? 'Stop the processor before enrolling.'
-            : 'Speak naturally for the chosen time. This builds your pitch and voice profile for better isolation.'
+            : !voiceOk
+              ? 'Voice isolation is not installed.'
+              : 'Speak naturally for the chosen time. This builds your pitch and voice profile for better isolation.'
         }</div>`
       }
       <div class="divider"></div>
@@ -558,7 +580,7 @@ function renderHome() {
 }
 
 function renderCalibration() {
-  const running = state.running;
+  const running = state.running && featureInstalled('ipc-control');
   const profiles = state.profiles
     .map(
       (p) => `
@@ -594,7 +616,7 @@ function renderCalibration() {
         <button class="btn secondary" type="button" data-action="label-not-me">NOT ME</button>
         <span class="tip">Labels the most recent voiced frame and saves the profile.</span>
       </div>`
-        : '<div class="tip">Start the processor on Home to see live voice probability, level, and pitch here.</div>'}
+        : '<div class="tip">Start the processor on Home to see live voice probability, level, and pitch here. Live meters need the Live IPC control feature.</div>'}
     </div>
     <div class="card">
       <div class="card-title">Named voice profiles</div>
@@ -636,6 +658,7 @@ function colorRow(label, key, value, pickKey) {
 
 function renderSettings() {
   const accentOn = state.accent === 'windows' ? state.windowsAccent : state.accent;
+  const trayOk = featureInstalled('tray-ui');
   const darkAccent = ensureContrast(accentOn, '#0b0e15', 4.5);
   const lightAccent = ensureContrast(ensureContrast(accentOn, '#ffffff', 4.5), '#f5f6fa', 4.5);
   const darkPrev = { bg: '#0b0e15', panel: '#151a26', border: '#283044', accent: darkAccent, line: '#3a455e' };
@@ -654,7 +677,8 @@ function renderSettings() {
     accent: accentOn,
     line: mixHex(customCard, customInk, 0.3),
   };
-  const systemPrev = state.theme === 'dark' ? darkPrev : lightPrev;
+  const systemDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+  const systemPrev = systemDark ? darkPrev : lightPrev;
   const monoPrev = state.theme === 'dark' ? monoDark : monoLight;
   const themes = [
     ['system', 'System', 'Follow Windows', systemPrev],
@@ -706,29 +730,30 @@ function renderSettings() {
           </button>`
         ).join('')}
       </div>
-      ${colorRow('Custom color', 'accent', state.accent, 'accent')}
+      ${colorRow('Custom color', 'accent', state.accent === 'windows' ? state.windowsAccent : state.accent, 'accent')}
       <div class="tip" style="margin-top:10px">Pick from screen samples any pixel on your desktop. Left-click to pick a color; right-click or Esc cancels.</div>
       ${state.themePref === 'monochrome' ? '<div class="mono-note">The Monochrome theme ignores the accent color and uses grays only.</div>' : ''}
     </div>
     <div class="card">
       <div class="card-title">Audio intelligence</div>
       <div class="card-sub">Optional neural and echo-cancellation stages. Changes save to settings.toml and apply live to a running processor.</div>
-      <div class="switch-row" data-switch="mlEnabled" role="switch" tabindex="0" aria-checked="${state.mlEnabled}">
+      <div class="switch-row ${featureInstalled('neural-isolation') ? '' : 'disabled'}" data-switch="mlEnabled" role="switch" tabindex="${featureInstalled('neural-isolation') ? '0' : '-1'}" aria-checked="${state.mlEnabled}" aria-disabled="${featureInstalled('neural-isolation') ? 'false' : 'true'}">
         <div class="switch-text"><strong>Neural speaker isolation</strong><span>Blends a compact quantized neural mask with the DSP pipeline.</span></div>
         <span class="switch ${state.mlEnabled ? 'on' : ''}"></span>
       </div>
-      <div class="switch-row" data-switch="neuralVad" role="switch" tabindex="0" aria-checked="${state.neuralVad}">
+      <div class="switch-row ${featureInstalled('neural-vad') ? '' : 'disabled'}" data-switch="neuralVad" role="switch" tabindex="${featureInstalled('neural-vad') ? '0' : '-1'}" aria-checked="${state.neuralVad}" aria-disabled="${featureInstalled('neural-vad') ? 'false' : 'true'}">
         <div class="switch-text"><strong>Neural voice activity detection</strong><span>Blends a compact neural VAD probability with the DSP voice detector.</span></div>
         <span class="switch ${state.neuralVad ? 'on' : ''}"></span>
       </div>
-      <div class="switch-row" data-switch="aec" role="switch" tabindex="0" aria-checked="${state.aec}">
+      <div class="switch-row ${featureInstalled('echo-cancellation') ? '' : 'disabled'}" data-switch="aec" role="switch" tabindex="${featureInstalled('echo-cancellation') ? '0' : '-1'}" aria-checked="${state.aec}" aria-disabled="${featureInstalled('echo-cancellation') ? 'false' : 'true'}">
         <div class="switch-text"><strong>Echo cancellation (AEC)</strong><span>NLMS adaptive echo canceller using the Windows loopback reference.</span></div>
         <span class="switch ${state.aec ? 'on' : ''}"></span>
       </div>
-      <div class="switch-row" data-switch="loopback" role="switch" tabindex="0" aria-checked="${state.loopback}">
+      <div class="switch-row ${featureInstalled('loopback-reference') ? '' : 'disabled'}" data-switch="loopback" role="switch" tabindex="${featureInstalled('loopback-reference') ? '0' : '-1'}" aria-checked="${state.loopback}" aria-disabled="${featureInstalled('loopback-reference') ? 'false' : 'true'}">
         <div class="switch-text"><strong>WASAPI loopback reference</strong><span>Learns system audio as not-me so speaker playback is rejected.</span></div>
         <span class="switch ${state.loopback ? 'on' : ''}"></span>
       </div>
+      ${['neural-isolation', 'neural-vad', 'echo-cancellation', 'loopback-reference'].every(featureInstalled) ? '' : '<div class="mono-note">Not installed yet (enable on the Features page): install missing audio-intelligence modules to change these switches.</div>'}
     </div>
     <div class="card">
       <div class="card-title">Language</div>
@@ -750,13 +775,14 @@ function renderSettings() {
     <div class="card">
       <div class="card-title">Window and tray</div>
       <div class="card-sub">Control what happens when you minimize or close the app window.</div>
-      <div class="switch-row" id="tray-switch" role="switch" tabindex="0" aria-checked="${state.closeToTray}">
+      <div class="switch-row ${trayOk ? '' : 'disabled'}" id="tray-switch" role="switch" tabindex="${trayOk ? '0' : '-1'}" aria-checked="${state.closeToTray}" aria-disabled="${trayOk ? 'false' : 'true'}">
         <div class="switch-text">
           <strong>Minimize to tray when I minimize or close the window</strong>
           <span>The app window closes to free UI memory, while the tray icon and audio processor stay available. Turn this off to use the taskbar and close the window normally.</span>
         </div>
         <span class="switch ${state.closeToTray ? 'on' : ''}"></span>
       </div>
+      ${trayOk ? '' : '<div class="mono-note">Install \'System tray controls\' on the Features page to use tray mode.</div>'}
     </div>
     <div class="card">
       <div class="card-title">Start with Windows</div>
@@ -778,7 +804,7 @@ function renderSettings() {
     </div>
     <div class="card">
       <div class="card-title">About</div>
-      <div class="card-sub">Microphone Utilities v1.0.2. Background voice isolation, neural AI, echo cancellation, auto-leveling, and stereo presence.</div>
+      <div class="card-sub">Microphone Utilities v1.0.3. Background voice isolation, neural AI, echo cancellation, auto-leveling, and stereo presence.</div>
       <div class="about-folder mono">Profile and settings folder: C:\\Users\\you\\AppData\\Roaming\\Microphone Utilities\\Microphone Utilities\\config</div>
       <div class="tip" style="margin-top:10px">Shortcuts: Ctrl+1..6 switch pages, F5 refreshes, Esc cancels color picking or autoscroll. Middle-click the page to start autoscroll; click again to stop.</div>
     </div>
@@ -818,19 +844,21 @@ function renderFeatures() {
 }
 
 function renderUpdates() {
+  const updateOk = featureInstalled('auto-update');
   return `
     ${pageHead('Updates', 'Keep Microphone Utilities up to date from GitHub Releases.')}
     <div class="card">
       <div class="card-title">Update status</div>
       <div class="card-sub">${state.updateMessage}</div>
       <div class="tip" style="margin-top: 6px">Last checked: 3 minutes ago.</div>
+      ${updateOk ? '' : '<div class="notice warn" style="margin-top: 10px">Install the \'Automatic updates\' feature on the Features page to check for updates and change update settings.</div>'}
       <div class="inline-actions">
-        <button class="btn primary" type="button" data-action="check">Check for updates</button>
+        <button class="btn primary" type="button" data-action="check" ${updateOk ? '' : 'disabled'}>Check for updates</button>
       </div>
     </div>
     <div class="section-title">Update preferences</div>
     <div class="card">
-      <div class="switch-row" id="update-switch" role="switch" tabindex="0" aria-checked="${state.autoUpdate}">
+      <div class="switch-row ${updateOk ? '' : 'disabled'}" id="update-switch" role="switch" tabindex="${updateOk ? '0' : '-1'}" aria-checked="${state.autoUpdate}" aria-disabled="${updateOk ? 'false' : 'true'}">
         <div class="switch-text">
           <strong>Check for updates automatically</strong>
           <span>Look at GitHub Releases for new versions while the app is open.</span>
@@ -847,7 +875,7 @@ function renderUpdates() {
         ]
           .map(
             ([id, title, desc]) => `
-          <button class="choice-card ${state.updateMode === id ? 'selected' : ''}" type="button" data-mode="${id}">
+          <button class="choice-card ${state.updateMode === id ? 'selected' : ''} ${updateOk ? '' : 'disabled'}" type="button" data-mode="${id}" ${updateOk ? '' : 'disabled'}>
             <span class="radio-dot"></span>
             <span>
               <span class="choice-title">${title}</span>
@@ -897,7 +925,7 @@ function renderRecommendations() {
       </div>
       <div class="days-row">
         <span class="control-label">Unused after</span>
-        <input class="num-box compact" type="number" min="1" max="3650" value="${state.recDays}" data-rec-days aria-label="Days without use" />
+        <input class="num-box compact" type="number" min="1" max="3650" value="${state.recDays}" data-rec-days aria-label="Days without use" ${state.recEnabled ? '' : 'disabled'} />
         <span class="tip" style="margin-top: 0">days without use</span>
       </div>
       <div class="divider"></div>
@@ -967,16 +995,19 @@ function bindPage() {
     el.addEventListener('click', () => {
       const a = el.dataset.action;
       if (a === 'start') {
+        if (!featureInstalled('ipc-control') || state.enroll) return;
         state.running = true;
         state.toast = '';
         render();
       } else if (a === 'stop') {
+        if (!featureInstalled('ipc-control')) return;
         state.running = false;
         state.toast = '';
         render();
       } else if (a === 'enroll') {
+        if (!featureInstalled('voice-isolation') || state.running || state.enroll) return;
         state.enroll = true;
-        state.enrollRemaining = 5;
+        state.enrollRemaining = 12;
         state.toast = '';
         if (enrollTimer) clearInterval(enrollTimer);
         enrollTimer = setInterval(() => {
@@ -992,7 +1023,7 @@ function bindPage() {
             state.enroll = false;
             const profile = state.profiles.find((p) => p.name === state.activeProfile);
             if (profile) profile.me += 1;
-            setToast('Voice profile saved (1 voiced frames).');
+            setToast('Voice profile saved (1 voiced frame).');
           }
           render();
         }, 1000);
@@ -1011,12 +1042,19 @@ function bindPage() {
         setToast('Settings saved and applied.');
         render();
       } else if (a === 'check') {
-        state.updateMessage = 'Update check complete. You are running v1.0.2, the latest release.';
+        if (!featureInstalled('auto-update')) return;
+        state.updateMessage = 'Update check complete. You are running v1.0.3, the latest release.';
         render();
       } else if (a === 'label-me') {
+        if (!featureInstalled('voice-isolation')) return;
+        const active = state.profiles.find((p) => p.name === state.activeProfile);
+        if (active) active.me += 1;
         setToast('Labeled recent audio as ME and updated profile.');
         render();
       } else if (a === 'label-not-me') {
+        if (!featureInstalled('voice-isolation')) return;
+        const active = state.profiles.find((p) => p.name === state.activeProfile);
+        if (active) active.notMe += 1;
         setToast('Labeled recent audio as NOT ME and updated profile.');
         render();
       } else if (a === 'profile-save') {
@@ -1025,10 +1063,17 @@ function bindPage() {
         if (!/^[A-Za-z0-9_-]{1,32}$/.test(name)) {
           setToast('Profile names use letters, digits, - or _ (up to 32 characters).');
         } else {
+          const source = state.profiles.find((p) => p.name === state.activeProfile);
           const existing = state.profiles.find((p) => p.name === name);
-          if (existing) { existing.me += 1; } else { state.profiles.push({ name, me: 1, notMe: 0 }); }
+          if (existing) {
+            existing.me = source ? source.me : existing.me;
+            existing.notMe = source ? source.notMe : existing.notMe;
+          } else {
+            state.profiles.push({ name, me: source ? source.me : 1, notMe: source ? source.notMe : 0 });
+          }
+          state.activeProfile = name;
           state.profileNameDraft = '';
-          setToast(`Saved active profile as '${name}'.`);
+          setToast(`Saved active profile as '${name}' and set it active.`);
         }
         render();
       } else if (a === 'rec-off') {
@@ -1042,7 +1087,10 @@ function bindPage() {
 
   document.querySelectorAll('[data-toggle]').forEach((el) => {
     el.addEventListener('click', () => {
-      state[el.dataset.toggle] = !state[el.dataset.toggle];
+      const key = el.dataset.toggle;
+      if (key === 'autoLevel' && !featureInstalled('auto-level')) return;
+      if (key === 'presence' && !featureInstalled('stereo-presence')) return;
+      state[key] = !state[key];
       render();
     });
   });
@@ -1081,8 +1129,16 @@ function bindPage() {
   document.querySelectorAll('[data-switch]').forEach((el) => {
     const toggle = () => {
       const key = el.dataset.switch;
+      const required = SWITCH_FEATURES[key];
+      if (required && !featureInstalled(required)) return;
       state[key] = !state[key];
-      setToast(`${key} ${state[key] ? 'on' : 'off'}.`);
+      const labels = {
+        mlEnabled: 'Neural speaker isolation',
+        neuralVad: 'Neural voice activity detection',
+        aec: 'Echo cancellation',
+        loopback: 'WASAPI loopback reference',
+      };
+      setToast(`${labels[key] || key} ${state[key] ? 'on' : 'off'}.`);
       render();
     };
     el.addEventListener('click', toggle);
@@ -1091,25 +1147,32 @@ function bindPage() {
     });
   });
 
+  const saveColor = (key, raw) => {
+    const value = normHex(raw);
+    if (!value) return;
+    // Typing the resolved Windows accent into the hex field must not silently
+    // stop following the Windows accent color.
+    if (
+      key === 'accent' &&
+      state.accent === 'windows' &&
+      value === normHex(state.windowsAccent)
+    ) {
+      render();
+      return;
+    }
+    state[key] = value;
+    render();
+  };
+
   // Hex text fields save a valid color immediately; invalid text reverts on blur.
   document.querySelectorAll('[data-hex]').forEach((el) => {
-    el.addEventListener('change', () => {
-      const key = el.dataset.hex;
-      const value = normHex(el.value);
-      if (value) state[key] = value;
-      render();
-    });
+    el.addEventListener('change', () => saveColor(el.dataset.hex, el.value));
   });
 
   // Commit the native color box on change so re-rendering does not close the
   // browser color dialog while the user is still picking.
   document.querySelectorAll('[data-color]').forEach((el) => {
-    el.addEventListener('change', () => {
-      const key = el.dataset.color;
-      const value = normHex(el.value);
-      if (value) state[key] = value;
-      render();
-    });
+    el.addEventListener('change', () => saveColor(el.dataset.color, el.value));
   });
 
   // Eyedropper: uses the browser EyeDropper API when available (Chromium).
@@ -1137,11 +1200,13 @@ function bindPage() {
   });
 
   bindSwitch('tray-switch', () => {
+    if (!featureInstalled('tray-ui')) return;
     state.closeToTray = !state.closeToTray;
     render();
   });
 
   bindSwitch('update-switch', () => {
+    if (!featureInstalled('auto-update')) return;
     state.autoUpdate = !state.autoUpdate;
     render();
   });
@@ -1149,12 +1214,18 @@ function bindPage() {
   bindSwitch('rec-switch', () => {
     state.recEnabled = !state.recEnabled;
     state.recSaved = true;
+    setToast(state.recEnabled ? 'Recommendations turned on.' : 'Recommendations turned off.');
     render();
   });
 
   document.querySelectorAll('[data-startup]').forEach((el) => {
     el.addEventListener('click', () => {
+      if (state.startup === el.dataset.startup) return;
       state.startup = el.dataset.startup;
+      if (state.startup !== 'off') {
+        const autostart = state.features.find((f) => f.id === 'autostart');
+        if (autostart) autostart.installed = true;
+      }
       render();
     });
   });
@@ -1164,17 +1235,32 @@ function bindPage() {
       const f = state.features.find((x) => x.id === el.dataset.feature);
       if (!f) return;
       f.installed = !f.installed;
-      if (state.tab === 'features') {
-        setToast(f.installed ? `${f.name} installed.` : `${f.name} uninstalled.`);
-      } else {
-        state.toast = '';
+      if (!f.installed) {
+        delete state.recNever[f.id];
+        if (f.id === 'auto-level') state.autoLevel = false;
+        if (f.id === 'stereo-presence') state.presence = false;
+        if (f.id === 'voice-isolation') state.isolation = 0;
+        if (f.id === 'neural-isolation') state.mlEnabled = false;
+        if (f.id === 'neural-vad') state.neuralVad = false;
+        if (f.id === 'echo-cancellation') state.aec = false;
+        if (f.id === 'loopback-reference') state.loopback = false;
+        if (f.id === 'autostart') state.startup = 'off';
+        if (f.id === 'tray-ui') state.closeToTray = false;
+        if (f.id === 'ipc-control' && state.running) {
+          state.running = false;
+          setToast(`${f.name} uninstalled. The processor was stopped.`);
+          render();
+          return;
+        }
       }
+      setToast(f.installed ? `${f.name} installed.` : `${f.name} uninstalled.`);
       render();
     });
   });
 
   document.querySelectorAll('[data-mode]').forEach((el) => {
     el.addEventListener('click', () => {
+      if (!featureInstalled('auto-update')) return;
       state.updateMode = el.dataset.mode;
       render();
     });
@@ -1201,13 +1287,38 @@ function bindPage() {
 
   document.querySelectorAll('[data-check]').forEach((el) => {
     el.addEventListener('change', () => {
-      state[el.dataset.check] = el.checked;
+      const key = el.dataset.check;
+      if (key === 'autoLevel' && !featureInstalled('auto-level')) {
+        el.checked = state.autoLevel;
+        return;
+      }
+      if (key === 'presence' && !featureInstalled('stereo-presence')) {
+        el.checked = state.presence;
+        return;
+      }
+      state[key] = el.checked;
+      render();
     });
   });
+
+  const profileName = document.getElementById('profile-name');
+  if (profileName) {
+    profileName.addEventListener('input', () => {
+      state.profileNameDraft = profileName.value;
+    });
+    profileName.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        const save = document.querySelector('[data-action="profile-save"]');
+        if (save) save.click();
+      }
+    });
+  }
 
   const recDays = document.querySelector('[data-rec-days]');
   if (recDays) {
     recDays.addEventListener('change', () => {
+      if (!state.recEnabled) return;
       const parsed = parseInt(recDays.value, 10);
       state.recDays = Number.isFinite(parsed) ? Math.max(1, Math.min(3650, parsed)) : 30;
       state.recSaved = true;

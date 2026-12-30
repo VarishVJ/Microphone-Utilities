@@ -56,7 +56,12 @@ pub fn hidden_launcher_path() -> Result<PathBuf> {
 /// VBScript that runs `command` with window style 0 (hidden) and returns
 /// immediately. Double quotes inside the command are VBScript-escaped.
 pub fn vbs_script(command: &str) -> String {
-    let escaped = command.replace('"', "\"\"");
+    // VBScript string literals cannot span lines; flatten any control line
+    // breaks from unusual command-line arguments so the wrapper stays valid.
+    let flattened = command
+        .replace("\r\n", " ")
+        .replace(['\r', '\n'], " ");
+    let escaped = flattened.replace('"', "\"\"");
     format!(
         "Option Explicit\r\nDim shell\r\nSet shell = CreateObject(\"WScript.Shell\")\r\nshell.Run \"{}\", 0, False\r\n",
         escaped
@@ -166,6 +171,13 @@ const VALUE_OPTIONS: &[&str] = &[
     "--noise-gate-strength",
     "--noise-gate-attack",
     "--profile",
+    "--update-mode",
+    "--ml-strength",
+    "--ml-model",
+    "--vad-model",
+    "--aec-taps",
+    "--debug-max-files",
+    "--debug-seconds",
     "--seconds",
     "--sample-out",
     "--as",
@@ -912,6 +924,17 @@ mod tests {
                 "--stats"
             ]
         );
+    }
+
+    #[test]
+    fn vbs_script_flattens_control_breaks_and_escapes_quotes() {
+        let script = vbs_script("\"C:\\My App\\mu.exe\" --input \"a\"\r\nb\"");
+        assert!(script.contains("shell.Run \""));
+        assert!(!script.contains("\r\nb"));
+        assert!(script.contains("--input \"\"a\"\" b\"\""));
+        // Exactly one shell.Run line plus the expected header lines.
+        assert_eq!(script.matches("shell.Run").count(), 1);
+        assert_eq!(script.lines().count(), 4);
     }
 
     #[test]

@@ -1,4 +1,5 @@
-//! Opt-in, bounded debug capture (`--record-debug <DIR>`).
+//! Opt-in, bounded debug capture (`--record-debug`; choose bounds with
+//! `--debug-max-files` and `--debug-seconds`).
 //!
 //! The audio thread only copies raw and processed hops into preallocated
 //! in-memory rings (never allocates, never touches disk). A background writer
@@ -141,7 +142,10 @@ impl DebugRecorder {
         if self.disabled.load(Ordering::Relaxed) {
             return;
         }
-        self.inner.lock().push(raw, processed);
+        // Never block the real-time audio thread on the writer's snapshot copy.
+        if let Some(mut inner) = self.inner.try_lock() {
+            inner.push(raw, processed);
+        }
     }
 
     /// Writer-thread snapshot: last `snippet_seconds` of buffered audio.
@@ -435,6 +439,21 @@ mod tests {
         assert_eq!(reader.spec().channels, 1);
         assert_eq!(reader.spec().sample_rate, 48_000);
         assert_eq!(reader.len(), 4800);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn push_hop_skips_instead_of_blocking_when_snapshot_holds_the_lock() {
+        let dir = temp_dir("trylock");
+        let rec = DebugRecorder::new(DebugConfig::new(dir.clone()));
+        let guard = rec.inner.lock();
+        rec.push_hop(&[0.5; 128], &[0.25; 128]);
+        drop(guard);
+        let (raw, processed) = rec.snapshot(48_000);
+        assert!(raw.is_empty() && processed.is_empty());
+        rec.push_hop(&[0.5; 128], &[0.25; 128]);
+        let (raw, _) = rec.snapshot(48_000);
+        assert_eq!(raw.len(), 128);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

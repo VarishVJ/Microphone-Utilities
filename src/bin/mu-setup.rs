@@ -151,24 +151,31 @@ fn read_embedded_payload() -> Result<Vec<PayloadEntry>> {
 }
 
 fn usage() -> &'static str {
-    "Microphone Utilities Setup\n\
-     \n\
-     Usage: microphone-utilities-setup.exe [options]\n\
-     \n     \
-     Options:\n\
-       /S, --silent             Install without prompts (no auto-start/desktop shortcut)\n\
-       /DIR=<path>, --dir <path> Install directory (default: %LOCALAPPDATA%\\Programs\\Microphone Utilities)\n\
-       /NOUI, --no-ui           Use console prompts instead of the graphical setup window\n\
-       /AUTOSTART, --autostart  Start only the background core at logon (no window, no tray icon)\n\
-       /AUTOSTART_TRAY, --autostart-tray  Start the core with a tray icon at logon (no window)\n\
-       /STARTUP=<off|core|tray>, --startup <mode>  Choose the logon startup mode\n\
-       /NOAUTOSTART             Do not enable auto-start (silent default)\n\
-       /DESKTOP, --desktop      Create a Desktop shortcut\n\
-       /NODESKTOP               Do not create a Desktop shortcut (silent default)\n\
-       /STARTMENU, --start-menu Create a Start Menu shortcut (interactive default)\n\
-       /NOSTARTMENU, --no-start-menu  Skip the Start Menu shortcut\n\
-       /NOADDREMOVE             Do not register in Apps & Features\n\
-       /?, --help, -h           Show this help"
+    r#"Microphone Utilities Setup
+
+Usage: microphone-utilities-setup.exe [options]
+
+Options:
+  /S, --silent                       Install without prompts (Start Menu shortcut on;
+                                     no auto-start and no Desktop shortcut)
+  /DIR=<path>, /D=<path>, --dir <path>
+                                     Install directory (default: the existing setup
+                                     install folder, else
+                                     %LOCALAPPDATA%\Programs\Microphone Utilities)
+  /NOUI, --no-ui                     Use console prompts instead of the graphical
+                                     setup window
+  /AUTOSTART, --autostart            Start only the background core at logon
+                                     (no window, no tray icon)
+  /AUTOSTART_TRAY, --autostart-tray  Start the core with a tray icon at logon (no window)
+  /STARTUP=<off|core|tray>, --startup <mode>
+                                     Choose the logon startup mode
+  /NOAUTOSTART                       Do not enable auto-start (silent default)
+  /DESKTOP, --desktop                Create a Desktop shortcut
+  /NODESKTOP                         Do not create a Desktop shortcut (silent default)
+  /STARTMENU, --start-menu           Create a Start Menu shortcut (interactive default)
+  /NOSTARTMENU, --no-start-menu      Skip the Start Menu shortcut
+  /NOADDREMOVE                       Do not register in Apps & Features
+  /?, --help, -h                     Show this help"#
 }
 
 fn parse_args(args: &[String]) -> Result<Options> {
@@ -211,17 +218,19 @@ fn parse_args(args: &[String]) -> Result<Options> {
             "/noui" | "--no-ui" => o.no_ui = true,
             "/dir" | "--dir" | "/d" => {
                 let v = take_next(&mut i, raw)?;
-                if v.trim().is_empty() {
+                let v = v.trim().trim_matches('"');
+                if v.is_empty() {
                     bail!("install directory cannot be empty");
                 }
                 o.dir = Some(PathBuf::from(v));
             }
             _ if lower.starts_with("--dir=") || lower.starts_with("/dir=") || lower.starts_with("/d=") => {
                 let (_, v) = raw.split_once('=').unwrap();
-                if v.trim().is_empty() {
+                let v = v.trim().trim_matches('"');
+                if v.is_empty() {
                     bail!("install directory cannot be empty");
                 }
-                o.dir = Some(PathBuf::from(v.trim_matches('"')));
+                o.dir = Some(PathBuf::from(v));
             }
             _ => bail!("unknown option '{}'; use --help for usage", raw),
         }
@@ -314,7 +323,7 @@ fn write_install_file(dest: &Path, data: &[u8]) -> Result<()> {
         if let Err(e) = std::fs::remove_file(dest) {
             let _ = std::fs::remove_file(&tmp);
             return Err(anyhow!(
-                "could not replace {} ({e}); is Microphone Utilities still running? Stop it with `microphone-utilities send quit` and try again",
+                "could not replace {} ({e}); close the Microphone Utilities window and tray icon, stop the processor, and try again",
                 dest.display()
             ));
         }
@@ -322,7 +331,7 @@ fn write_install_file(dest: &Path, data: &[u8]) -> Result<()> {
     if let Err(e) = std::fs::rename(&tmp, dest) {
         let _ = std::fs::remove_file(&tmp);
         return Err(anyhow!(
-            "failed to install {}: {e}; is Microphone Utilities still running?",
+            "failed to install {}: {e}; close the Microphone Utilities window and tray icon, stop the processor, and try again",
             dest.display()
         ));
     }
@@ -396,8 +405,128 @@ fn reg_add(key: &str, value: &str, kind: &str, data: &str) -> Result<()> {
     Ok(())
 }
 
-fn batch_escape_path(path: &Path) -> String {
-    path.to_string_lossy().replace('%', "%%")
+fn read_install_marker(install_dir: &Path) -> Option<String> {
+    std::fs::read_to_string(install_dir.join(INSTALL_MARKER))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Parse the `InstallLocation` value from `reg query` output. The value can
+/// contain spaces, so only the leading value name and type are split off.
+fn parse_reg_install_location(output: &str) -> Option<PathBuf> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("InstallLocation") else {
+            continue;
+        };
+        if !rest.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let rest = rest.trim_start();
+        let Some(after_type) = rest.strip_prefix("REG_SZ") else {
+            continue;
+        };
+        if !after_type.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let value = after_type.trim().trim_matches('"');
+        if !value.is_empty() {
+            return Some(PathBuf::from(value));
+        }
+    }
+    None
+}
+
+/// Folder of an existing setup (not MSI) install from Apps & Features, so an
+/// upgrade or reinstall updates that folder instead of creating a second copy.
+#[cfg(windows)]
+fn existing_setup_install_dir() -> Option<PathBuf> {
+    let (ok, out, _) = run_hidden(
+        "reg",
+        &[
+            "query".into(),
+            UNINSTALL_KEY.into(),
+            "/v".into(),
+            "InstallLocation".into(),
+        ],
+    )
+    .ok()?;
+    if !ok {
+        return None;
+    }
+    let dir = parse_reg_install_location(&out)?;
+    if !dir.is_absolute() || !dir.is_dir() {
+        return None;
+    }
+    match read_install_marker(&dir) {
+        Some(marker) if marker != "msi" => Some(dir),
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+fn existing_setup_install_dir() -> Option<PathBuf> {
+    None
+}
+
+/// Marker written by this setup run. The version is followed by a unique
+/// nonce so an old asynchronous uninstall cleanup cannot delete a fresh
+/// reinstall of the same version.
+fn install_marker_value(version: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{version}#{}-{nanos}", std::process::id())
+}
+
+fn remove_shortcut_if_owned(folder_kind: &str, exe: &Path) -> Result<()> {
+    let exe_s = ps_escape(&exe.to_string_lossy());
+    let script = format!(
+        "$lnk = Join-Path ([Environment]::GetFolderPath('{folder_kind}')) 'Microphone Utilities.lnk'; \
+         if (Test-Path -LiteralPath $lnk) {{ \
+           $ws = New-Object -ComObject WScript.Shell; \
+           $s = $ws.CreateShortcut($lnk); \
+           if ($s.TargetPath -ieq '{exe_s}') {{ Remove-Item -LiteralPath $lnk -Force }} \
+         }}"
+    );
+    let (ok, out, err) = run_hidden(
+        "powershell",
+        &[
+            "-NoProfile".into(),
+            "-NonInteractive".into(),
+            "-ExecutionPolicy".into(),
+            "Bypass".into(),
+            "-Command".into(),
+            script,
+        ],
+    )?;
+    if !ok {
+        bail!(
+            "failed to remove the {folder_kind} shortcut: {} {}",
+            out.trim(),
+            err.trim()
+        );
+    }
+    Ok(())
+}
+
+/// Remove a previous setup installation's logon auto-start entry (HKCU Run
+/// value + hidden launcher). Used when a reinstall chooses "Off".
+fn remove_autostart(exe: &Path) -> Result<()> {
+    let (ok, out, err) = run_hidden(
+        &exe.to_string_lossy(),
+        &["--uninstall-autostart".to_string()],
+    )?;
+    if !ok {
+        bail!("auto-start removal failed: {} {}", out.trim(), err.trim());
+    }
+    Ok(())
+}
+
+fn reg_delete_key(key: &str) {
+    let _ = run_hidden("reg", &["delete".into(), key.into(), "/f".into()]);
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -490,7 +619,7 @@ function Show-NewFolderDialog([string]$base) {
   $dlg.Controls.Add($cancel)
   $dlg.AcceptButton = $ok
   $dlg.CancelButton = $cancel
-  if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+  if ($dlg.ShowDialog($form) -eq [System.Windows.Forms.DialogResult]::OK) {
     return $box.Text.Trim()
   }
   return $null
@@ -505,6 +634,8 @@ try {
   }
 } catch {}
 $form.StartPosition = 'CenterScreen'
+$form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Dpi
+$form.AutoScaleDimensions = New-Object System.Drawing.SizeF(96, 96)
 $form.ClientSize = New-Object System.Drawing.Size(684, 608)
 $form.FormBorderStyle = 'FixedDialog'
 $form.MaximizeBox = $false
@@ -653,7 +784,7 @@ $startupLabel.AutoSize = $true
 $startupCard.Controls.Add($startupLabel)
 
 $startupHint = New-Object System.Windows.Forms.Label
-$startupHint.Text = 'Runs in the background when you sign in. No app window opens.'
+$startupHint.Text = 'Runs in the background when you sign in to Windows. No app window opens.'
 $startupHint.ForeColor = $mutedColor
 $startupHint.Font = New-Object System.Drawing.Font('Segoe UI', 9)
 $startupHint.Location = New-Object System.Drawing.Point(20, 36)
@@ -730,19 +861,23 @@ $browse.Add_Click({
 })
 
 $newFolder.Add_Click({
-  $base = $pathBox.Text.Trim()
+  $base = $pathBox.Text.Trim().Trim('"')
   if (-not $base) { $base = $default_install }
   try {
+    if (-not [System.IO.Path]::IsPathRooted($base)) {
+      [System.Windows.Forms.MessageBox]::Show('Enter a full path such as C:\Users\You\AppData\Local\Programs\Microphone Utilities.', 'Microphone Utilities Setup') | Out-Null
+      return
+    }
     $base = [System.IO.Path]::GetFullPath($base)
-    [System.IO.Directory]::CreateDirectory($base) | Out-Null
   } catch {
     [System.Windows.Forms.MessageBox]::Show("Could not open the current folder:`n$($_.Exception.Message)", 'Microphone Utilities Setup') | Out-Null
     return
   }
   $name = Show-NewFolderDialog $base
   if (-not $name) { return }
-  if ($name.IndexOfAny([System.IO.Path]::GetInvalidFileNameChars()) -ge 0 -or $name -eq '.' -or $name -eq '..') {
-    [System.Windows.Forms.MessageBox]::Show('Enter a valid folder name (no \ / : * ? " < > | characters).', 'Microphone Utilities Setup') | Out-Null
+  $name = $name.Trim()
+  if (-not $name -or $name.IndexOfAny([System.IO.Path]::GetInvalidFileNameChars()) -ge 0 -or $name -eq '.' -or $name -eq '..' -or $name.EndsWith('.') -or $name.EndsWith(' ')) {
+    [System.Windows.Forms.MessageBox]::Show('Enter a valid folder name (no \ / : * ? " < > | characters, and no trailing dot or space).', 'Microphone Utilities Setup') | Out-Null
     return
   }
   $target = Join-Path $base $name
@@ -760,6 +895,10 @@ $installBtn.Add_Click({
     [System.Windows.Forms.MessageBox]::Show('Choose an install folder.', 'Microphone Utilities Setup') | Out-Null
     return
   }
+  if (-not [System.IO.Path]::IsPathRooted($dir)) {
+    [System.Windows.Forms.MessageBox]::Show('Enter a full folder path starting with a drive letter, such as C:\Users\You\AppData\Local\Programs\Microphone Utilities.', 'Microphone Utilities Setup') | Out-Null
+    return
+  }
   try {
     $full = [System.IO.Path]::GetFullPath($dir)
   } catch {
@@ -769,6 +908,24 @@ $installBtn.Add_Click({
   if ([System.IO.File]::Exists($full)) {
     [System.Windows.Forms.MessageBox]::Show('The selected path is a file, not a folder.', 'Microphone Utilities Setup') | Out-Null
     return
+  }
+  if ([System.IO.Directory]::Exists($full)) {
+    $marker = Join-Path $full '.mu-install'
+    if ([System.IO.File]::Exists($marker)) {
+      $markerText = ''
+      try { $markerText = ([System.IO.File]::ReadAllText($marker)).Trim() } catch {}
+      if ($markerText -eq 'msi') {
+        [System.Windows.Forms.MessageBox]::Show('This folder contains a Microphone Utilities MSI installation. Uninstall it from Settings > Apps > Installed apps, or choose a different folder.', 'Microphone Utilities Setup') | Out-Null
+        return
+      }
+    } else {
+      $entries = @()
+      try { $entries = [System.IO.Directory]::GetFileSystemEntries($full) } catch { $entries = @('?') }
+      if ($entries.Count -gt 0) {
+        [System.Windows.Forms.MessageBox]::Show('That folder is not empty and is not an existing Microphone Utilities setup installation. Choose an empty folder or the existing setup install folder.', 'Microphone Utilities Setup') | Out-Null
+        return
+      }
+    }
   }
   $startupChoice = 'off'
   if ($startCore.Checked) { $startupChoice = 'core' }
@@ -927,9 +1084,9 @@ fn uninstall_cmd_script() -> String {
     // uninstaller may delete this .cmd file before cmd.exe returns, so cmd must
     // not read another line from disk after Powershell exits (that prints
     // "The system cannot find the path specified" and returns exit code 1).
+    // No delayed expansion: it would corrupt an install path containing `!`.
     "@echo off\r\n\
-     setlocal EnableDelayedExpansion\r\n\
-     powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%~dp0uninstall.ps1\" & exit /b !ERRORLEVEL!\r\n"
+     powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%~dp0uninstall.ps1\" & if errorlevel 1 (exit /b 1) else (exit /b 0)\r\n"
         .to_string()
 }
 
@@ -937,9 +1094,8 @@ fn uninstall_cmd_script() -> String {
 /// classified from the parent cmd.exe command line with regex matching only.
 /// In ask mode the fallback shows a native Yes/No prompt and never deletes
 /// files without consent.
-fn uninstall_ps1_script(install_dir: &Path) -> String {
+fn uninstall_ps1_script(install_dir: &Path, marker_text: &str) -> String {
     let dir = ps_escape(&install_dir.to_string_lossy());
-    let marker_text = format!("{}\n", env!("CARGO_PKG_VERSION"));
     let marker = ps_escape(marker_text.trim());
     let cleanup = format!(
         "Start-Sleep -Milliseconds 2500; $d = '{dir}'; for ($i = 0; $i -lt 60; $i++) {{ if (-not (Test-Path -LiteralPath $d)) {{ break }}; $m = Get-Content -LiteralPath (Join-Path $d '.mu-install') -Raw -ErrorAction SilentlyContinue; if ($null -eq $m -or $m.Trim() -ne '{marker}') {{ break }}; Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500 }}"
@@ -966,8 +1122,18 @@ fn uninstall_ps1_script(install_dir: &Path) -> String {
          Write-Host 'The app executable could not run uninstall; removing startup, registration, and shortcuts directly.'\r\n\
          Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name '{RUN_VALUE}' -ErrorAction SilentlyContinue\r\n\
          Remove-Item -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Microphone Utilities' -Recurse -Force -ErrorAction SilentlyContinue\r\n\
-         Remove-Item -LiteralPath (Join-Path ([Environment]::GetFolderPath('Programs')) 'Microphone Utilities.lnk') -Force -ErrorAction SilentlyContinue\r\n\
-         Remove-Item -LiteralPath (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Microphone Utilities.lnk') -Force -ErrorAction SilentlyContinue\r\n\
+         foreach ($folder in @('Programs', 'Desktop')) {{\r\n\
+           $lnk = Join-Path ([Environment]::GetFolderPath($folder)) 'Microphone Utilities.lnk'\r\n\
+           if (Test-Path -LiteralPath $lnk) {{\r\n\
+             $owned = $false\r\n\
+             try {{\r\n\
+               $s = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)\r\n\
+               $target = [string]$s.TargetPath\r\n\
+               $owned = $target -and $target.StartsWith($dir + '\\', [System.StringComparison]::OrdinalIgnoreCase)\r\n\
+             }} catch {{ }}\r\n\
+             if ($owned) {{ Remove-Item -LiteralPath $lnk -Force -ErrorAction SilentlyContinue }}\r\n\
+           }}\r\n\
+         }}\r\n\
          Remove-Item -LiteralPath (Join-Path $env:APPDATA 'Microphone Utilities\\Microphone Utilities\\config\\autostart-hidden.vbs') -Force -ErrorAction SilentlyContinue\r\n\
          if ($mode -eq 'ask') {{\r\n\
            Add-Type -AssemblyName System.Windows.Forms\r\n\
@@ -987,7 +1153,11 @@ fn uninstall_ps1_script(install_dir: &Path) -> String {
 
 #[cfg(test)]
 fn uninstall_script(install_dir: &Path) -> String {
-    format!("{}\n{}", uninstall_cmd_script(), uninstall_ps1_script(install_dir))
+    format!(
+        "{}\n{}",
+        uninstall_cmd_script(),
+        uninstall_ps1_script(install_dir, &format!("{}#test", env!("CARGO_PKG_VERSION")))
+    )
 }
 
 fn civil_from_days(days: i64) -> (i32, u32, u32) {
@@ -1017,11 +1187,23 @@ fn enable_autostart(exe: &Path, mode: StartupMode) -> Result<()> {
     if mode == StartupMode::Off {
         return Ok(());
     }
-    // Ensure the feature segment is installed, then create the hidden VBS/Run entry.
-    let _ = hidden_command(&exe.to_string_lossy())
-        .args(["features", "install", "autostart"])
-        .output()
+    // Ensure the feature segments are installed, then create the hidden VBS/Run entry.
+    // Tray startup also needs tray-ui, otherwise the helper exits without a tray icon.
+    let feature_list = if mode == StartupMode::Tray {
+        "autostart,tray-ui"
+    } else {
+        "autostart"
+    };
+    let features = vec!["features".to_string(), "install".to_string(), feature_list.to_string()];
+    let (ok, out, err) = run_hidden(&exe.to_string_lossy(), &features)
         .with_context(|| format!("failed to run {}", exe.display()))?;
+    if !ok {
+        bail!(
+            "could not enable the required features: {} {}",
+            out.trim(),
+            err.trim()
+        );
+    }
     let mut cmd = hidden_command(&exe.to_string_lossy());
     cmd.arg("--install-autostart");
     if mode == StartupMode::Tray {
@@ -1049,14 +1231,20 @@ fn install(opts: &Options, entries: Vec<PayloadEntry>) -> Result<()> {
         .remove("microphone-utilities.exe")
         .ok_or_else(|| anyhow!("setup payload is missing microphone-utilities.exe"))?;
     let version = env!("CARGO_PKG_VERSION");
+    let previous_dir = existing_setup_install_dir();
     #[allow(unused_mut)]
     let mut wizard: Option<WizardResult> = None;
     #[cfg(windows)]
     if !opts.silent && !opts.no_ui {
         let default_dir = default_install_dir()?;
+        let initial_dir = opts
+            .dir
+            .clone()
+            .or_else(|| previous_dir.clone())
+            .unwrap_or_else(|| default_dir.clone());
         wizard = run_setup_wizard(
             &default_dir,
-            opts.dir.as_deref().unwrap_or(&default_dir),
+            &initial_dir,
             opts.startup.unwrap_or(StartupMode::Off),
             opts.desktop.unwrap_or(false),
             opts.start_menu.unwrap_or(true),
@@ -1085,6 +1273,8 @@ fn install(opts: &Options, entries: Vec<PayloadEntry>) -> Result<()> {
             .ok_or_else(|| anyhow!("setup wizard did not return an install directory"))?
     } else if let Some(d) = &opts.dir {
         d.clone()
+    } else if let Some(d) = previous_dir {
+        d
     } else {
         default_install_dir()?
     };
@@ -1094,12 +1284,18 @@ fn install(opts: &Options, entries: Vec<PayloadEntry>) -> Result<()> {
             install_dir.display()
         );
     }
-    let has_marker = install_dir.join(INSTALL_MARKER).is_file();
+    let existing_marker = read_install_marker(&install_dir);
+    let existing_install = existing_marker.is_some();
+    if existing_marker.as_deref() == Some("msi") {
+        bail!(
+            "Microphone Utilities is installed in this folder by the MSI installer. Uninstall it from Settings > Apps > Installed apps, or choose a different folder."
+        );
+    }
     if install_dir.is_dir() {
         let non_empty = std::fs::read_dir(&install_dir)
             .map(|mut it| it.next().is_some())
             .unwrap_or(false);
-        if non_empty && !has_marker {
+        if non_empty && !existing_install {
             bail!(
                 "install folder is not empty and is not an existing Microphone Utilities installation: {}. Choose an empty folder or an existing installation folder.",
                 install_dir.display()
@@ -1144,6 +1340,14 @@ fn install(opts: &Options, entries: Vec<PayloadEntry>) -> Result<()> {
 
     std::fs::create_dir_all(&install_dir)
         .with_context(|| format!("failed to create install directory {}", install_dir.display()))?;
+    // Write the unique marker first. An uninstall cleanup helper from an older
+    // install compares this value and stops when it changes, so it cannot
+    // delete files while a reinstall is in progress.
+    let marker_path = install_dir.join(INSTALL_MARKER);
+    let marker_value = install_marker_value(version);
+    std::fs::write(&marker_path, format!("{marker_value}\n"))
+        .with_context(|| format!("failed to write {}", marker_path.display()))?;
+
     let exe_path = install_dir.join("microphone-utilities.exe");
     write_install_file(&exe_path, &exe_bytes)?;
     let mut installed_docs = Vec::new();
@@ -1157,19 +1361,24 @@ fn install(opts: &Options, entries: Vec<PayloadEntry>) -> Result<()> {
     std::fs::write(&uninstall_path, uninstall_cmd_script())
         .with_context(|| format!("failed to write {}", uninstall_path.display()))?;
     let uninstall_ps1_path = install_dir.join("uninstall.ps1");
-    std::fs::write(&uninstall_ps1_path, uninstall_ps1_script(&install_dir))
+    std::fs::write(&uninstall_ps1_path, uninstall_ps1_script(&install_dir, &marker_value))
         .with_context(|| format!("failed to write {}", uninstall_ps1_path.display()))?;
-    let marker_path = install_dir.join(INSTALL_MARKER);
-    std::fs::write(&marker_path, format!("{}\n", version))
-        .with_context(|| format!("failed to write {}", marker_path.display()))?;
 
     if start_menu {
         create_shortcut("Programs", &exe_path, "", &install_dir)
             .context("failed to create Start Menu shortcut")?;
+    } else if existing_install {
+        if let Err(e) = remove_shortcut_if_owned("Programs", &exe_path) {
+            eprintln!("Warning: could not remove the previous Start Menu shortcut: {e:#}");
+        }
     }
     if desktop {
         create_shortcut("Desktop", &exe_path, "", &install_dir)
             .context("failed to create Desktop shortcut")?;
+    } else if existing_install {
+        if let Err(e) = remove_shortcut_if_owned("Desktop", &exe_path) {
+            eprintln!("Warning: could not remove the previous Desktop shortcut: {e:#}");
+        }
     }
 
     if !opts.no_add_remove {
@@ -1192,7 +1401,8 @@ fn install(opts: &Options, entries: Vec<PayloadEntry>) -> Result<()> {
         let estimated_kb = (size_bytes / 1024).max(1);
         reg_add(UNINSTALL_KEY, "DisplayName", "REG_SZ", "Microphone Utilities")?;
         reg_add(UNINSTALL_KEY, "DisplayVersion", "REG_SZ", version)?;
-        reg_add(UNINSTALL_KEY, "Publisher", "REG_SZ", "Microphone Utilities")?;
+        reg_add(UNINSTALL_KEY, "Publisher", "REG_SZ", "VarishVJ")?;
+        reg_add(UNINSTALL_KEY, "URLInfoAbout", "REG_SZ", "https://github.com/VarishVJ/Microphone-Utilities")?;
         reg_add(UNINSTALL_KEY, "InstallLocation", "REG_SZ", &dir_s)?;
         reg_add(UNINSTALL_KEY, "InstallDate", "REG_SZ", &install_date_string())?;
         reg_add(
@@ -1211,8 +1421,12 @@ fn install(opts: &Options, entries: Vec<PayloadEntry>) -> Result<()> {
         )?;
         reg_add(UNINSTALL_KEY, "NoModify", "REG_DWORD", "1")?;
         reg_add(UNINSTALL_KEY, "NoRepair", "REG_DWORD", "1")?;
+    } else if existing_install {
+        // A reinstall with /NOADDREMOVE must not leave the old Apps & Features entry.
+        reg_delete_key(UNINSTALL_KEY);
     }
 
+    let mut autostart_error: Option<String> = None;
     if autostart {
         if let Err(e) = enable_autostart(&exe_path, startup) {
             eprintln!(
@@ -1220,10 +1434,37 @@ fn install(opts: &Options, entries: Vec<PayloadEntry>) -> Result<()> {
                 install_dir.display(),
                 e
             );
-            eprintln!("You can enable it later with `\"{}\" --install-autostart` (after installing the autostart feature).", exe_path.display());
-            return Err(e.context("auto-start setup failed"));
+            eprintln!(
+                "You can enable Start with Windows later in Settings > Start with Windows, or with `\"{}\" --install-autostart`.",
+                exe_path.display()
+            );
+            autostart_error = Some(format!("{e:#}"));
+        }
+    } else if existing_install {
+        // A reinstall that turns startup Off must clear the old Run entry/VBS.
+        if let Err(e) = remove_autostart(&exe_path) {
+            eprintln!("Warning: could not remove the previous logon auto-start entry: {e:#}");
         }
     }
+
+    let launch_hint = match (start_menu, desktop) {
+        (true, true) => "Launch Microphone Utilities from the Start Menu or Desktop shortcut to open the app window, or run `microphone-utilities enroll` to train your voice profile.".to_string(),
+        (true, false) => "Launch Microphone Utilities from the Start Menu shortcut to open the app window, or run `microphone-utilities enroll` to train your voice profile.".to_string(),
+        (false, true) => "Launch Microphone Utilities from the Desktop shortcut to open the app window, or run `microphone-utilities enroll` to train your voice profile.".to_string(),
+        (false, false) => format!(
+            "Launch Microphone Utilities by running \"{}\" (or `\"{}\" ui`) to open the app window, or run `microphone-utilities enroll` to train your voice profile.",
+            exe_path.display(),
+            exe_path.display()
+        ),
+    };
+    let startup_summary = if autostart {
+        match &autostart_error {
+            Some(err) => format!("not enabled (failed: {err})"),
+            None => format!("enabled ({})", startup.label()),
+        }
+    } else {
+        "not enabled".to_string()
+    };
 
     println!("Installed Microphone Utilities v{} to {}", version, install_dir.display());
     println!("  executable: {}", exe_path.display());
@@ -1238,30 +1479,30 @@ fn install(opts: &Options, entries: Vec<PayloadEntry>) -> Result<()> {
         "  Desktop shortcut: {}",
         if desktop { "created" } else { "skipped" }
     );
-    println!(
-        "  logon auto-start: {}",
-        if autostart {
-            format!("enabled ({})", startup.label())
-        } else {
-            "not enabled".to_string()
-        }
-    );
+    println!("  logon auto-start: {}", startup_summary);
     if !opts.no_add_remove {
         println!("  Uninstall: Windows Settings > Apps > Installed apps, or run {}", uninstall_path.display());
     }
-    println!("Launch Microphone Utilities from the Start Menu or Desktop shortcut to open the app window, or run `microphone-utilities enroll` to train your voice profile.");
+    println!("{}", launch_hint);
 
     #[cfg(windows)]
     if wizard.is_some() && !opts.silent {
+        let launch_line = match (start_menu, desktop) {
+            (true, true) => "Launch it from the Start Menu or Desktop shortcut to open the app window.".to_string(),
+            (true, false) => "Launch it from the Start Menu shortcut to open the app window.".to_string(),
+            (false, true) => "Launch it from the Desktop shortcut to open the app window.".to_string(),
+            (false, false) => format!("Launch it by running:\n{}", exe_path.display()),
+        };
         show_message(
             "Microphone Utilities Setup",
             &format!(
-                "Microphone Utilities v{} was installed to:\n{}\n\nLaunch it from the Start Menu or Desktop shortcut to open the app window.\n\nStart Menu shortcut: {}\nDesktop shortcut: {}\nStart at sign-in: {}",
+                "Microphone Utilities v{} was installed to:\n{}\n\n{}\n\nStart Menu shortcut: {}\nDesktop shortcut: {}\nStart with Windows: {}",
                 version,
                 install_dir.display(),
+                launch_line,
                 if start_menu { "yes" } else { "no" },
                 if desktop { "yes" } else { "no" },
-                startup.label()
+                startup_summary
             ),
             false,
         );
@@ -1430,6 +1671,17 @@ mod tests {
     }
 
     #[test]
+    fn usage_keeps_indented_option_lines() {
+        let help = usage();
+        assert!(help.starts_with("Microphone Utilities Setup\n\nUsage: microphone-utilities-setup.exe [options]\n\nOptions:\n"));
+        assert!(help.contains("\n  /S, --silent"));
+        assert!(help.contains("\n  /DIR=<path>, /D=<path>, --dir <path>"));
+        assert!(help.contains("\n  /NOADDREMOVE"));
+        assert!(help.contains("\n  /?, --help, -h"));
+        assert!(!help.contains("\n/S, --silent"));
+    }
+
+    #[test]
     fn parses_setup_flags() {
         let opts = parse_args(&[
             "/S".into(),
@@ -1452,6 +1704,10 @@ mod tests {
         assert!(opts.no_ui);
         let opts = parse_args(&["/STARTUP=tray".into()]).unwrap();
         assert_eq!(opts.startup, Some(StartupMode::Tray));
+        let opts = parse_args(&["/DIR=\"C:\\Temp\\A B\"".into()]).unwrap();
+        assert_eq!(opts.dir, Some(PathBuf::from(r"C:\Temp\A B")));
+        let opts = parse_args(&["/D".into(), "\"C:\\Temp\\Quoted\"".into()]).unwrap();
+        assert_eq!(opts.dir, Some(PathBuf::from(r"C:\Temp\Quoted")));
         let opts = parse_args(&["--startup".into(), "core".into()]).unwrap();
         assert_eq!(opts.startup, Some(StartupMode::Core));
         let opts = parse_args(&["/AUTOSTART_TRAY".into()]).unwrap();
@@ -1486,6 +1742,10 @@ mod tests {
         assert!(script.contains("Microphone Utilities"));
         assert!(script.contains("Start with Windows"));
         assert!(script.contains("STARTUP="));
+        assert!(script.contains("AutoScaleMode"));
+        assert!(script.contains("IsPathRooted"));
+        assert!(script.contains("markerText -eq 'msi'"));
+        assert!(script.contains("$dlg.ShowDialog($form)"));
         assert!(script.contains(&format!("Version {}", env!("CARGO_PKG_VERSION"))));
         assert!(!script.contains("__VERSION__"));
         assert!(!script.contains("__DEFAULT_DIR__"));
@@ -1521,7 +1781,8 @@ mod tests {
         let script = uninstall_script(dir);
         assert!(cmd.contains("uninstall.ps1"));
         // Exit on the same compound line so deleting uninstall.cmd cannot break cmd.exe.
-        assert!(cmd.contains("& exit /b !ERRORLEVEL!"));
+        assert!(cmd.contains("if errorlevel 1 (exit /b 1) else (exit /b 0)"));
+        assert!(!cmd.contains("EnableDelayedExpansion"));
         // The batch file never expands user arguments into its command line.
         assert!(!cmd.contains("%~1"));
         assert!(!cmd.contains("%*"));
@@ -1534,13 +1795,52 @@ mod tests {
         assert!(script.contains("$p.WaitForExit()"));
         assert!(!script.contains("-Wait -PassThru"));
         assert!(script.contains("MessageBox"));
+        // Fallback shortcut cleanup only removes shortcuts owned by this install folder.
+        assert!(script.contains("$target.StartsWith($dir + '\\', [System.StringComparison]::OrdinalIgnoreCase)"));
+        assert!(!script.contains("Join-Path ([Environment]::GetFolderPath('Programs')) 'Microphone Utilities.lnk') -Force"));
         assert!(script.contains("Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'"));
         assert!(script.contains("autostart-hidden.vbs"));
         assert!(script.contains(".mu-install"));
         assert!(!script.contains("%~1"));
         // Single quotes in paths are doubled for PowerShell.
-        let quoted = uninstall_ps1_script(Path::new(r"C:\Users\O'Brien\AppData\Local\Programs\Microphone Utilities"));
+        let quoted = uninstall_ps1_script(
+            Path::new(r"C:\Users\O'Brien\AppData\Local\Programs\Microphone Utilities"),
+            "1.2.3#42-100",
+        );
         assert!(quoted.contains("O''Brien"));
+        assert!(script.contains("#test"));
+    }
+
+    #[test]
+    fn parses_install_location_from_reg_query() {
+        let output = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Microphone Utilities\r\n    InstallLocation    REG_SZ    C:\\Users\\Test User\\Apps\\Microphone Utilities\r\n";
+        assert_eq!(
+            parse_reg_install_location(output),
+            Some(PathBuf::from(r"C:\Users\Test User\Apps\Microphone Utilities"))
+        );
+        assert_eq!(
+            parse_reg_install_location("    InstallLocation    REG_SZ    \"C:\\Quoted Path\\MU\"\r\n"),
+            Some(PathBuf::from(r"C:\Quoted Path\MU"))
+        );
+        assert_eq!(parse_reg_install_location("    InstallLocation    REG_SZ    \r\n"), None);
+        assert_eq!(parse_reg_install_location("    Other    REG_SZ    C:\\MU\r\n"), None);
+        assert_eq!(parse_reg_install_location(""), None);
+    }
+
+    #[test]
+    fn install_marker_is_versioned_and_unique() {
+        let marker = install_marker_value("9.8.7");
+        assert!(marker.starts_with("9.8.7#"));
+        assert!(marker.contains('-'));
+        let dir = std::env::temp_dir().join(format!("mu_setup_marker_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(read_install_marker(&dir), None);
+        std::fs::write(dir.join(INSTALL_MARKER), format!("{marker}\n")).unwrap();
+        assert_eq!(read_install_marker(&dir), Some(marker));
+        std::fs::write(dir.join(INSTALL_MARKER), "msi\n").unwrap();
+        assert_eq!(read_install_marker(&dir).as_deref(), Some("msi"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

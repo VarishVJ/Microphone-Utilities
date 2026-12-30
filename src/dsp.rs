@@ -309,6 +309,8 @@ impl Processor {
         self.noise_bands.fill(0.0);
         self.band_gate.fill(1.0);
         self.ml_band_gain.fill(1.0);
+        self.ml_output.mask.fill(1.0);
+        self.ml_output.voice_prob = 0.0;
         self.last_ml_prob = 0.0;
         self.last_neural_vad = 0.0;
         self.prev_mags.fill(0.0);
@@ -377,15 +379,31 @@ impl Processor {
     pub fn process_frame(&mut self, input: &[f32], sample_rate: u32, out_hop: &mut [f32]) {
         let started = Instant::now();
         let n = self.fft_len.min(input.len());
-        // True (unwindowed) frame RMS for VAD/AGC/telemetry; the Hann window
-        // would otherwise under-report loudness by ~3 dB.
-        let rms = frame_rms(&input[..n]);
-        self.last_rms_dbfs = linear_to_db(rms);
-        // Windowed copy
+        // Windowed copy. Non-finite float samples from a device or a hand-made
+        // WAV are treated as silence so they cannot poison the FFT/OLA state.
+        let mut any_nonfinite = false;
         for i in 0..self.fft_len {
-            let s = if i < n { input[i] } else { 0.0 };
+            let s = if i < n {
+                let v = input[i];
+                if v.is_finite() {
+                    v
+                } else {
+                    any_nonfinite = true;
+                    0.0
+                }
+            } else {
+                0.0
+            };
             self.inbuf[i] = s * self.window[i];
         }
+        // True (unwindowed) frame RMS for VAD/AGC/telemetry; the Hann window
+        // would otherwise under-report loudness by ~3 dB.
+        let rms = if any_nonfinite {
+            sanitized_rms(&input[..n])
+        } else {
+            frame_rms(&input[..n])
+        };
+        self.last_rms_dbfs = linear_to_db(rms);
 
         // Forward FFT
         if self.fft.process(&mut self.inbuf, &mut self.spectrum).is_err() {
@@ -428,7 +446,9 @@ impl Processor {
 
         // Features + pitch (pitch updates at ~47 Hz, which is ample for speech and saves CPU).
         compute_features_from_spectrum(&self.mags, sample_rate, &mut self.features);
-        let pitch = if self.frames_processed % 4 == 0 {
+        let pitch = if any_nonfinite {
+            None
+        } else if self.frames_processed % 4 == 0 {
             detect_pitch_with_scratch(
                 input,
                 sample_rate,
@@ -770,6 +790,9 @@ impl Processor {
         sample_rate: u32,
     ) -> Option<(Vec<f32>, Option<f32>)> {
         let n = self.fft_len.min(input.len());
+        if input[..n].iter().any(|v| !v.is_finite()) {
+            return None;
+        }
         let rms = frame_rms(&input[..n]);
         if rms < db_to_linear(-50.0) {
             return None;
@@ -797,6 +820,9 @@ impl Processor {
     /// Feed a frame for learning (used during enrollment) without producing output.
     pub fn learn_frame(&mut self, input: &[f32], sample_rate: u32, is_me: bool) {
         let n = self.fft_len.min(input.len());
+        if input[..n].iter().any(|v| !v.is_finite()) {
+            return;
+        }
         let rms = frame_rms(&input[..n]);
         if rms < db_to_linear(-50.0) {
             return;
@@ -823,9 +849,26 @@ impl Processor {
 }
 
 fn hann_window(n: usize) -> Vec<f32> {
+    if n <= 1 {
+        return vec![1.0; n];
+    }
     (0..n)
         .map(|i| 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / (n as f32 - 1.0)).cos()))
         .collect()
+}
+
+/// RMS that treats non-finite samples as zero.
+fn sanitized_rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sum = 0.0f32;
+    for &s in samples {
+        if s.is_finite() {
+            sum += s * s;
+        }
+    }
+    (sum / samples.len() as f32).sqrt()
 }
 
 /// Spectral flatness (geometric mean / arithmetic mean of magnitudes), 0..1.
@@ -836,8 +879,15 @@ fn spectral_flatness(mags: &[f32]) -> f32 {
     let mut log_sum = 0.0f32;
     let mut sum = 0.0f32;
     for &m in mags {
+        if !m.is_finite() {
+            return 0.0;
+        }
         log_sum += m.max(1e-9).ln();
         sum += m;
+    }
+    // Digital silence must not look maximally flat/noise-like.
+    if sum <= 1e-12 {
+        return 0.0;
     }
     let n = mags.len() as f32;
     let geo = (log_sum / n).exp();
@@ -868,6 +918,9 @@ fn inter_sample_peak(y_m1: f32, y0: f32, y1: f32, y2: f32) -> f32 {
 
 /// Soft-knee limiter whose asymptote is exactly `ceiling` (never digital full scale).
 pub(crate) fn soft_limit(x: f32, ceiling: f32) -> f32 {
+    if x.is_nan() {
+        return 0.0;
+    }
     let ax = x.abs();
     let knee = ceiling * 0.9;
     if ax <= knee {
@@ -1106,6 +1159,26 @@ mod tests {
         assert!(soft_limit(-10.0, 0.94) >= -0.94);
         assert!(soft_limit(10.0, 0.94) > 0.9);
         assert!(soft_limit(1e9, 0.94) <= 0.94);
+        assert_eq!(soft_limit(f32::NAN, 0.94), 0.0);
+        assert!(soft_limit(f32::INFINITY, 0.94) <= 0.94);
+    }
+
+    #[test]
+    fn silence_flatness_is_zero_and_nonfinite_input_stays_finite() {
+        assert_eq!(spectral_flatness(&[0.0; 513]), 0.0);
+        let mut proc = Processor::new(Config::default(), VoiceProfile::default());
+        let fft_len = proc.fft_len();
+        let hop = proc.hop();
+        let mut frame = vec![0.05f32; fft_len];
+        frame[3] = f32::NAN;
+        frame[7] = f32::INFINITY;
+        let mut out = vec![0.0f32; hop];
+        for _ in 0..8 {
+            proc.process_frame(&frame, 48000, &mut out);
+            assert!(out.iter().all(|v| v.is_finite()));
+        }
+        assert!(proc.last_voice_prob.is_finite());
+        assert!(proc.last_rms_dbfs.is_finite());
     }
 
     #[test]

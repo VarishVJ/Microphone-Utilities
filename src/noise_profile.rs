@@ -95,11 +95,23 @@ impl NoiseProfileStore {
                 }
             }
         }
+        self.prune_to_limit();
+    }
+
+    /// Drop the oldest snapshots by `updated_at` (lexicographic tie-break) so a
+    /// newly added device is never evicted just because its name sorts first.
+    fn prune_to_limit(&mut self) {
         while self.devices.len() > MAX_DEVICES {
-            if let Some(first) = self.devices.keys().next().cloned() {
-                self.devices.remove(&first);
-            } else {
-                break;
+            let oldest = self
+                .devices
+                .iter()
+                .min_by(|(ka, a), (kb, b)| (a.updated_at, ka.as_str()).cmp(&(b.updated_at, kb.as_str())))
+                .map(|(key, _)| key.clone());
+            match oldest {
+                Some(key) => {
+                    self.devices.remove(&key);
+                }
+                None => break,
             }
         }
     }
@@ -116,9 +128,15 @@ impl NoiseProfileStore {
     }
 
     pub fn set_device(&mut self, device_key: &str, mut entry: DeviceNoiseProfile) {
+        if device_key.trim().is_empty() {
+            self.devices.remove(device_key);
+            self.version = STORE_VERSION;
+            return;
+        }
         entry.sanitize();
         if entry.has_learned_bands() {
             self.devices.insert(device_key.to_string(), entry);
+            self.prune_to_limit();
         } else {
             self.devices.remove(device_key);
         }
@@ -235,5 +253,40 @@ mod tests {
         store.set_device("  ", entry);
         store.sanitize();
         assert!(store.devices.is_empty());
+    }
+
+    #[test]
+    fn oldest_device_is_evicted_not_the_first_name() {
+        let mut store = NoiseProfileStore::default();
+        let mut bands = vec![0.0f32; NOISE_BANDS];
+        bands[0] = 0.2;
+        for i in 0..MAX_DEVICES {
+            store.set_device(
+                &format!("device-{i:02}"),
+                DeviceNoiseProfile {
+                    bands: bands.clone(),
+                    noise_ema_dbfs: -40.0,
+                    updated_at: 100 + i as u64,
+                },
+            );
+        }
+        // A new device whose name sorts first must replace the oldest entry.
+        store.set_device(
+            "AAA New Microphone",
+            DeviceNoiseProfile {
+                bands: bands.clone(),
+                noise_ema_dbfs: -35.0,
+                updated_at: 1000,
+            },
+        );
+        assert_eq!(store.devices.len(), MAX_DEVICES);
+        assert!(store.get("AAA New Microphone").is_some());
+        assert!(store.get("device-00").is_none());
+        assert!(store.get("device-01").is_some());
+        // Saving sanitizes again and must keep the same newest set.
+        let mut store2 = store.clone();
+        store2.sanitize();
+        assert!(store2.get("AAA New Microphone").is_some());
+        assert!(store2.get("device-00").is_none());
     }
 }

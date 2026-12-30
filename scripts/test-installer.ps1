@@ -214,6 +214,8 @@ function Assert-Installed {
     foreach ($name in @("microphone-utilities.exe", "README.md", "LICENSE", ".mu-install")) {
         if (-not (Test-Path -LiteralPath (Join-Path $Dir $name))) { throw "Installed file missing: $Dir\$name" }
     }
+    $markerText = (Get-Content -LiteralPath (Join-Path $Dir ".mu-install") -Raw).Trim()
+    if ($markerText -ne "msi") { throw "MSI install marker has an unexpected value: '$markerText'" }
     if (-not (Test-Path -LiteralPath $startMenuLink)) { throw "Start Menu shortcut missing: $startMenuLink" }
     if ($ExpectDesktop) {
         if (-not (Test-Path -LiteralPath $desktopLink)) { throw "Desktop shortcut missing: $desktopLink" }
@@ -223,6 +225,7 @@ function Assert-Installed {
     $arp = Find-MsiProduct
     if ($null -eq $arp) { throw "Microphone Utilities is not registered in Installed apps / Add or Remove Programs" }
     if ($arp.DisplayVersion -ne $Version) { throw "ARP DisplayVersion mismatch: $($arp.DisplayVersion)" }
+    if ($arp.Publisher -ne "VarishVJ") { throw "ARP Publisher mismatch: $($arp.Publisher)" }
     if ([string]::IsNullOrWhiteSpace($arp.UninstallString)) { throw "ARP entry has no UninstallString" }
     $versionResult = Invoke-GuiExe -FilePath (Join-Path $Dir "microphone-utilities.exe") -ArgumentList @("--version")
     if ($versionResult.ExitCode -ne 0) { throw "Installed executable --version failed with exit code $($versionResult.ExitCode)" }

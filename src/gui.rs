@@ -58,6 +58,27 @@ const LINE_SCROLL_SPEED: f32 = 52.0;
 const WINDOW_CORNER_RADIUS: f32 = 12.0;
 const DEVICE_TIP: &str = "Pick a virtual audio cable input (for example VB-CABLE) as the output so apps can use the cleaned microphone.";
 const DEFAULT_ACCENT_HEX: &str = "#4f46e5";
+
+/// Hex value shown in the Custom color field: when following the Windows
+/// accent, show the resolved color instead of the literal word "windows".
+fn effective_accent_hex(cfg_accent: &str, win_accent_hex: &str) -> String {
+    if cfg_accent == "windows" && !win_accent_hex.is_empty() {
+        win_accent_hex.to_string()
+    } else {
+        cfg_accent.to_string()
+    }
+}
+
+/// Automatic update checks follow the persisted last-check time, not only the
+/// current process start, so reopening the app does not check on every launch.
+fn auto_update_check_due(last_checked: Option<u64>, now: u64, interval_secs: u64) -> bool {
+    match last_checked {
+        // A timestamp in the future (clock rollback) counts as due so a
+        // backwards clock adjustment cannot disable automatic checks forever.
+        Some(ts) => ts > now || now >= ts.saturating_add(interval_secs),
+        None => true,
+    }
+}
 const ACCENT_PRESETS: [(&str, &str); 9] = [
     ("Indigo", "#4f46e5"),
     ("Blue", "#2563eb"),
@@ -1206,7 +1227,7 @@ impl GuiApp {
             bg_result: Arc::new(Mutex::new(None)),
             status_busy: Arc::new(AtomicBool::new(false)),
             status_result: Arc::new(Mutex::new(None)),
-            last_gui_update_check: Instant::now() - update::auto_check_interval(),
+            last_gui_update_check: Instant::now() - Duration::from_secs(60),
             update_close_scheduled: false,
         };
         app.refresh_devices();
@@ -1224,6 +1245,11 @@ impl GuiApp {
     /// This avoids overwriting newer fields written by the processor or CLI with
     /// the GUI's cached copy.
     fn update_settings(&mut self, mutate: impl FnOnce(&mut Config)) -> Result<()> {
+        // Use the shared cross-process settings lock so the GUI cannot overwrite
+        // a concurrent save from the live processor, tray helper, or CLI.
+        let _lock = crate::instance::lock_wait(crate::config::SETTINGS_LOCK_NAME, 2000)
+            .ok()
+            .flatten();
         let mut cfg = Config::load(&self.settings_path).unwrap_or_else(|_| self.cfg.clone());
         mutate(&mut cfg);
         cfg.sanitize();
@@ -1249,6 +1275,9 @@ impl GuiApp {
     }
 
     fn save_merged_ui_cfg(&mut self) -> Result<()> {
+        let _lock = crate::instance::lock_wait(crate::config::SETTINGS_LOCK_NAME, 2000)
+            .ok()
+            .flatten();
         let mut cfg = Config::load(&self.settings_path).unwrap_or_else(|_| self.cfg.clone());
         self.merge_ui_sound_fields(&mut cfg);
         cfg.sanitize();
@@ -1311,7 +1340,7 @@ impl GuiApp {
     }
 
     fn sync_appearance_form(&mut self) {
-        self.accent_hex = self.cfg.accent.clone();
+        self.accent_hex = effective_accent_hex(&self.cfg.accent, &self.win_accent_hex);
         self.custom_bg_hex = self.cfg.custom_bg.clone();
         self.custom_card_hex = self.cfg.custom_card.clone();
     }
@@ -1584,7 +1613,19 @@ impl GuiApp {
     /// helper and allow the UI process to close. On failure, keep the window
     /// open and show the error.
     fn minimize_window(&mut self, ctx: &egui::Context) {
-        if !(self.cfg.close_to_tray && self.tray_available()) {
+        let close_to_tray = self.cfg.close_to_tray && self.tray_available();
+        if !close_to_tray {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            return;
+        }
+        if self.enrollment_in_progress() {
+            // Closing the UI exits this process and would abort the detached
+            // enrollment thread before the profile is saved. Minimize to the
+            // taskbar keeps the process and recording alive.
+            self.error = Some(
+                "Voice enrollment is still recording. Wait for it to finish before minimizing to the tray.".to_string(),
+            );
+            self.status = None;
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             return;
         }
@@ -1601,8 +1642,42 @@ impl GuiApp {
         }
     }
 
+    /// True while the enrollment thread is still recording/saving. Once it has
+    /// stored its result the profile is already saved, even if the UI has not
+    /// consumed the result yet.
+    fn enrollment_in_progress(&self) -> bool {
+        self.enroll
+            .as_ref()
+            .is_some_and(|job| job.result.lock().is_none())
+    }
+
+    fn finish_tab_change(&mut self, old_tab: Tab, enrollment_finished_this_frame: bool) {
+        if old_tab == Tab::Recommendations && self.rec_days_dirty {
+            self.rec_days_dirty = false;
+            self.handle(self.recommendations_action());
+        }
+        self.cancel_picker();
+        if !enrollment_finished_this_frame {
+            self.status = None;
+            self.error = None;
+        }
+        if self.tab == Tab::Settings {
+            self.startup_mode = autostart::current_mode();
+            self.last_startup_refresh = Instant::now();
+        }
+    }
+
     fn handle_close_requested(&mut self, ctx: &egui::Context) {
         if self.allow_close || !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        if self.enrollment_in_progress() {
+            self.error = Some(
+                "Voice enrollment is still recording. Wait for it to finish before closing the app."
+                    .to_string(),
+            );
+            self.status = None;
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             return;
         }
         if self.cfg.close_to_tray && self.tray_available() {
@@ -1768,7 +1843,15 @@ impl GuiApp {
                         features::now_unix(),
                     )?;
                     Ok(if profile.is_trained() {
-                        format!("Voice profile saved ({} voiced frames).", profile.me_count)
+                        format!(
+                            "Voice profile saved ({} {}).",
+                            profile.me_count,
+                            if profile.me_count == 1 {
+                                "voiced frame"
+                            } else {
+                                "voiced frames"
+                            }
+                        )
                     } else {
                         format!(
                             "Voice profile saved, but only {} voiced frames were learned. Try again and speak louder or closer to the microphone.",
@@ -1891,6 +1974,9 @@ impl GuiApp {
                 if !v.is_finite() {
                     return Err(anyhow!("invalid neural strength"));
                 }
+                if !self.state.is_installed("neural-isolation") {
+                    return Err(anyhow!("Install 'Neural speaker isolation' on the Features page first."));
+                }
                 self.update_settings(|cfg| cfg.ml_strength = v.clamp(0.0, 1.0))?;
                 Ok(if self.live_running {
                     format!("Neural strength set to {:.2}.", self.cfg.ml_strength)
@@ -1899,6 +1985,9 @@ impl GuiApp {
                 })
             })(),
             Action::SetAecTaps(taps) => (|| {
+                if !self.state.is_installed("echo-cancellation") {
+                    return Err(anyhow!("Install 'Echo cancellation' on the Features page first."));
+                }
                 self.update_settings(|cfg| cfg.aec_taps = taps)?;
                 Ok(if self.live_running {
                     format!(
@@ -1953,40 +2042,61 @@ impl GuiApp {
             Action::SaveProfile(name) => (|| {
                 features::require_installed(&self.profile_path, "voice-isolation")?;
                 let clean = crate::profiles::validate_name(&name)?;
-                let msg = if self.live_running {
+                if self.live_running {
+                    if self.bg_busy.load(Ordering::SeqCst) {
+                        return Ok("Please wait for the current operation to finish.".to_string());
+                    }
                     let token = config::ipc_token_path(&self.profile_path);
-                    ipc::request_command(&["profile-save".to_string(), clean.clone()], &token, None)
-                        .map(|_| format!("Saved active profile as '{}'.", clean))?
+                    let cmd_name = clean.clone();
+                    self.spawn_bg("mu-gui-profile-save", move || {
+                        ipc::request_command(
+                            &["profile-save".to_string(), cmd_name.clone()],
+                            &token,
+                            None,
+                        )?;
+                        Ok(format!("Saved active profile as '{}'.", cmd_name))
+                    });
+                    self.profile_name_input.clear();
+                    Ok("Saving active profile...".to_string())
                 } else {
                     let _guard = crate::acquire_profile_writer()?;
                     let saved = crate::profiles::save_named(&self.profile_path, &clean)?;
                     let _ = self.update_settings(|cfg| cfg.profile_name = saved.name.clone());
-                    format!(
+                    self.profile_name_input.clear();
+                    Ok(format!(
                         "Saved active profile as '{}' ({} me frames) and set it active.",
                         saved.name, saved.me_count
-                    )
-                };
-                self.profile_name_input.clear();
-                Ok(msg)
+                    ))
+                }
             })(),
             Action::UseProfile(name) => (|| {
                 features::require_installed(&self.profile_path, "voice-isolation")?;
                 let clean = crate::profiles::validate_name(&name)?;
-                let msg = if self.live_running {
+                if self.live_running {
+                    if self.bg_busy.load(Ordering::SeqCst) {
+                        return Ok("Please wait for the current operation to finish.".to_string());
+                    }
                     let token = config::ipc_token_path(&self.profile_path);
-                    ipc::request_command(&["profile".to_string(), clean.clone()], &token, None)
-                        .map(|_| format!("Switched to profile '{}'.", clean))?
+                    let cmd_name = clean.clone();
+                    self.spawn_bg("mu-gui-profile-use", move || {
+                        ipc::request_command(
+                            &["profile".to_string(), cmd_name.clone()],
+                            &token,
+                            None,
+                        )?;
+                        Ok(format!("Switched to profile '{}'.", cmd_name))
+                    });
+                    Ok("Switching profile...".to_string())
                 } else {
                     let _guard = crate::acquire_profile_writer()?;
                     let profile = crate::profiles::use_named(&self.profile_path, &clean)?;
                     let _ = self.update_settings(|cfg| cfg.profile_name = clean.clone());
                     self.reload_profile();
-                    format!(
+                    Ok(format!(
                         "Activated profile '{}' ({} me frames, {} not-me frames).",
                         clean, profile.me_count, profile.not_me_count
-                    )
-                };
-                Ok(msg)
+                    ))
+                }
             })(),
             Action::SetCustomBg(hex) => self
                 .save_color_setting(PickTarget::Bg, &hex)
@@ -2138,6 +2248,13 @@ impl GuiApp {
             };
             let lmb = is_down(VK_LBUTTON);
             let cancel = is_down(VK_RBUTTON) || is_down(VK_ESCAPE);
+            // Check cancel first so a quick Esc/right-click during the initial
+            // button hold is not missed.
+            if cancel {
+                self.cancel_picker();
+                ctx.request_repaint();
+                return None;
+            }
             if self.pick_wait_release {
                 self.set_window_topmost(true);
                 if lmb {
@@ -2145,11 +2262,6 @@ impl GuiApp {
                     return None;
                 }
                 self.pick_wait_release = false;
-            }
-            if cancel {
-                self.cancel_picker();
-                ctx.request_repaint();
-                return None;
             }
             if !lmb {
                 if let Some(color) = screen_pixel_color(pt.x, pt.y) {
@@ -2253,8 +2365,9 @@ impl GuiApp {
         {
             use windows_sys::Win32::Foundation::RECT;
             use windows_sys::Win32::UI::WindowsAndMessaging::{
-                FindWindowW, GetWindowRect, SetWindowPos, SystemParametersInfoW,
-                SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOREPOSITION, SWP_NOZORDER,
+                FindWindowW, GetWindowRect, IsZoomed, SetWindowPos, ShowWindow,
+                SystemParametersInfoW, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOREPOSITION,
+                SWP_NOZORDER, SW_RESTORE,
             };
             let title: Vec<u16> = "Microphone Utilities"
                 .encode_utf16()
@@ -2275,6 +2388,11 @@ impl GuiApp {
                         h,
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
+                } else if IsZoomed(hwnd) != 0 {
+                    // Maximized/snapped by Windows itself (Win+Up, snap layout,
+                    // double-clicked native caption). Restore instead of
+                    // treating the full work area as the previous rectangle.
+                    ShowWindow(hwnd, SW_RESTORE);
                 } else {
                     let mut wr: RECT = std::mem::zeroed();
                     let mut wa: RECT = std::mem::zeroed();
@@ -2333,7 +2451,7 @@ impl GuiApp {
                     egui::Sense::click_and_drag(),
                 );
                 if resp.drag_started_by(egui::PointerButton::Primary) {
-                    if self.maximized_rect.is_some() {
+                    if self.window_is_maximized() {
                         // Restore first; the next drag can move the window.
                         self.toggle_maximize();
                     } else {
@@ -2422,7 +2540,7 @@ impl GuiApp {
                 {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
-                let maximized = self.maximized_rect.is_some();
+                let maximized = self.window_is_maximized();
                 let (icon, tip) = if maximized {
                     (CaptionIcon::Restore, i18n::t(&lang, "window.restore"))
                 } else {
@@ -2507,7 +2625,11 @@ impl GuiApp {
                         .size(12.0)
                         .color(p.muted),
                     )
-                    .on_hover_text(format!("Profile and settings folder:\n{}", folder));
+                    .on_hover_text(i18n::fmt(
+                        &lang,
+                        "settings.folder",
+                        &[("path", &format!("\n{}", folder))],
+                    ));
                     ui.add_space(10.0);
                     egui::Frame::new()
                         .fill(p.card)
@@ -2630,18 +2752,13 @@ impl GuiApp {
             });
             if !self.state.is_installed("ipc-control") {
                 ui.add_space(10.0);
-                ui.colored_label(
-                    p.warning,
-                    "Install 'Live IPC control' in Features to start and stop voice processing from this app.",
-                );
+                ui.colored_label(p.warning, i18n::t(&lang, "home.ipc_missing"));
             } else if self.live_running {
                 ui.add_space(10.0);
                 ui.label(
-                    egui::RichText::new(
-                        "You can minimize or close this window to the tray at any time. The processor keeps running in the background.",
-                    )
-                    .size(14.0)
-                    .color(p.muted),
+                    egui::RichText::new(i18n::t(&lang, "home.tray_hint"))
+                        .size(14.0)
+                        .color(p.muted),
                 );
             }
             if let Some(msg) = &self.live_message {
@@ -2677,7 +2794,7 @@ impl GuiApp {
                 meter_bar(
                     ui,
                     p,
-                    i18n::t(&lang, "home.neural"),
+                    i18n::t(&lang, "calibration.voice_prob"),
                     st.voice_prob.clamp(0.0, 1.0),
                     p.accent,
                     &format!("{:.0}%", st.voice_prob * 100.0),
@@ -2860,7 +2977,11 @@ impl GuiApp {
                             }
                             if let Some(cur) = &cfg_input {
                                 if !inputs.iter().any(|n| n == cur) {
-                                    ui.label(format!("Custom: {}", cur));
+                                    ui.label(i18n::fmt(
+                                        &lang,
+                                        "home.custom_device",
+                                        &[("name", cur)],
+                                    ));
                                 }
                             }
                         });
@@ -2892,7 +3013,11 @@ impl GuiApp {
                             }
                             if let Some(cur) = &cfg_output {
                                 if !outputs.iter().any(|n| n == cur) {
-                                    ui.label(format!("Custom: {}", cur));
+                                    ui.label(i18n::fmt(
+                                        &lang,
+                                        "home.custom_device",
+                                        &[("name", cur)],
+                                    ));
                                 }
                             }
                         });
@@ -2996,7 +3121,7 @@ impl GuiApp {
                 if self.cfg.gain_db.abs() > 24.0 {
                     ui.colored_label(
                         p.warning,
-                        "High gain can amplify background noise; the limiter protects peaks.",
+                        i18n::t(&lang, "home.high_gain_warning"),
                     );
                 }
             });
@@ -3006,11 +3131,9 @@ impl GuiApp {
             {
                 ui.add_space(8.0);
                 ui.label(
-                    egui::RichText::new(
-                        "Some controls are disabled because their feature modules are not installed.",
-                    )
-                    .size(13.0)
-                    .color(p.muted),
+                    egui::RichText::new(i18n::t(&lang, "home.gated_hint"))
+                        .size(13.0)
+                        .color(p.muted),
                 );
             }
             self.cfg.input = cfg_input;
@@ -3072,13 +3195,13 @@ impl GuiApp {
                     }
                     if self.live_running {
                         ui.label(
-                            egui::RichText::new("Stop the processor before enrolling.")
+                            egui::RichText::new(i18n::t(&lang, "home.stop_before_enroll"))
                                 .size(13.0)
                                 .color(p.muted),
                         );
                     } else if !self.state.is_installed("voice-isolation") {
                         ui.label(
-                            egui::RichText::new("Voice isolation is not installed.")
+                            egui::RichText::new(i18n::t(&lang, "home.voice_not_installed"))
                                 .size(13.0)
                                 .color(p.muted),
                         );
@@ -3174,19 +3297,25 @@ impl GuiApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                     if f.core {
-                        badge(ui, p, "Core", p.input, p.muted);
+                        badge(ui, p, i18n::t(&lang, "features.core"), p.input, p.muted);
                     }
                     if installed {
-                        badge(ui, p, "Installed", p.success_bg, p.success);
+                        badge(ui, p, i18n::t(&lang, "features.installed"), p.success_bg, p.success);
                     }
                     if !installed {
-                        badge(ui, p, "Not installed", p.input, p.muted);
+                        badge(ui, p, i18n::t(&lang, "features.not_installed"), p.input, p.muted);
                     }
                     if !f.available {
-                        badge(ui, p, "Not available in this build", p.input, p.muted);
+                        badge(
+                            ui,
+                            p,
+                            i18n::t(&lang, "features.not_available"),
+                            p.input,
+                            p.muted,
+                        );
                     }
                     if rec_ids.iter().any(|id| id == f.id) {
-                        badge(ui, p, "Unused", p.input, p.warning);
+                        badge(ui, p, i18n::t(&lang, "features.unused"), p.input, p.warning);
                     }
                 });
                 ui.add_space(14.0);
@@ -3206,10 +3335,12 @@ impl GuiApp {
                             .get(f.id)
                             .copied()
                             .unwrap_or(now);
+                        let age = features::format_age(now, last);
                         ui.label(
-                            egui::RichText::new(format!(
-                                "Last used {}.",
-                                features::format_age(now, last)
+                            egui::RichText::new(i18n::fmt(
+                                &lang,
+                                "features.last_used",
+                                &[("age", &age)],
                             ))
                             .size(13.0)
                             .color(p.muted),
@@ -3295,9 +3426,10 @@ impl GuiApp {
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.label(
-                            egui::RichText::new(format!(
-                                "Update v{} is downloaded and staged. It installs using the timing below.",
-                                v
+                            egui::RichText::new(i18n::fmt(
+                                &lang,
+                                "updates.staged",
+                                &[("v", v)],
                             ))
                             .size(13.0)
                             .color(p.text),
@@ -3306,10 +3438,12 @@ impl GuiApp {
             }
             if let Some(ts) = self.update.last_checked {
                 ui.add_space(8.0);
+                let age = features::format_age(now, ts);
                 ui.label(
-                    egui::RichText::new(format!(
-                        "Last checked: {}",
-                        features::format_age(now, ts)
+                    egui::RichText::new(i18n::fmt(
+                        &lang,
+                        "updates.last_checked",
+                        &[("age", &age)],
                     ))
                     .size(13.0)
                     .color(p.muted),
@@ -3318,10 +3452,7 @@ impl GuiApp {
             let auto_feature = self.state.is_installed("auto-update");
             if !auto_feature {
                 ui.add_space(4.0);
-                ui.colored_label(
-                    p.warning,
-                    "Install the 'Automatic updates' feature on the Features page to check for updates and change update settings.",
-                );
+                ui.colored_label(p.warning, i18n::t(&lang, "updates.feature_missing"));
             }
             ui.add_space(16.0);
             let busy = self.update.busy();
@@ -3347,8 +3478,8 @@ impl GuiApp {
                 p,
                 auto,
                 auto_feature,
-                "Check for updates automatically",
-                "Look at GitHub Releases for new versions while the app is open.",
+                i18n::t(&lang, "updates.auto_check"),
+                i18n::t(&lang, "updates.auto_check_desc"),
             )
             .clicked()
             {
@@ -3357,7 +3488,7 @@ impl GuiApp {
             ui.add_space(16.0);
             ui.add_enabled_ui(auto_feature, |ui| {
                 ui.label(
-                    egui::RichText::new("When to install an update:")
+                    egui::RichText::new(i18n::t(&lang, "updates.when_install"))
                         .size(14.0)
                         .color(p.text),
                 );
@@ -3412,7 +3543,6 @@ impl GuiApp {
             i18n::t(&lang, "recs.subtitle"),
         );
         if !recs.is_empty() {
-            let days = i18n::t(&lang, "recs.days_suffix");
             for r in recs {
                 card(ui, p, |ui| {
                     ui.label(title_text(
@@ -3421,25 +3551,29 @@ impl GuiApp {
                         p.heading,
                     ));
                     ui.add_space(4.0);
+                    let days_unused = r.days_unused.to_string();
                     ui.label(
-                        egui::RichText::new(format!("{} {}", r.days_unused, days))
-                            .size(14.0)
-                            .color(p.muted),
+                        egui::RichText::new(i18n::fmt(
+                            &lang,
+                            "recs.unused_days",
+                            &[("n", &days_unused)],
+                        ))
+                        .size(14.0)
+                        .color(p.muted),
                     );
                     ui.add_space(12.0);
-                    if secondary_button(ui, p, "Uninstall", true).clicked() {
+                    if secondary_button(ui, p, i18n::t(&lang, "common.uninstall"), true).clicked() {
                         actions.push(Action::UninstallFeature(r.id.clone()));
                     }
                 });
                 ui.add_space(18.0);
             }
         }
-        let lang_rec = self.cfg.language.clone();
         card(ui, p, |ui| {
-            ui.label(title_text(i18n::t(&lang_rec, "recs.settings"), 17.0, p.heading));
+            ui.label(title_text(i18n::t(&lang, "recs.settings"), 17.0, p.heading));
             ui.add_space(5.0);
             ui.label(
-                egui::RichText::new(i18n::t(&lang_rec, "recs.intro"))
+                egui::RichText::new(i18n::t(&lang, "recs.intro"))
                     .size(14.0)
                     .color(p.muted),
             );
@@ -3451,8 +3585,8 @@ impl GuiApp {
                 p,
                 rec_enabled,
                 true,
-                i18n::t(&lang_rec, "recs.toggle"),
-                i18n::t(&lang_rec, "recs.toggle_desc"),
+                i18n::t(&lang, "recs.toggle"),
+                i18n::t(&lang, "recs.toggle_desc"),
             )
             .clicked()
             {
@@ -3462,12 +3596,16 @@ impl GuiApp {
             ui.add_space(16.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
-                ui.label(egui::RichText::new("Unused after").size(14.0).color(p.text));
+                ui.label(
+                    egui::RichText::new(i18n::t(&lang, "recs.days_label"))
+                        .size(14.0)
+                        .color(p.text),
+                );
                 let days_resp = ui.add_enabled(
                     rec_enabled,
                     egui::DragValue::new(&mut self.rec_days)
                         .range(1..=3650)
-                        .suffix(" days without use"),
+                        .suffix(format!(" {}", i18n::t(&lang, "recs.days_suffix"))),
                 );
                 if days_resp.changed() {
                     // Do not write the profile on every drag tick: mark dirty
@@ -3485,7 +3623,7 @@ impl GuiApp {
             });
             ui.add_space(12.0);
             ui.label(
-                egui::RichText::new("Never recommend uninstalling:")
+                egui::RichText::new(i18n::t(&lang, "recs.never"))
                     .size(14.0)
                     .color(p.text),
             );
@@ -3510,7 +3648,7 @@ impl GuiApp {
                 if secondary_button(
                     ui,
                     p,
-                    "Turn off recommendations",
+                    i18n::t(&lang, "recs.off"),
                     self.rec_enabled,
                 )
                 .clicked()
@@ -3574,11 +3712,36 @@ impl GuiApp {
                 system_theme,
             );
             let cards: [(&str, &str, &str, ThemePreview); 5] = [
-                ("system", "System", "Follow Windows", preview_of(&system_p)),
-                ("light", "Light", "Bright surfaces", preview_of(&light_p)),
-                ("dark", "Dark", "Low light", preview_of(&dark_p)),
-                ("monochrome", "Monochrome", "Grayscale only", preview_of(&mono_p)),
-                ("custom", "Custom", "Your own colors", preview_of(&custom_p)),
+                (
+                    "system",
+                    i18n::t(&lang, "theme.system"),
+                    i18n::t(&lang, "theme.system_desc"),
+                    preview_of(&system_p),
+                ),
+                (
+                    "light",
+                    i18n::t(&lang, "theme.light"),
+                    i18n::t(&lang, "theme.light_desc"),
+                    preview_of(&light_p),
+                ),
+                (
+                    "dark",
+                    i18n::t(&lang, "theme.dark"),
+                    i18n::t(&lang, "theme.dark_desc"),
+                    preview_of(&dark_p),
+                ),
+                (
+                    "monochrome",
+                    i18n::t(&lang, "theme.monochrome"),
+                    i18n::t(&lang, "theme.monochrome_desc"),
+                    preview_of(&mono_p),
+                ),
+                (
+                    "custom",
+                    i18n::t(&lang, "theme.custom"),
+                    i18n::t(&lang, "theme.custom_desc"),
+                    preview_of(&custom_p),
+                ),
             ];
             for row in cards.chunks(3) {
                 ui.horizontal(|ui| {
@@ -3596,14 +3759,12 @@ impl GuiApp {
 
         ui.add_space(18.0);
         card(ui, p, |ui| {
-            ui.label(title_text("Accent color", 17.0, p.heading));
+            ui.label(title_text(i18n::t(&lang, "settings.accent"), 17.0, p.heading));
             ui.add_space(5.0);
             ui.label(
-                egui::RichText::new(
-                    "Pick a highlight color for buttons, links, sliders, and selected items.",
-                )
-                .size(14.0)
-                .color(p.muted),
+                egui::RichText::new(i18n::t(&lang, "settings.accent_desc"))
+                    .size(14.0)
+                    .color(p.muted),
             );
             ui.add_space(14.0);
             let current_accent = self.cfg.accent.clone();
@@ -3616,20 +3777,21 @@ impl GuiApp {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
                 let win_selected = current_accent == "windows";
+                let win_label =
+                    i18n::fmt(&lang, "settings.accent_follows", &[("hex", &win_hex)]);
                 if accent_swatch(ui, p, win_color, win_selected)
-                    .on_hover_text(format!("Windows accent ({}) - follows your Windows color setting", win_hex))
+                    .on_hover_text(&win_label)
                     .clicked()
                 {
                     actions.push(Action::SetAccent("windows".to_string()));
                 }
-                let win_label = format!("Windows accent ({})", win_hex);
                 let win_resp = if win_selected {
                     primary_button(ui, p, &win_label, true)
                 } else {
                     secondary_button(ui, p, &win_label, true)
                 };
                 if win_resp
-                    .on_hover_text("Use the accent color selected in Windows Settings > Personalization > Colors. Updates automatically when Windows changes it.")
+                    .on_hover_text(i18n::t(&lang, "settings.windows_accent_hint"))
                     .clicked()
                 {
                     actions.push(Action::SetAccent("windows".to_string()));
@@ -3647,12 +3809,14 @@ impl GuiApp {
                 }
             });
             ui.add_space(16.0);
+            let saved_accent_hex =
+                effective_accent_hex(&self.cfg.accent, &self.win_accent_hex);
             color_setting_row(
                 ui,
                 p,
-                "Custom color",
+                i18n::t(&lang, "settings.custom_color"),
                 &mut self.accent_hex,
-                &self.cfg.accent,
+                &saved_accent_hex,
                 PickTarget::Accent,
                 &mut self.pick_target,
                 &mut self.pick_wait_release,
@@ -3661,11 +3825,9 @@ impl GuiApp {
             );
             ui.add_space(8.0);
             ui.label(
-                egui::RichText::new(
-                    "Pick from screen samples any pixel on your desktop. Left-click to pick a color; right-click or Esc cancels.",
-                )
-                .size(13.0)
-                .color(p.muted),
+                egui::RichText::new(i18n::t(&lang, "settings.pick_hint"))
+                    .size(13.0)
+                    .color(p.muted),
             );
             if self.cfg.theme == "monochrome" {
                 ui.add_space(8.0);
@@ -3774,10 +3936,12 @@ impl GuiApp {
                         );
                     },
                 );
-                let resp = ui.add(
+                let ml_installed = self.state.is_installed("neural-isolation");
+                let resp = ui.add_enabled(
+                    ml_installed,
                     egui::Slider::new(&mut self.cfg.ml_strength, 0.0..=1.0).fixed_decimals(2),
                 );
-                if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                if ml_installed && (resp.drag_stopped() || (resp.changed() && !resp.dragged())) {
                     actions.push(Action::SetMlStrength(self.cfg.ml_strength));
                 }
                 ui.label(
@@ -3800,12 +3964,14 @@ impl GuiApp {
                         );
                     },
                 );
-                let resp = ui.add(
+                let aec_installed = self.state.is_installed("echo-cancellation");
+                let resp = ui.add_enabled(
+                    aec_installed,
                     egui::Slider::new(&mut self.cfg.aec_taps, 64..=2048)
                         .logarithmic(true)
                         .fixed_decimals(0),
                 );
-                if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                if aec_installed && (resp.drag_stopped() || (resp.changed() && !resp.dragged())) {
                     actions.push(Action::SetAecTaps(self.cfg.aec_taps));
                 }
                 ui.label(
@@ -3925,18 +4091,18 @@ impl GuiApp {
             let options: [(Option<StartupMode>, &str, &str); 3] = [
                 (
                     None,
-                    "Off",
-                    "Do not start anything at sign-in.",
+                    i18n::t(&lang, "settings.startup_off"),
+                    i18n::t(&lang, "settings.startup_off_desc"),
                 ),
                 (
                     Some(StartupMode::Core),
-                    "Core only - no tray icon",
-                    "Runs the audio processor in the background. No window and no tray icon.",
+                    i18n::t(&lang, "settings.startup_core"),
+                    i18n::t(&lang, "settings.startup_core_desc"),
                 ),
                 (
                     Some(StartupMode::Tray),
-                    "Core with tray icon",
-                    "Runs the audio processor and shows a lightweight tray icon for quick controls.",
+                    i18n::t(&lang, "settings.startup_tray"),
+                    i18n::t(&lang, "settings.startup_tray_desc"),
                 ),
             ];
             for (mode_opt, title, desc) in options {
@@ -3946,7 +4112,7 @@ impl GuiApp {
                     _ => false,
                 };
                 let id = mode_opt.map(|m| m.id()).unwrap_or("off");
-                if choice_row(ui, p, selected, title, desc).clicked() {
+                if choice_row(ui, p, selected, title, desc).clicked() && !selected {
                     actions.push(Action::SetStartupMode(id.to_string()));
                 }
                 ui.add_space(8.0);
@@ -3954,7 +4120,7 @@ impl GuiApp {
             if !self.state.is_installed("autostart") {
                 ui.add_space(8.0);
                 ui.label(
-                    egui::RichText::new("Selecting a mode installs the 'Logon auto-start' feature.")
+                    egui::RichText::new(i18n::t(&lang, "settings.startup_install_note"))
                         .size(13.0)
                         .color(p.muted),
                 );
@@ -3963,12 +4129,13 @@ impl GuiApp {
 
         ui.add_space(18.0);
         card(ui, p, |ui| {
-            ui.label(title_text("About", 17.0, p.heading));
+            ui.label(title_text(i18n::t(&lang, "settings.about"), 17.0, p.heading));
             ui.add_space(5.0);
             ui.label(
-                egui::RichText::new(format!(
-                    "Microphone Utilities v{}. Background voice isolation, auto-leveling, and stereo presence.",
-                    self.update.current_version
+                egui::RichText::new(i18n::fmt(
+                    &lang,
+                    "settings.about_text",
+                    &[("v", &self.update.current_version)],
                 ))
                 .size(14.0)
                 .color(p.muted),
@@ -3981,18 +4148,24 @@ impl GuiApp {
                 .unwrap_or_default();
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new(format!("Profile and settings folder: {}", folder))
-                        .size(13.0)
-                        .monospace()
-                        .color(p.muted),
+                    egui::RichText::new(i18n::fmt(
+                        &lang,
+                        "settings.folder",
+                        &[("path", &folder)],
+                    ))
+                    .size(13.0)
+                    .monospace()
+                    .color(p.muted),
                 )
                 .wrap(),
             );
             ui.add_space(10.0);
             ui.label(
-                egui::RichText::new(
-                    "Shortcuts: Ctrl+1..6 switch pages, F5 refreshes, Esc cancels color picking or autoscroll. Middle-click the page to start autoscroll; click again to stop.",
-                )
+                egui::RichText::new(format!(
+                    "{}: {}",
+                    i18n::t(&lang, "settings.shortcuts"),
+                    i18n::t(&lang, "settings.shortcuts_hint")
+                ))
                 .size(13.0)
                 .color(p.muted),
             );
@@ -5643,7 +5816,12 @@ impl eframe::App for GuiApp {
             && self.cfg.auto_update
             && !self.live_running
             && !self.update.busy()
-            && self.last_gui_update_check.elapsed() >= update::auto_check_interval()
+            && self.last_gui_update_check.elapsed() >= Duration::from_secs(60)
+            && auto_update_check_due(
+                self.update.last_checked,
+                features::now_unix(),
+                update::auto_check_interval().as_secs(),
+            )
         {
             self.last_gui_update_check = Instant::now();
             if update::request_check(&self.profile_path).is_ok() {
@@ -5660,6 +5838,8 @@ impl eframe::App for GuiApp {
         if self.update.pending_version.is_some()
             && self.update.update_mode == "immediate"
             && !self.live_running
+            && !self.enrollment_in_progress()
+            && !self.bg_busy.load(Ordering::SeqCst)
             && self.state.is_installed("auto-update")
             && !self.update.busy()
             && !self.update_close_scheduled
@@ -5685,7 +5865,11 @@ impl eframe::App for GuiApp {
             self.last_win_accent_refresh = Instant::now();
             let current = config::windows_accent_hex();
             if current != self.win_accent_hex {
+                let showed_resolved = self.accent_hex.eq_ignore_ascii_case(&self.win_accent_hex);
                 self.win_accent_hex = current;
+                if self.cfg.accent == "windows" && showed_resolved {
+                    self.accent_hex = self.win_accent_hex.clone();
+                }
             }
         }
         self.sync_theme(ctx);
@@ -5733,19 +5917,7 @@ impl eframe::App for GuiApp {
         let tab_before = self.tab;
         self.draw_sidebar(ctx, &p);
         if self.tab != tab_before {
-            if tab_before == Tab::Recommendations && self.rec_days_dirty {
-                self.rec_days_dirty = false;
-                self.handle(self.recommendations_action());
-            }
-            self.cancel_picker();
-            if self.tab == Tab::Settings {
-                self.startup_mode = autostart::current_mode();
-                self.last_startup_refresh = Instant::now();
-            }
-            if !enrollment_finished_this_frame {
-                self.status = None;
-                self.error = None;
-            }
+            self.finish_tab_change(tab_before, enrollment_finished_this_frame);
         }
 
         // Keyboard shortcuts: Ctrl+1..6 switch pages, F5 refreshes.
@@ -5758,22 +5930,23 @@ impl eframe::App for GuiApp {
                 (egui::Key::Num5, Tab::Recommendations),
                 (egui::Key::Num6, Tab::Settings),
             ];
+            let keyboard_tab_before = self.tab;
             for (key, tab) in page_keys {
                 if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, key)) {
-                    if self.tab != tab {
-                        self.cancel_picker();
-                        self.status = None;
-                        self.error = None;
-                        self.tab = tab;
-                        if tab == Tab::Settings {
-                            self.startup_mode = autostart::current_mode();
-                            self.last_startup_refresh = Instant::now();
-                        }
-                    }
+                    self.tab = tab;
                 }
             }
+            if self.tab != keyboard_tab_before {
+                self.finish_tab_change(keyboard_tab_before, enrollment_finished_this_frame);
+            }
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5)) {
+        if self.pick_target.is_none()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5))
+        {
+            if self.tab == Tab::Recommendations && self.rec_days_dirty {
+                self.rec_days_dirty = false;
+                self.handle(self.recommendations_action());
+            }
             self.refresh(true);
         }
 
@@ -5973,6 +6146,19 @@ mod tests {
         );
         assert_eq!(title_font(17.0).size, 17.0);
         assert_eq!(WINDOW_CORNER_RADIUS, 12.0);
+    }
+
+    #[test]
+    fn accent_form_and_auto_update_schedule_helpers() {
+        assert_eq!(effective_accent_hex("windows", "#0078d4"), "#0078d4");
+        assert_eq!(effective_accent_hex("windows", ""), "windows");
+        assert_eq!(effective_accent_hex("#4f46e5", "#0078d4"), "#4f46e5");
+
+        assert!(auto_update_check_due(None, 1_000, 86_400));
+        assert!(!auto_update_check_due(Some(1_000), 1_000 + 86_399, 86_400));
+        assert!(auto_update_check_due(Some(1_000), 1_000 + 86_400, 86_400));
+        // Clock rollback or a future timestamp must not disable checks forever.
+        assert!(auto_update_check_due(Some(2_000), 1_000, 86_400));
     }
 
     #[test]

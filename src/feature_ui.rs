@@ -5,7 +5,6 @@
 //! `features` module helpers used by the CLI so the installer, post-install
 //! uninstalls, recommendations, and their settings behave identically.
 
-use crate::config::{self, Config};
 use crate::features;
 use crate::update;
 use anyhow::{anyhow, Context, Result};
@@ -192,6 +191,20 @@ fn json_escape(s: &str) -> String {
     out
 }
 
+fn token_matches(provided: Option<&str>, expected: &str) -> bool {
+    let Some(provided) = provided else { return false };
+    let a = provided.as_bytes();
+    let b = expected.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn json_result(ok: bool, message: &str) -> String {
     format!(
         "{{\"ok\":{},\"message\":\"{}\"}}",
@@ -204,7 +217,7 @@ fn respond(stream: &mut TcpStream, status: u16, reason: &str, content_type: &str
     let bytes = body.as_bytes();
     write!(
         stream,
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'; base-uri 'none'\r\nConnection: close\r\n\r\n",
         status,
         reason,
         content_type,
@@ -290,11 +303,11 @@ fn handle_request(
     let query = parse_pairs(query_str);
     let header_token = headers.get("x-mu-token").map(String::as_str);
     let query_token = query.get("token").map(String::as_str);
-    let authorized = header_token == Some(token) || query_token == Some(token);
+    let authorized = token_matches(header_token, token) || token_matches(query_token, token);
 
     match (method.as_str(), path) {
         ("GET", "/") | ("GET", "/index.html") => {
-            if query_token != Some(token) {
+            if !token_matches(query_token, token) {
                 let _ = respond(
                     &mut stream,
                     403,
@@ -472,28 +485,7 @@ fn dispatch_action(
                 .get("auto_update")
                 .map(|v| matches!(v.as_str(), "true" | "1" | "on"));
             let mode_raw = form.get("update_mode").map(String::as_str);
-            let mode = mode_raw.and_then(update::UpdateMode::parse);
-            if mode_raw.is_some() && mode.is_none() {
-                return Err(anyhow!(
-                    "update_mode must be immediate, background, on-exit, or next-launch"
-                ));
-            }
-            let settings = config::settings_path(profile_path);
-            let mut cfg = Config::load(&settings)?;
-            if let Some(auto) = auto {
-                cfg.auto_update = auto;
-            }
-            if let Some(mode) = mode {
-                cfg.update_mode = mode.as_str().to_string();
-            }
-            cfg.sanitize();
-            cfg.save(&settings)?;
-            features::mark_features_used(profile_path, &["auto-update"], now)?;
-            Ok(format!(
-                "Update settings saved: automatic checks {}; install timing '{}'",
-                if cfg.auto_update { "on" } else { "off" },
-                cfg.update_mode
-            ))
+            update::save_update_preferences(profile_path, auto, mode_raw)
         }
         other => Err(anyhow!("unknown action '{}'", other)),
     }
@@ -576,6 +568,9 @@ mod tests {
         assert!(body.contains("Feature Manager"));
         assert!(body.contains("Turn off these recommendations"));
         assert!(body.contains("Check for updates"));
+        assert!(token_matches(Some(&token), &token));
+        assert!(!token_matches(Some("wrong"), &token));
+        assert!(!token_matches(None, &token));
 
         // State API requires the token header.
         let (status, _) = request(addr, "GET", "/api/state", None, "");

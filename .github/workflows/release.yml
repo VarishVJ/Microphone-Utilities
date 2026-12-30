@@ -257,6 +257,26 @@ jobs:
           $help = Invoke-GuiExe -FilePath $setup -ArgumentList @("--help")
           if ($help.ExitCode -ne 0) { throw "setup --help failed with exit code $($help.ExitCode)" }
           if (-not $help.Output.Contains("--silent")) { throw "setup --help output is missing expected options: $($help.Output)" }
+          if (-not $help.Output.Contains("/D=<path>")) { throw "setup --help output is missing the /D path option: $($help.Output)" }
+
+          # Setup must refuse a folder owned by the MSI installer and a non-empty unmarked folder.
+          $msiMarkerDir = Join-Path $env:RUNNER_TEMP "mu-smoke-msi-marker"
+          Remove-Item -LiteralPath $msiMarkerDir -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $msiMarkerDir | Out-Null
+          Set-Content -LiteralPath (Join-Path $msiMarkerDir ".mu-install") -Value "msi" -Encoding ASCII
+          $refuseMsi = Invoke-GuiExe -FilePath $setup -ArgumentList @("/S", "/DIR=$msiMarkerDir", "/NOADDREMOVE", "/NOSTARTMENU", "/NODESKTOP")
+          if ($refuseMsi.ExitCode -eq 0) { throw "Setup overwrote a folder marked as an MSI installation" }
+          if ($refuseMsi.Output -notmatch "MSI") { throw "Setup MSI-marker refusal did not explain the reason: $($refuseMsi.Output)" }
+          Remove-Item -LiteralPath $msiMarkerDir -Recurse -Force -ErrorAction SilentlyContinue
+
+          $nonEmptyDir = Join-Path $env:RUNNER_TEMP "mu-smoke-non-empty"
+          Remove-Item -LiteralPath $nonEmptyDir -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $nonEmptyDir | Out-Null
+          Set-Content -LiteralPath (Join-Path $nonEmptyDir "keep.txt") -Value "keep" -Encoding ASCII
+          $refuseNonEmpty = Invoke-GuiExe -FilePath $setup -ArgumentList @("/S", "/DIR=$nonEmptyDir", "/NOADDREMOVE", "/NOSTARTMENU", "/NODESKTOP")
+          if ($refuseNonEmpty.ExitCode -eq 0) { throw "Setup installed into a non-empty folder without a .mu-install marker" }
+          if (-not (Test-Path -LiteralPath (Join-Path $nonEmptyDir "keep.txt"))) { throw "Setup damaged an unrelated file in a non-empty folder" }
+          Remove-Item -LiteralPath $nonEmptyDir -Recurse -Force -ErrorAction SilentlyContinue
 
           # 1) Installed exe: --version works, and --uninstall --remove-files deletes the folder.
           $install1 = Join-Path $env:RUNNER_TEMP "mu-smoke-uninstall-exe"
@@ -299,10 +319,58 @@ jobs:
           Run-UninstallCmd -Dir $install4 -Switch "/S"
           Wait-ForRemoval $install4
 
-          # 5) Startup mode flags write the hidden Run entry/launcher for core-only and tray modes.
+          # 5) Default silent options, Apps & Features registration, and reinstall reconciliation.
           $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
           $runName = "Microphone Utilities"
           $vbs = Join-Path $env:APPDATA "Microphone Utilities\Microphone Utilities\config\autostart-hidden.vbs"
+          $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Microphone Utilities"
+          $startMenuLink = Join-Path ([Environment]::GetFolderPath("Programs")) "Microphone Utilities.lnk"
+          $desktopLink = Join-Path ([Environment]::GetFolderPath("Desktop")) "Microphone Utilities.lnk"
+
+          $installDefault = Join-Path $env:RUNNER_TEMP "mu-smoke-default-options"
+          Remove-Item -LiteralPath $installDefault -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item -LiteralPath $startMenuLink, $desktopLink -Force -ErrorAction SilentlyContinue
+          Remove-Item -Path $uninstallKey -Recurse -Force -ErrorAction SilentlyContinue # may not exist
+          $setupDefault = Invoke-GuiExe -FilePath $setup -ArgumentList @("/S", "/DIR=$installDefault", "/STARTUP=core")
+          if ($setupDefault.ExitCode -ne 0) { throw "Default silent setup failed: $($setupDefault.Output)" }
+          if (-not (Test-Path -LiteralPath $startMenuLink)) { throw "Default silent setup did not create the Start Menu shortcut" }
+          if (Test-Path -LiteralPath $desktopLink) { throw "Default silent setup created a Desktop shortcut without /DESKTOP" }
+          $arp = Get-ItemProperty -Path $uninstallKey -ErrorAction Stop
+          if ($arp.DisplayName -ne "Microphone Utilities") { throw "Legacy ARP DisplayName mismatch: $($arp.DisplayName)" }
+          if ($arp.DisplayVersion -ne $env:VERSION) { throw "Legacy ARP DisplayVersion mismatch: $($arp.DisplayVersion)" }
+          if ($arp.Publisher -ne "VarishVJ") { throw "Legacy ARP Publisher mismatch: $($arp.Publisher)" }
+          if ($arp.InstallLocation -ne $installDefault) { throw "Legacy ARP InstallLocation mismatch: $($arp.InstallLocation)" }
+          if ([string]$arp.UninstallString -notmatch "--uninstall") { throw "Legacy ARP UninstallString is invalid: $($arp.UninstallString)" }
+          if ([string]::IsNullOrWhiteSpace($arp.URLInfoAbout)) { throw "Legacy ARP entry has no URLInfoAbout" }
+          $marker = (Get-Content -LiteralPath (Join-Path $installDefault ".mu-install") -Raw).Trim()
+          if (-not $marker.StartsWith("$($env:VERSION)#")) { throw "Legacy setup marker has an unexpected value: '$marker'" }
+          $runValue = (Get-ItemProperty -Path $runKey -Name $runName -ErrorAction Stop).$runName
+          if ($runValue -notmatch "wscript\.exe" -or $runValue -notmatch "autostart-hidden\.vbs") {
+            throw "Unexpected Run value after /STARTUP=core: $runValue"
+          }
+
+          # Reinstall over the existing setup folder with options off; each stale artifact must be removed.
+          $reinstall = Invoke-GuiExe -FilePath $setup -ArgumentList @("/S", "/DIR=$installDefault", "/NOADDREMOVE", "/NOSTARTMENU", "/NODESKTOP", "/NOAUTOSTART")
+          if ($reinstall.ExitCode -ne 0) { throw "Reinstall with options off failed: $($reinstall.Output)" }
+          if (Test-Path -LiteralPath $startMenuLink) {
+            $ws = New-Object -ComObject WScript.Shell
+            $shortcutTarget = $ws.CreateShortcut($startMenuLink).TargetPath
+            if ($shortcutTarget -ieq (Join-Path $installDefault "microphone-utilities.exe")) {
+              throw "Reinstall with /NOSTARTMENU left the owned Start Menu shortcut behind"
+            }
+          }
+          if (Get-ItemProperty -Path $runKey -Name $runName -ErrorAction SilentlyContinue) {
+            throw "Reinstall with /NOAUTOSTART left the Run value behind"
+          }
+          if (Test-Path -LiteralPath $vbs) { throw "Reinstall with /NOAUTOSTART left the hidden startup launcher behind" }
+          if (Test-Path -Path $uninstallKey) { throw "Reinstall with /NOADDREMOVE left the Apps & Features entry behind" }
+          $markerAfter = (Get-Content -LiteralPath (Join-Path $installDefault ".mu-install") -Raw).Trim()
+          if ($markerAfter -eq $marker) { throw "Reinstall did not refresh the install marker nonce" }
+          Run-UninstallCmd -Dir $installDefault -Switch "/S"
+          Wait-ForRemoval $installDefault
+          if (Test-Path -LiteralPath $startMenuLink) { throw "Legacy uninstall left the owned Start Menu shortcut behind" }
+
+          # 6) Startup mode flags write the hidden Run entry/launcher for core-only and tray modes.
           $install5 = Join-Path $env:RUNNER_TEMP "mu-smoke-startup-modes"
           Remove-Item -LiteralPath $install5 -Recurse -Force -ErrorAction SilentlyContinue
           $startupCore = Invoke-GuiExe -FilePath $setup -ArgumentList @("/S", "/DIR=$install5", "/NOADDREMOVE", "/NOSTARTMENU", "/NODESKTOP", "/STARTUP=core")

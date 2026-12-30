@@ -129,7 +129,11 @@ pub fn block_rms_dbfs(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return -120.0;
     }
-    let sum: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
+    let sum: f64 = samples
+        .iter()
+        .filter(|s| s.is_finite())
+        .map(|&s| (s as f64) * (s as f64))
+        .sum();
     (10.0 * ((sum / samples.len() as f64) + 1e-12).log10()) as f32
 }
 
@@ -271,10 +275,21 @@ mod win {
         CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32)
     }
 
+    /// Owns the CoTaskMem-allocated mix format returned by GetMixFormat so it is
+    /// freed on every error path, not only after a fully opened stream.
+    struct FormatPtr(*mut WAVEFORMATEX);
+    impl Drop for FormatPtr {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CoTaskMemFree(self.0 as *const c_void) };
+            }
+        }
+    }
+
     struct CaptureState {
         client: ComPtr,
         capture: ComPtr,
-        _format: *mut WAVEFORMATEX,
+        _format: FormatPtr,
         channels: usize,
         rate: u32,
         is_float: bool,
@@ -288,11 +303,12 @@ mod win {
             unsafe {
                 let vtbl = *(self.client.0 as *mut *const AudioClientVtbl);
                 let _ = ((*vtbl).stop)(self.client.0);
-                if !self._format.is_null() {
-                    CoTaskMemFree(self._format as *const c_void);
-                }
             }
         }
+    }
+
+    fn guid_matches(g: &GUID, d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> bool {
+        g.data1 == d1 && g.data2 == d2 && g.data3 == d3 && g.data4 == d4
     }
 
     fn hr_ok(hr: HRESULT) -> bool {
@@ -339,18 +355,45 @@ mod win {
         if !hr_ok(hr) || fmt_ptr.is_null() {
             return Err(format!("IAudioClient::GetMixFormat failed: 0x{:08x}", hr as u32));
         }
+        let format = FormatPtr(fmt_ptr);
         let fmt = &*fmt_ptr;
-        let channels = fmt.nChannels.max(1) as usize;
+        // windows-sys declares the wave-format structs as packed, so copy
+        // scalar fields to locals before formatting or comparing them.
+        let raw_channels = fmt.nChannels;
         let rate = fmt.nSamplesPerSec;
         let bits = fmt.wBitsPerSample;
         let tag = fmt.wFormatTag;
-        let mut is_float = tag == 3;
-        if tag == 0xFFFE {
-            let ext = &*(fmt_ptr as *const WAVEFORMATEXTENSIBLE);
-            // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT has Data1 == 3, PCM == 1.
-            is_float = ext.SubFormat.data1 == 3;
+        let cb_size = fmt.cbSize;
+        if raw_channels == 0 || rate < 8000 {
+            return Err(format!(
+                "invalid loopback mix format ({} channels, {} Hz)",
+                raw_channels, rate
+            ));
         }
-        if !((is_float && bits == 32) || (!is_float && bits == 16)) {
+        let channels = raw_channels as usize;
+        let is_float = if tag == 3 {
+            true
+        } else if tag == 1 {
+            false
+        } else if tag == 0xFFFE {
+            if (cb_size as usize) < 22 {
+                return Err("truncated WAVEFORMATEXTENSIBLE loopback mix format".to_string());
+            }
+            let ext_ptr = fmt_ptr as *const WAVEFORMATEXTENSIBLE;
+            let sub = std::ptr::addr_of!((*ext_ptr).SubFormat).read_unaligned();
+            // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT = {00000003-0000-0010-8000-00AA00389B71}
+            // KSDATAFORMAT_SUBTYPE_PCM        = {00000001-0000-0010-8000-00AA00389B71}
+            if guid_matches(&sub, 3, 0, 0x0010, [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71]) {
+                true
+            } else if guid_matches(&sub, 1, 0, 0x0010, [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71]) {
+                false
+            } else {
+                return Err("unsupported WAVEFORMATEXTENSIBLE loopback subformat".to_string());
+            }
+        } else {
+            return Err(format!("unsupported loopback mix format tag {:#x}", tag));
+        };
+        if !((is_float && bits == 32) || (!is_float && matches!(bits, 16 | 24 | 32))) {
             return Err(format!(
                 "unsupported loopback mix format (tag {:#x}, {} bits)",
                 tag, bits
@@ -382,7 +425,7 @@ mod win {
         Ok(CaptureState {
             client,
             capture,
-            _format: fmt_ptr,
+            _format: format,
             channels,
             rate,
             is_float,
@@ -404,6 +447,10 @@ mod win {
             );
             return;
         }
+        // RPC_E_CHANGED_MODE means COM was already initialized on this thread
+        // with a different apartment model; only balance CoUninitialize when
+        // this call actually initialized COM (S_OK or S_FALSE).
+        let com_initialized = hr >= 0;
         let mut warned_unavailable = false;
         while !stop.load(Ordering::SeqCst) {
             let state = match unsafe { open_loopback() } {
@@ -472,6 +519,9 @@ mod win {
                     break;
                 }
                 if frames == 0 {
+                    unsafe {
+                        let _ = ((*cap_vtbl).release_buffer)(state.capture.0, 0);
+                    }
                     break;
                 }
                 advanced = true;
@@ -488,7 +538,7 @@ mod win {
                         }
                         mono.push(sum / state.channels as f32);
                     }
-                } else {
+                } else if state.bits == 16 {
                     let ptr = data as *const i16;
                     for f in 0..frames as usize {
                         let mut sum = 0.0f32;
@@ -497,12 +547,41 @@ mod win {
                         }
                         mono.push(sum / state.channels as f32);
                     }
+                } else if state.bits == 24 {
+                    let ptr = data as *const u8;
+                    for f in 0..frames as usize {
+                        let mut sum = 0.0f32;
+                        for c in 0..state.channels {
+                            let base = (f * state.channels + c) * 3;
+                            let b0 = unsafe { *ptr.add(base) } as i32;
+                            let b1 = unsafe { *ptr.add(base + 1) } as i32;
+                            let b2 = unsafe { *ptr.add(base + 2) } as i32;
+                            let v = ((b0 | (b1 << 8) | (b2 << 16)) << 8) >> 8;
+                            sum += v as f32 / 8_388_608.0;
+                        }
+                        mono.push(sum / state.channels as f32);
+                    }
+                } else {
+                    let ptr = data as *const i32;
+                    for f in 0..frames as usize {
+                        let mut sum = 0.0f32;
+                        for c in 0..state.channels {
+                            sum += unsafe { *ptr.add(f * state.channels + c) } as f32
+                                / 2_147_483_648.0;
+                        }
+                        mono.push(sum / state.channels as f32);
+                    }
                 }
                 unsafe {
                     let _ = ((*cap_vtbl).release_buffer)(state.capture.0, frames);
                 }
                 let want = target_rate.load(Ordering::Relaxed);
-                if want >= 8_000 && want != state.rate {
+                if want < 8_000 {
+                    // Input rate not published yet; do not inject native-rate
+                    // samples into a buffer that will be read at another rate.
+                    resampler = None;
+                    resampler_target_rate = 0;
+                } else if want != state.rate {
                     let need_new = resampler.is_none() || resampler_target_rate != want;
                     if need_new {
                         resampler = Some(Resampler::new(state.rate, want));
@@ -517,6 +596,7 @@ mod win {
                     }
                 } else {
                     resampler = None;
+                    resampler_target_rate = 0;
                     far_end.push(&mono);
                     far_history.push(&mono);
                 }
@@ -536,8 +616,10 @@ mod win {
                 }
             }
         }
-        unsafe {
-            CoUninitialize();
+        if com_initialized {
+            unsafe {
+                CoUninitialize();
+            }
         }
     }
 }

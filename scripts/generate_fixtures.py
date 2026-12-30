@@ -26,7 +26,7 @@ def write_wav(path, samples):
         w.setframerate(RATE)
         frames = bytearray()
         for s in samples:
-            v = int(max(-1.0, min(1.0, s)) * 32767.0)
+            v = int(round(max(-1.0, min(1.0, s)) * 32767.0))
             frames += struct.pack("<h", v)
         w.writeframes(bytes(frames))
 
@@ -101,11 +101,18 @@ def add_noise(clean, seed, kind):
             noise.append(babble * 0.9 + tone + 0.15 * math.sin(2 * math.pi * 60 * t))
     else:
         noise = [rng.uniform(-1, 1) for _ in range(N)]
-    # Scale noise to a fixed SNR relative to clean RMS (~4 dB for speech fixtures).
-    c_rms = math.sqrt(sum(s * s for s in clean) / len(clean)) or 1e-6
-    n_rms = math.sqrt(sum(s * s for s in noise) / len(noise)) or 1e-6
-    target_snr_db = 4.0 if kind != "white" else 6.0
-    scale = (c_rms / n_rms) * (10 ** (-target_snr_db / 20.0))
+    # Scale noise to a fixed SNR relative to clean RMS (~4 dB for speech
+    # fixtures). For noise-only references (silent clean input), normalize the
+    # noise itself to a useful -20 dBFS RMS instead of scaling it to silence.
+    c_rms = math.sqrt(sum(s * s for s in clean) / len(clean)) if clean else 0.0
+    n_rms = math.sqrt(sum(s * s for s in noise) / len(noise)) if noise else 0.0
+    if n_rms <= 1e-12:
+        return [0.0] * len(clean)
+    if c_rms <= 1e-9:
+        scale = 0.1 / n_rms
+    else:
+        target_snr_db = 4.0 if kind != "white" else 6.0
+        scale = (c_rms / n_rms) * (10 ** (-target_snr_db / 20.0))
     noisy = [c + scale * n for c, n in zip(clean, noise)]
     peak = max(abs(s) for s in noisy) or 1.0
     if peak > 0.95:
@@ -131,8 +138,14 @@ def main():
         path = os.path.join(out_dir, name)
         write_wav(path, samples)
         print(f"wrote {path} ({len(samples)} samples, {RATE} Hz)")
-    write_wav(os.path.join(out_dir, "noise-room.wav"), add_noise([0.0] * N, 401, "room"))
-    write_wav(os.path.join(out_dir, "noise-tv.wav"), add_noise([0.0] * N, 402, "tv"))
+    write_wav(
+        os.path.join(out_dir, "noise-room.wav"),
+        add_noise([0.0] * N, 401, "room"),
+    )
+    write_wav(
+        os.path.join(out_dir, "noise-tv.wav"),
+        add_noise([0.0] * N, 402, "tv"),
+    )
     readme = os.path.join(out_dir, "README.md")
     with open(readme, "w", encoding="utf-8") as f:
         f.write(

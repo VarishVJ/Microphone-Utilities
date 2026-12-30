@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 
 use crate::Cli;
 
+/// Cross-process lock used for read-modify-write changes to `settings.toml`.
+pub const SETTINGS_LOCK_NAME: &str = "Local\\Microphone Utilities settings";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -230,6 +233,20 @@ impl Config {
         }
         let text = toml::to_string_pretty(&merged).context("failed to serialize settings")?;
         write_atomic(path, &text)
+    }
+
+    /// Apply one change to `settings.toml` under the cross-process settings
+    /// lock without losing concurrent edits or unknown keys from newer builds.
+    pub fn update_settings<F>(path: &Path, mutate: F) -> Result<Config>
+    where
+        F: FnOnce(&mut Config),
+    {
+        let _lock = crate::instance::lock_wait(SETTINGS_LOCK_NAME, 2000).ok().flatten();
+        let mut cfg = Config::load(path)?;
+        mutate(&mut cfg);
+        cfg.sanitize();
+        cfg.save(path)?;
+        Ok(cfg)
     }
 
     /// Override loaded settings with explicitly supplied CLI flags.
@@ -656,6 +673,19 @@ mod tests {
         let mut cfg = Config { fft_len: 1024, hop: 1024, ..Config::default() };
         cfg.sanitize();
         assert_eq!(cfg.hop, 256);
+    }
+
+    #[test]
+    fn update_settings_is_a_read_modify_write_that_preserves_unknown_keys() {
+        let path = std::env::temp_dir().join(format!("mu_settings_update_{}.toml", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, "gain_db = 2.0\nfuture_option = \"keep-me\"\n").unwrap();
+        let updated = Config::update_settings(&path, |cfg| cfg.gain_db = 5.0).unwrap();
+        assert_eq!(updated.gain_db, 5.0);
+        let saved: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert_eq!(saved.get("future_option").and_then(|v| v.as_str()), Some("keep-me"));
+        assert_eq!(saved.get("gain_db").and_then(|v| v.as_float()), Some(5.0));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

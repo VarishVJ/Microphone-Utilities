@@ -1,0 +1,19 @@
+# Ideas backlog (not scheduled)
+
+These are brainstormed ideas for future releases. They are **not** part of the TODO board and are not promised for any release. See [TODO.md](../TODO.md) for completed work.
+
+- [ ] **Signed installers and updates:** Authenticode-sign the MSI/setup/EXE and verify signatures in the updater; add optional SHA-256 pinning for update checks.
+- [ ] **Delta/incremental updates:** download only changed blocks or compressed executables to cut update size, with rollback to the previous version.
+- [ ] **Stable/beta update channels:** let users pick a release channel and pin or skip a version.
+- [ ] **Per-application audio routing:** remember input/output/settings per calling app or game and switch profiles automatically.
+- [ ] **Virtual microphone driver:** optional native virtual audio device so users do not need a third-party cable.
+- [ ] **Global push-to-talk / push-to-mute / push-to-bypass hotkeys:** system-wide shortcuts with configurable key combinations.
+- [ ] **Scene noise profiles:** named noise-floor and EQ presets for rooms, headsets, and noisy environments.
+- [ ] **Opt-in production speech models:** downloadable quantized ONNX/ML speech-isolation and VAD models with local verification and fallback.
+- [ ] **Accessibility pass:** screen-reader labels for all controls, high-contrast theme, full keyboard navigation, and reduced-motion mode.
+- [ ] **More localizations:** French, Italian, Portuguese (Brazil), Japanese, Korean, and Chinese, plus RTL layout support.
+- [ ] **Encrypted profile export/import UI:** passphrase-protected backup files and optional profile sync between devices.
+- [ ] **Local quality dashboard:** chart latency, underruns, AEC ERLE, and CPU over time with CSV export; opt-in crash/diagnostic bundle (never uploaded automatically).
+- [ ] **UI and installer snapshot tests in Windows CI:** capture and compare rendered GUI screens, MSI wizard pages, and tray menus.
+- [ ] **Adaptive latency/power mode:** automatically pick ultra-low latency when plugged in and lower CPU when on battery.
+- [ ] **Automation API:** documented local CLI/IPC scripting recipes and a small Rust/Python client library.

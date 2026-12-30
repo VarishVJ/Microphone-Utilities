@@ -97,7 +97,10 @@ impl NeuralNet {
             } else {
                 (output_dim, act_out, scale_out)
             };
-            if layer_idx > 0 && layer_idx + 1 < layer_count && prev != hidden_dim {
+            if act > 3 {
+                bail!("unsupported activation function {act}");
+            }
+            if layer_idx + 1 < layer_count && out_dim != hidden_dim {
                 bail!("inconsistent hidden dimensions");
             }
             let w_count = prev.saturating_mul(out_dim);
@@ -210,7 +213,7 @@ impl MlRuntime {
     /// Load from `path` when given, otherwise use the built-in quantized model.
     /// Returns an inactive runtime (DSP fallback) and logs on failure.
     pub fn speaker(path: Option<&str>) -> Self {
-        let (net, source) = match load_net(path, BUILTIN_SPEAKER_MODEL) {
+        let (net, source) = match load_net(path, BUILTIN_SPEAKER_MODEL, ML_MASK_BANDS + 1) {
             Ok(net) => (Some(net), path.unwrap_or("built-in").to_string()),
             Err(e) => {
                 eprintln!("[Microphone Utilities] neural isolation unavailable ({e:#}); using DSP fallback.");
@@ -234,6 +237,9 @@ impl MlRuntime {
             return;
         };
         if net.output_dim() != self.outputs.len() || !net.forward(input, &mut self.outputs) {
+            // A failed prediction must not leave a stale mask or probability.
+            out.mask.fill(1.0);
+            out.voice_prob = 0.0;
             return;
         }
         for (m, &v) in out.mask.iter_mut().zip(self.outputs.iter()) {
@@ -254,7 +260,7 @@ pub struct VadRuntime {
 
 impl VadRuntime {
     pub fn new(path: Option<&str>) -> Self {
-        let (net, source) = match load_net(path, BUILTIN_VAD_MODEL) {
+        let (net, source) = match load_net(path, BUILTIN_VAD_MODEL, 1) {
             Ok(net) => (Some(net), path.unwrap_or("built-in").to_string()),
             Err(e) => {
                 eprintln!("[Microphone Utilities] neural VAD unavailable ({e:#}); using DSP VAD.");
@@ -277,7 +283,7 @@ impl VadRuntime {
         let Some(net) = self.net.as_mut() else {
             return 0.0;
         };
-        if !net.forward(input, &mut self.outputs) {
+        if net.output_dim() != 1 || !net.forward(input, &mut self.outputs) {
             return 0.0;
         }
         let p = self.outputs[0];
@@ -285,7 +291,7 @@ impl VadRuntime {
     }
 }
 
-fn load_net(path: Option<&str>, builtin: &[u8]) -> Result<NeuralNet> {
+fn load_net(path: Option<&str>, builtin: &[u8], expected_outputs: usize) -> Result<NeuralNet> {
     let (bytes, label) = match path {
         Some(p) => (
             std::fs::read(p).with_context(|| format!("failed to read model {}", p))?,
@@ -301,6 +307,14 @@ fn load_net(path: Option<&str>, builtin: &[u8]) -> Result<NeuralNet> {
             label,
             net.input_dim(),
             ML_INPUTS
+        ));
+    }
+    if net.output_dim() != expected_outputs {
+        return Err(anyhow!(
+            "model {} has {} outputs, this runtime expects {}",
+            label,
+            net.output_dim(),
+            expected_outputs
         ));
     }
     Ok(net)
@@ -412,6 +426,49 @@ mod tests {
         assert!(!rt.active());
         let vad = VadRuntime::new(Some("/definitely/not/a/vad.muml"));
         assert!(!vad.active());
+    }
+
+    fn minimal_model(output_dim: usize, act_out: u8) -> Vec<u8> {
+        let hidden = 4usize;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&(ML_INPUTS as u32).to_le_bytes());
+        bytes.extend_from_slice(&(hidden as u32).to_le_bytes());
+        bytes.extend_from_slice(&(output_dim as u32).to_le_bytes());
+        bytes.push(1);
+        bytes.push(act_out);
+        bytes.extend_from_slice(&0.01f32.to_le_bytes());
+        bytes.extend_from_slice(&0.01f32.to_le_bytes());
+        bytes.extend(std::iter::repeat_n(0u8, ML_INPUTS * hidden));
+        bytes.extend(std::iter::repeat_n(0.0f32.to_le_bytes(), hidden).flatten());
+        bytes.extend(std::iter::repeat_n(0u8, hidden * output_dim));
+        bytes.extend(std::iter::repeat_n(0.0f32.to_le_bytes(), output_dim).flatten());
+        let crc = crc32(&bytes);
+        bytes.extend_from_slice(&crc.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn wrong_output_dims_and_unknown_activations_are_rejected() {
+        let good = minimal_model(2, 2);
+        assert!(NeuralNet::from_bytes(&good).is_ok());
+        let dir = std::env::temp_dir().join(format!("mu_ml_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wrong_out = dir.join("wrong_output.muml");
+        std::fs::write(&wrong_out, &good).unwrap();
+        let speaker = MlRuntime::speaker(Some(wrong_out.to_str().unwrap()));
+        assert!(!speaker.active(), "speaker model with the wrong output size must fall back");
+        let vad = VadRuntime::new(Some(wrong_out.to_str().unwrap()));
+        assert!(!vad.active(), "VAD model with the wrong output size must fall back");
+        let mut wrong_act = minimal_model(ML_MASK_BANDS + 1, 9);
+        assert!(NeuralNet::from_bytes(&wrong_act).is_err());
+        // Valid CRC with an unknown activation code must still fail cleanly.
+        let payload_len = wrong_act.len() - 4;
+        let crc = crc32(&wrong_act[..payload_len]);
+        wrong_act[payload_len..].copy_from_slice(&crc.to_le_bytes());
+        assert!(NeuralNet::from_bytes(&wrong_act).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
