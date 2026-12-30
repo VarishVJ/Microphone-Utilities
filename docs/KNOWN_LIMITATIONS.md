@@ -51,8 +51,16 @@ support boundaries so expectations stay honest.
 
 - `microphone-utilities service install|uninstall|status` drives `sc.exe` and
   requires an **Administrator** terminal. `--service-run` is the Service Control
-  Manager entry point. Service installation and runtime were compile-checked for
-  Windows but not executed here.
+  Manager entry point; the processor loop polls the service stop flag, so
+  `sc.exe stop` shuts it down cleanly.
+- The service is installed under the default **LocalSystem** account in
+  **Session 0**. Windows audio endpoints belong to the interactive user session,
+  so a Session 0 service may not see your desktop microphone. For normal desktop
+  use, choose the per-user logon auto-start (core only, or core with tray) in the
+  installer or Settings. If you need the service, change its logon account in
+  `services.msc` to your user and verify the input/output devices.
+- Service installation and runtime were compile-checked for Windows but not
+  executed in the Linux release environment.
 - Winget and Scoop manifests are generated at release time by
   `scripts/write-package-manifests.ps1` and uploaded as release assets alongside
   the MSI, setup EXE, zips, and checksums. Submitting them to the public winget

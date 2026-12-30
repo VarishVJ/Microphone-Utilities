@@ -53,9 +53,10 @@ restrictive licensing. Use an external PESQ tool if your process requires it.
 
 ## Results from v1.0.0 (debug build, Linux x64)
 
-The pipeline uses the default untrained generic profile with DSP isolation
-(`isolation = 0.55`, auto-level and stereo presence as configured in the
-benchmark). Measured on 2026-12-30 with `--dir fixtures --json`:
+The benchmark uses the default untrained generic profile with DSP isolation
+at full strength (`isolation = 1.0`), auto-level off, stereo presence off, and
+the default 1024/256 FFT/hop. Measured on 2026-12-30 with
+`--dir fixtures --json`:
 
 | Fixture | SI-SDR (dB) | Δ SI-SDR vs noisy (dB) | SNR (dB) | Δ SNR (dB) | SegSNR (dB) | STOI-style | Noisy STOI | µs/frame |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

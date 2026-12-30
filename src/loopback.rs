@@ -403,6 +403,7 @@ mod win {
             if state.is_float { "float32" } else { "i16" }
         );
         let mut resampler: Option<Resampler> = None;
+        let mut resampler_target_rate = 0u32;
         let mut resampled: Vec<f32> = Vec::new();
         let mut mono: Vec<f32> = Vec::new();
         while !stop.load(Ordering::SeqCst) {
@@ -461,9 +462,10 @@ mod win {
                 }
                 let want = target_rate.load(Ordering::Relaxed);
                 if want >= 8_000 && want != state.rate {
-                    let need_new = resampler.is_none();
+                    let need_new = resampler.is_none() || resampler_target_rate != want;
                     if need_new {
                         resampler = Some(Resampler::new(state.rate, want));
+                        resampler_target_rate = want;
                         resampled.clear();
                     }
                     if let Some(r) = resampler.as_mut() {

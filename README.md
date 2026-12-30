@@ -364,7 +364,7 @@ Global options may appear before or after the subcommand.
 | `profile export FILE` / `profile import FILE` / `profile reset` | Export/import/reset the voice profile (`import`/`reset` back up to `profile.toml.bak`) |
 | `profile migrate [FILE]` | Rewrite the active (or given) profile as schema v2 with checksum, backing it up first |
 | `profile save NAME` / `profile use NAME` / `profile list` / `profile remove NAME` | Save the active profile under a name, activate a saved profile, list saved profiles, or delete one |
-| `bench [--dir DIR] [--json] [--seconds S]` | Measure SI-SDR, SNR, SegSDR, STOI-style score, timing, and CPU on `*-clean.wav`/`*-noisy.wav` pairs or a synthetic fixture |
+| `bench [--dir DIR] [--json] [--seconds S]` | Measure SI-SDR, SNR, SegSNR, STOI-style score, timing, and CPU on `*-clean.wav`/`*-noisy.wav` pairs or a synthetic fixture |
 | `service install` / `service uninstall` / `service status` | Manage the optional Windows background service (Administrator required) |
 | `settings` | Print resolved settings and config paths |
 | `send <command>` | Send a live control command over authenticated localhost IPC |
@@ -484,7 +484,7 @@ A second live instance fails immediately (`Microphone Utilities is already runni
 
 ### Release assets and package manifests
 
-The release workflow publishes the MSI, setup EXE, portable tray/lean zips, checksums, and generated **winget** and **Scoop** manifests. `scripts/write-package-manifests.ps1 -Version <v> -Msi <msi> -TrayZip <zip> -OutputDir <dir>` fills the templates in `packaging/winget/` and `packaging/scoop/` with the release version and real SHA-256 hashes. `microphone-utilities service install|uninstall|status` manages the optional Windows service (`sc.exe`, Administrator required); `--service-run` is the SCM dispatcher body that runs the normal processor loop with default configuration.
+The release workflow publishes the MSI, setup EXE, portable tray/lean zips, checksums, and generated **winget** and **Scoop** manifests. `scripts/write-package-manifests.ps1 -Version <v> -Msi <msi> -TrayZip <zip> -OutputDir <dir>` fills the templates in `packaging/winget/` and `packaging/scoop/` with the release version and real SHA-256 hashes. `microphone-utilities service install|uninstall|status` manages the optional Windows service (`sc.exe`, Administrator required); `--service-run` is the SCM dispatcher body that runs the normal processor loop with default configuration and stops cleanly when the service is stopped. The service installs as `LocalSystem` in Session 0, which may not see interactive desktop audio endpoints; for a desktop microphone prefer the per-user logon auto-start (core or tray), or set the service logon account to your user in `services.msc`.
 
 ## How the current pipeline works
 

@@ -1649,6 +1649,11 @@ fn run_control_loop(
     let mut last_loopback_learn: Option<Instant> = None;
 
     while state.running.load(Ordering::SeqCst) {
+        if crate::service::stop_requested() {
+            eprintln!("[Microphone Utilities] service stop requested");
+            state.running.store(false, Ordering::SeqCst);
+            break;
+        }
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(msg) => match msg {
                 ControlMsg::Quit => {
@@ -1954,16 +1959,13 @@ fn run_control_loop(
                 if samples.len() >= (rate as usize / 2)
                     && loopback::block_rms_dbfs(&samples) > -48.0
                 {
-                    let (updated, added) = {
-                        let mut p = processor.lock();
-                        let mut profile = p.profile.clone();
-                        let added = loopback::learn_not_me_from_samples(&mut profile, &samples, rate, 90);
-                        if added > 0 {
-                            p.profile = profile.clone();
-                        }
-                        (profile, added)
-                    };
+                    // Clone under the lock, run the FFT/model-free learning
+                    // work unlocked so the audio callback never waits on it,
+                    // then write the learned profile back.
+                    let mut updated = processor.lock().profile.clone();
+                    let added = loopback::learn_not_me_from_samples(&mut updated, &samples, rate, 90);
                     if added > 0 {
+                        processor.lock().profile = updated.clone();
                         match updated.save(&profile_path) {
                             Ok(()) => eprintln!(
                                 "[Microphone Utilities] loopback reference: learned {} not-me frames from system audio",

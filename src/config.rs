@@ -373,6 +373,39 @@ pub fn accent_dword_to_rgb(dword: u32) -> (u8, u8, u8) {
 /// Read the native Windows accent color as `#rrggbb`. Falls back to the
 /// default indigo when the value is unavailable (or on non-Windows hosts).
 pub fn windows_accent_hex() -> String {
+    // The GUI asks for the Windows accent many times per frame (palette,
+    // previews, swatches). Cache the lookup briefly so the registry is read at
+    // most every 2 seconds, while the GUI poll keeps the live-follow behavior.
+    let cache = accent_cache();
+    if let Ok(guard) = cache.lock() {
+        if let Some((at, value)) = guard.as_ref() {
+            if at.elapsed() < std::time::Duration::from_secs(2) {
+                return value.clone();
+            }
+        }
+    }
+    let value = read_windows_accent_hex();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((std::time::Instant::now(), value.clone()));
+    }
+    value
+}
+
+fn accent_cache() -> &'static std::sync::Mutex<Option<(std::time::Instant, String)>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, String)>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Drop the cached Windows accent so the next call reads the registry again.
+pub fn invalidate_windows_accent_cache() {
+    if let Ok(mut guard) = accent_cache().lock() {
+        *guard = None;
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn read_windows_accent_hex() -> String {
     #[cfg(windows)]
     {
         if let Some(dword) = read_windows_accent_dword() {

@@ -861,6 +861,8 @@ impl Action {
                 | Action::SetAec(_)
                 | Action::SetLoopback(_)
                 | Action::SetLanguage(_)
+                | Action::SaveProfile(_)
+                | Action::UseProfile(_)
         )
     }
 }
@@ -883,8 +885,10 @@ const AUTOSCROLL_DEADZONE: f32 = 16.0;
 const AUTOSCROLL_GAIN: f32 = 14.0;
 const AUTOSCROLL_MAX_SPEED: f32 = 2400.0;
 
-/// Signed scroll velocity in points per second for a vertical cursor offset
-/// from the autoscroll anchor. Zero inside the dead zone, capped at max speed.
+/// Signed scroll speed in points per second for a vertical cursor offset from
+/// the autoscroll anchor. Positive means scroll down (pointer below the anchor).
+/// Zero inside the dead zone, capped at max speed. Callers pass `-speed * dt`
+/// to `Ui::scroll_with_delta`, where positive Y moves content down.
 fn autoscroll_velocity(offset_y: f32) -> f32 {
     let mag = offset_y.abs();
     if mag <= AUTOSCROLL_DEADZONE || !mag.is_finite() {
@@ -923,6 +927,8 @@ struct GuiApp {
     enroll: Option<EnrollJob>,
     profile_summary: String,
     profile_trained: bool,
+    profile_pitch_min: f32,
+    profile_pitch_max: f32,
     last_refresh: Instant,
     initialized: bool,
     applied_theme: String,
@@ -948,6 +954,7 @@ struct GuiApp {
     autoscroll: Option<AutoScroll>,
     /// Last resolved Windows accent hex (for live updates when accent = "windows").
     win_accent_hex: String,
+    autoscroll_eat_click: bool,
     last_win_accent_refresh: Instant,
     profile_name_input: String,
     named_profiles: Vec<crate::profiles::NamedProfile>,
@@ -996,6 +1003,8 @@ impl GuiApp {
             enroll: None,
             profile_summary: String::new(),
             profile_trained: false,
+            profile_pitch_min: 85.0,
+            profile_pitch_max: 320.0,
             last_refresh: Instant::now() - Duration::from_secs(10),
             initialized: false,
             applied_theme: String::new(),
@@ -1017,6 +1026,7 @@ impl GuiApp {
             pick_color: None,
             autoscroll: None,
             win_accent_hex,
+            autoscroll_eat_click: false,
             last_win_accent_refresh: Instant::now(),
             profile_name_input: String::new(),
             named_profiles: Vec::new(),
@@ -1072,6 +1082,7 @@ impl GuiApp {
         };
         let mut cfg = self.cfg.clone();
         if normalized == "windows" {
+            config::invalidate_windows_accent_cache();
             self.win_accent_hex = config::windows_accent_hex();
         }
         match which {
@@ -1116,10 +1127,14 @@ impl GuiApp {
             Ok(profile) => {
                 self.profile_trained = profile.is_trained();
                 self.profile_summary = profile.summary(&self.profile_path);
+                self.profile_pitch_min = profile.me_pitch_min;
+                self.profile_pitch_max = profile.me_pitch_max;
             }
             Err(e) => {
                 self.profile_trained = false;
                 self.profile_summary.clear();
+                self.profile_pitch_min = 85.0;
+                self.profile_pitch_max = 320.0;
                 self.error = Some(format!("Could not read voice profile: {:#}", e));
                 self.status = None;
             }
@@ -3680,11 +3695,7 @@ impl GuiApp {
                     );
                 });
                 ui.add_space(12.0);
-                let profile = VoiceProfile::load_or_default(&self.profile_path).ok();
-                let (pmin, pmax) = profile
-                    .as_ref()
-                    .map(|pr| (pr.me_pitch_min, pr.me_pitch_max))
-                    .unwrap_or((85.0, 320.0));
+                let (pmin, pmax) = (self.profile_pitch_min, self.profile_pitch_max);
                 ui.label(
                     egui::RichText::new(format!(
                         "Profile pitch range: {:.0} - {:.0} Hz. Pitch inside this range is more likely to be labeled ME.",
@@ -4943,8 +4954,18 @@ impl eframe::App for GuiApp {
                 || i.pointer.button_pressed(egui::PointerButton::Secondary)
                 || i.key_pressed(egui::Key::Escape)
         });
+        let stop_down = ctx.input(|i| {
+            i.pointer.button_down(egui::PointerButton::Primary)
+                || i.pointer.button_down(egui::PointerButton::Secondary)
+        });
         if self.autoscroll.is_some() && stop_pressed {
             self.autoscroll = None;
+            // Clicking to stop autoscroll must not also press the control that
+            // happens to be under the cursor. A full-window foreground guard
+            // swallows this press/release pair, then clears itself.
+            if stop_down {
+                self.autoscroll_eat_click = true;
+            }
         }
         if middle_pressed && self.pick_target.is_none() {
             if let Some(pos) = pointer_pos {
@@ -5014,6 +5035,19 @@ impl eframe::App for GuiApp {
             }
         }
 
+        if self.autoscroll_eat_click {
+            let screen = ctx.screen_rect();
+            egui::Area::new(egui::Id::new("mu_autoscroll_click_guard"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(screen.min)
+                .show(ctx, |ui| {
+                    ui.interact(
+                        egui::Rect::from_min_size(screen.min, screen.size()),
+                        ui.id().with("guard"),
+                        egui::Sense::click_and_drag(),
+                    );
+                });
+        }
         self.draw_titlebar(ctx, &p);
 
         let tab_before = self.tab;
@@ -5069,7 +5103,11 @@ impl eframe::App for GuiApp {
                     )
                     .show(ui, |ui| {
                         if autoscroll_dy.abs() > 0.001 {
-                            ui.scroll_with_delta(egui::vec2(0.0, autoscroll_dy));
+                            // `scroll_with_delta` moves the content: positive Y
+                            // moves content down (scrolls up). The pointer below
+                            // the anchor has positive velocity (scroll down), so
+                            // pass the negated delta to the scroll area.
+                            ui.scroll_with_delta(egui::vec2(0.0, -autoscroll_dy));
                         }
                         ui.add_space(26.0);
                         let avail = ui.available_width().max(1.0);
@@ -5141,6 +5179,9 @@ impl eframe::App for GuiApp {
         if let Some(target) = self.pick_target {
             draw_eyedropper_overlay(ctx, &p, target, self.pick_color);
         }
+        if self.autoscroll_eat_click && !stop_down {
+            self.autoscroll_eat_click = false;
+        }
 
         for action in actions {
             self.handle(action);
@@ -5208,6 +5249,8 @@ mod tests {
         };
         assert!(auto.refreshes_forms());
         assert!(Action::DisableRecommendations.refreshes_forms());
+        assert!(Action::SaveProfile("desk".into()).refreshes_forms());
+        assert!(Action::UseProfile("desk".into()).refreshes_forms());
         assert!(!Action::StartProcessor.refreshes_forms());
     }
 

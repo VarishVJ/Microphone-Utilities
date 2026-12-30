@@ -68,6 +68,8 @@ fn tray_tooltip(flags: &FeatureUiFlags) -> String {
 }
 
 struct TrayApp {
+    _last_profile_refresh: Instant,
+    last_profile_sig: String,
     state: Arc<SharedState>,
     tx: Sender<ControlMsg>,
     profile_path: PathBuf,
@@ -120,6 +122,24 @@ impl TrayApp {
             );
         }
         self.refresh_feature_ui(true);
+    }
+
+    fn refresh_profiles_menu(&mut self, force: bool) {
+        if !force && self._last_profile_refresh.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self._last_profile_refresh = Instant::now();
+        let active = config::Config::load(&self._config_path)
+            .ok()
+            .map(|c| c.profile_name)
+            .filter(|n| !n.is_empty());
+        refresh_profile_submenu(
+            &self.profile_submenu,
+            "profile",
+            &self.profile_path,
+            active.as_deref(),
+            &mut self.last_profile_sig,
+        );
     }
 
     fn refresh_feature_ui(&mut self, force: bool) {
@@ -182,6 +202,7 @@ impl ApplicationHandler<UserEvent> for TrayApp {
         }
         // Reflect feature install/uninstall changes and recommendation counts.
         self.refresh_feature_ui(false);
+        self.refresh_profiles_menu(false);
         // Reflect IPC/settings-driven changes in the menu.
         let (bypass, auto_level, presence, gain_db) = {
             let p = self.processor.lock();
@@ -456,6 +477,8 @@ pub fn run_tray(
         rec_off_item,
         profile_submenu,
         tray_icon,
+        _last_profile_refresh: Instant::now(),
+        last_profile_sig: String::new(),
         last_feature_refresh: Instant::now(),
         last_feature_flags: flags,
         last_tooltip: initial_tooltip,
@@ -467,6 +490,44 @@ pub fn run_tray(
     };
     event_loop.run_app(&mut app)?;
     Ok(())
+}
+
+/// Rebuild a Profiles submenu when the saved profile list or active profile
+/// changes, so profiles saved from the app or CLI appear without a tray restart.
+fn refresh_profile_submenu(
+    submenu: &Submenu,
+    prefix: &str,
+    profile_path: &Path,
+    active: Option<&str>,
+    last_sig: &mut String,
+) {
+    let names: Vec<String> = crate::profiles::list(profile_path)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| p.name)
+        .collect();
+    let sig = format!("{}|{}", names.join("\n"), active.unwrap_or(""));
+    if !last_sig.is_empty() && *last_sig == sig {
+        return;
+    }
+    *last_sig = sig;
+    while !submenu.items().is_empty() {
+        let _ = submenu.remove_at(0);
+    }
+    if names.is_empty() {
+        let hint = MenuItem::with_id(format!("{prefix}:none"), "No saved profiles", false, None);
+        let _ = submenu.append(&hint);
+        return;
+    }
+    for name in &names {
+        let label = if active == Some(name.as_str()) {
+            format!("{} (active)", name)
+        } else {
+            name.clone()
+        };
+        let item = MenuItem::with_id(format!("{prefix}:{name}"), label, true, None);
+        let _ = submenu.append(&item);
+    }
 }
 
 fn make_icon() -> Result<Icon> {
@@ -646,6 +707,8 @@ fn open_gui(profile_path: &Path) {
 }
 
 struct TrayHelperApp {
+    last_profile_refresh: Instant,
+    last_profile_sig: String,
     profile_path: PathBuf,
     flags: HelperFlags,
     running: bool,
@@ -671,6 +734,25 @@ struct TrayHelperApp {
 }
 
 impl TrayHelperApp {
+    fn refresh_profiles_menu(&mut self, force: bool) {
+        if !force && self.last_profile_refresh.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.last_profile_refresh = Instant::now();
+        let active = self
+            .status
+            .as_ref()
+            .map(|s| s.profile.clone())
+            .filter(|n| !n.is_empty());
+        refresh_profile_submenu(
+            &self.profile_submenu,
+            "helper_profile",
+            &self.profile_path,
+            active.as_deref(),
+            &mut self.last_profile_sig,
+        );
+    }
+
     fn refresh_flags(&mut self, force: bool) {
         if !force && self.last_feature_refresh.elapsed() < Duration::from_secs(1) {
             return;
@@ -876,6 +958,7 @@ impl ApplicationHandler<UserEvent> for TrayHelperApp {
         self.refresh_flags(false);
         self.poll_status(false);
         self.apply_snapshot(false);
+        self.refresh_profiles_menu(false);
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
@@ -1122,6 +1205,8 @@ pub fn run_tray_helper(
         rec_off_item,
         profile_submenu,
         tray_icon,
+        last_profile_refresh: Instant::now(),
+        last_profile_sig: String::new(),
         last_feature_refresh: Instant::now(),
         last_poll: Instant::now() - Duration::from_secs(1),
         last_snapshot: None,

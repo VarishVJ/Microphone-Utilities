@@ -88,7 +88,10 @@ pub fn install() -> Result<()> {
             "actions=".into(),
             "restart/5000/restart/10000/nothing/0".into(),
         ]);
-        println!("Installed service '{}'. Start it with `sc.exe start {}` or restart Windows.", SERVICE_NAME, SERVICE_NAME);
+        println!(
+            "Installed service '{}' (runs as LocalSystem in Session 0; set the logon account in services.msc if the processor must see a desktop microphone). Start it with `sc.exe start {}` or restart Windows.",
+            SERVICE_NAME, SERVICE_NAME
+        );
         Ok(())
     }
     #[cfg(not(windows))]
