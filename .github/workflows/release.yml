@@ -239,12 +239,16 @@ jobs:
             param([string]$Dir, [string]$Switch = "")
             Push-Location $env:RUNNER_TEMP
             try {
-              if ($Switch) {
-                & cmd.exe /c "`"$Dir\uninstall.cmd`" $Switch" | Out-Host
-              } else {
-                & cmd.exe /c "`"$Dir\uninstall.cmd`"" | Out-Host
+              if (-not (Test-Path -LiteralPath (Join-Path $Dir "uninstall.ps1"))) {
+                throw "uninstall.ps1 was not installed beside uninstall.cmd"
               }
-              if ($LASTEXITCODE -ne 0) { throw "uninstall.cmd $Switch failed with exit code $LASTEXITCODE" }
+              if ($Switch) {
+                $out = & cmd.exe /c "`"$Dir\uninstall.cmd`" $Switch" 2>&1 | Out-String
+              } else {
+                $out = & cmd.exe /c "`"$Dir\uninstall.cmd`"" 2>&1 | Out-String
+              }
+              Write-Host $out
+              if ($LASTEXITCODE -ne 0) { throw "uninstall.cmd $Switch failed with exit code $LASTEXITCODE`: $out" }
             } finally {
               Pop-Location
             }
