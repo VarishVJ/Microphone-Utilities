@@ -29,14 +29,7 @@ jobs:
         run: cargo test --locked
       - name: Test tray build
         if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $out = cargo test --locked --features tray 2>&1 | Out-String
-          if ($LASTEXITCODE -ne 0) {
-            $lines = $out -split "`n"
-            $lines | Where-Object { $_.Trim() -ne "" -and $_ -notmatch "^\s*(Compiling|Downloaded|Checking|Finished|Running|Doc-tests)" } | Select-Object -Last 12 | ForEach-Object { Write-Host ("::error::" + $_.TrimEnd()) }
-            exit 1
-          }
+        run: cargo test --locked --features tray
 
   installer:
     name: Windows MSI installer
