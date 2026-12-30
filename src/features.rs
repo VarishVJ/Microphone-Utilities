@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const STATE_VERSION: u32 = 1;
+pub const STATE_VERSION: u32 = 2;
 pub const DAY_SECS: u64 = 86_400;
 pub const DEFAULT_INACTIVE_DAYS: u32 = 30;
 
@@ -95,6 +95,41 @@ pub fn catalog() -> Vec<FeatureDef> {
             core: false,
             available: cfg!(windows),
         },
+        FeatureDef {
+            id: "neural-isolation",
+            name: "Neural voice isolation",
+            description: "Compact quantized neural speaker/mask model (`--ml`, `--ml-model`) with automatic fallback to the DSP path.",
+            core: false,
+            available: cfg!(feature = "ml"),
+        },
+        FeatureDef {
+            id: "neural-vad",
+            name: "Neural VAD",
+            description: "Dedicated neural voice-activity model (`--neural-vad`, `--vad-model`) for cleaner speech/noise decisions in reverberant rooms.",
+            core: false,
+            available: cfg!(feature = "ml"),
+        },
+        FeatureDef {
+            id: "echo-cancellation",
+            name: "Echo cancellation",
+            description: "NLMS acoustic echo canceller (`--aec`) subtracts speaker/loopback leakage when you monitor through speakers.",
+            core: false,
+            available: true,
+        },
+        FeatureDef {
+            id: "loopback-reference",
+            name: "Loopback negative reference",
+            description: "Captures Windows speaker output (WASAPI loopback) and learns it as an automatic not-me reference (`--loopback-reference`).",
+            core: false,
+            available: cfg!(windows),
+        },
+        FeatureDef {
+            id: "debug-capture",
+            name: "Diagnostics capture",
+            description: "Opt-in, bounded raw + processed WAV snippets for low voice probability (`--record-debug <DIR>`). Never uploads anything.",
+            core: false,
+            available: true,
+        },
     ]
 }
 
@@ -174,11 +209,21 @@ pub struct GateChanges {
     pub isolation: bool,
     pub auto_level: bool,
     pub presence: bool,
+    pub ml: bool,
+    pub neural_vad: bool,
+    pub aec: bool,
+    pub loopback: bool,
 }
 
 impl GateChanges {
     pub fn any(self) -> bool {
-        self.isolation || self.auto_level || self.presence
+        self.isolation
+            || self.auto_level
+            || self.presence
+            || self.ml
+            || self.neural_vad
+            || self.aec
+            || self.loopback
     }
 }
 
@@ -249,6 +294,18 @@ impl FeatureState {
 
     /// Drop unknown/unavailable entries, fix timestamp maps, clamp settings.
     pub fn normalize(&mut self, now: u64) {
+        // v1 -> v2: features introduced after v0.9.5 are installed for existing
+        // users so upgrades keep the full feature set (users can still remove them).
+        if self.version < STATE_VERSION {
+            let order = catalog();
+            for id in ["neural-isolation", "neural-vad", "echo-cancellation", "loopback-reference", "debug-capture"] {
+                if order.iter().any(|f| f.id == id && f.available) && !self.installed.iter().any(|x| x == id) {
+                    self.installed.push(id.to_string());
+                    self.installed_at.insert(id.to_string(), now);
+                    self.last_used.insert(id.to_string(), now);
+                }
+            }
+        }
         self.version = STATE_VERSION;
         let order = catalog();
         let avail: Vec<&FeatureDef> = order.iter().filter(|f| f.available).collect();
@@ -422,6 +479,22 @@ pub fn apply_gates(cfg: &mut Config, state: &FeatureState) -> GateChanges {
         cfg.presence = false;
         changes.presence = true;
     }
+    if !state.is_installed("neural-isolation") && cfg.ml_enabled {
+        cfg.ml_enabled = false;
+        changes.ml = true;
+    }
+    if !state.is_installed("neural-vad") && cfg.neural_vad {
+        cfg.neural_vad = false;
+        changes.neural_vad = true;
+    }
+    if !state.is_installed("echo-cancellation") && cfg.aec_enabled {
+        cfg.aec_enabled = false;
+        changes.aec = true;
+    }
+    if !state.is_installed("loopback-reference") && cfg.loopback_reference {
+        cfg.loopback_reference = false;
+        changes.loopback = true;
+    }
     changes
 }
 
@@ -471,9 +544,18 @@ pub fn mark_features_used(profile_path: &Path, ids: &[&str], now: u64) -> Result
 /// Apply side effects when features are uninstalled: persist turned-off audio
 /// settings and remove the auto-start entry if that feature is removed.
 pub fn apply_uninstall_side_effects(profile_path: &Path, removed: &[String]) {
-    let touch_audio = removed
-        .iter()
-        .any(|id| matches!(id.as_str(), "auto-level" | "stereo-presence" | "voice-isolation"));
+    let touch_audio = removed.iter().any(|id| {
+        matches!(
+            id.as_str(),
+            "auto-level"
+                | "stereo-presence"
+                | "voice-isolation"
+                | "neural-isolation"
+                | "neural-vad"
+                | "echo-cancellation"
+                | "loopback-reference"
+        )
+    });
     if touch_audio {
         let settings_path = config::settings_path(profile_path);
         // Config::load yields defaults when settings.toml does not exist yet;
@@ -481,7 +563,15 @@ pub fn apply_uninstall_side_effects(profile_path: &Path, removed: &[String]) {
         // (which read-modify-write settings.toml) cannot resurrect them.
         match Config::load(&settings_path) {
             Ok(mut cfg) => {
-                let before = (cfg.isolation, cfg.auto_level, cfg.presence);
+                let before = (
+                    cfg.isolation,
+                    cfg.auto_level,
+                    cfg.presence,
+                    cfg.ml_enabled,
+                    cfg.neural_vad,
+                    cfg.aec_enabled,
+                    cfg.loopback_reference,
+                );
                 if removed.iter().any(|id| id == "auto-level") {
                     cfg.auto_level = false;
                 }
@@ -491,7 +581,28 @@ pub fn apply_uninstall_side_effects(profile_path: &Path, removed: &[String]) {
                 if removed.iter().any(|id| id == "voice-isolation") {
                     cfg.isolation = 0.0;
                 }
-                if (cfg.isolation, cfg.auto_level, cfg.presence) != before {
+                if removed.iter().any(|id| id == "neural-isolation") {
+                    cfg.ml_enabled = false;
+                }
+                if removed.iter().any(|id| id == "neural-vad") {
+                    cfg.neural_vad = false;
+                }
+                if removed.iter().any(|id| id == "echo-cancellation") {
+                    cfg.aec_enabled = false;
+                }
+                if removed.iter().any(|id| id == "loopback-reference") {
+                    cfg.loopback_reference = false;
+                }
+                if (
+                    cfg.isolation,
+                    cfg.auto_level,
+                    cfg.presence,
+                    cfg.ml_enabled,
+                    cfg.neural_vad,
+                    cfg.aec_enabled,
+                    cfg.loopback_reference,
+                ) != before
+                {
                     if let Err(e) = cfg.save(&settings_path) {
                         eprintln!(
                             "[Microphone Utilities] could not update settings after uninstall: {:#}",
@@ -1060,6 +1171,32 @@ mod tests {
         let state = FeatureState::load_or_default(&profile, now).unwrap();
         assert_eq!(state.last_used.get("voice-isolation"), Some(&now));
         assert_eq!(state.last_used.get("ipc-control"), Some(&now));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v1_feature_state_migrates_and_installs_new_features() {
+        let dir = temp_dir("migrate");
+        let profile = dir.join("profile.toml");
+        let now = 100 * DAY_SECS;
+        let text = format!(
+            "version = 1\ninstalled = [\"voice-isolation\", \"auto-level\"]\n[recommendations]\nenabled = true\ninactive_days = 30\nnever_recommend = []\n"
+        );
+        std::fs::write(state_path(&profile), text).unwrap();
+        let state = FeatureState::load_or_default(&profile, now).unwrap();
+        assert_eq!(state.version, STATE_VERSION);
+        assert!(state.is_installed("voice-isolation"));
+        assert!(state.is_installed("auto-level"));
+        assert!(state.is_installed("echo-cancellation"));
+        assert!(state.is_installed("debug-capture"));
+        assert_eq!(state.installed_at.get("echo-cancellation"), Some(&now));
+        // Gating turns off uninstalled neural/AEC settings.
+        let mut cfg = Config { ml_enabled: true, neural_vad: true, aec_enabled: true, loopback_reference: true, ..Config::default() };
+        let mut trimmed = FeatureState::default();
+        trimmed.installed = vec!["voice-isolation".into()];
+        let changes = apply_gates(&mut cfg, &trimmed);
+        assert!(changes.ml && changes.neural_vad && changes.aec && changes.loopback);
+        assert!(!cfg.ml_enabled && !cfg.neural_vad && !cfg.aec_enabled && !cfg.loopback_reference);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

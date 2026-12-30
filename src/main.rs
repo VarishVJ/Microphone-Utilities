@@ -11,19 +11,27 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod aec;
 mod audio;
 mod autostart;
+mod bench;
 mod calibrate;
 mod config;
+mod diagnostics;
 mod dsp;
 mod feature_ui;
 mod features;
 #[cfg(all(feature = "gui", windows))]
 mod gui;
+mod i18n;
 mod instance;
 mod ipc;
+mod loopback;
+mod ml;
 mod noise_profile;
 mod profile;
+mod profiles;
+mod service;
 mod uninstall;
 mod update;
 #[cfg(feature = "tray")]
@@ -197,6 +205,71 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub profile: Option<PathBuf>,
 
+    /// Force the neural speaker-isolation model on (opt-in; default from settings.toml).
+    #[arg(long, global = true, conflicts_with = "no_ml")]
+    pub ml: bool,
+
+    /// Disable the neural speaker-isolation model.
+    #[arg(long, global = true)]
+    pub no_ml: bool,
+
+    /// Neural speaker-mask blend strength 0..1 (default 0.85).
+    #[arg(long, global = true)]
+    pub ml_strength: Option<f32>,
+
+    /// Path to a custom .muml speaker model (default: embedded model).
+    #[arg(long, global = true)]
+    pub ml_model: Option<String>,
+
+    /// Force the neural voice-activity detector on (opt-in).
+    #[arg(long, global = true, conflicts_with = "no_neural_vad")]
+    pub neural_vad: bool,
+
+    /// Disable the neural voice-activity detector.
+    #[arg(long, global = true)]
+    pub no_neural_vad: bool,
+
+    /// Path to a custom .muml VAD model (default: embedded model).
+    #[arg(long, global = true)]
+    pub vad_model: Option<String>,
+
+    /// Force acoustic echo cancellation on (NLMS with WASAPI loopback reference).
+    #[arg(long, global = true, conflicts_with = "no_aec")]
+    pub aec: bool,
+
+    /// Disable acoustic echo cancellation.
+    #[arg(long, global = true)]
+    pub no_aec: bool,
+
+    /// AEC adaptive filter length in taps, 64..2048 (default 512).
+    #[arg(long, global = true)]
+    pub aec_taps: Option<usize>,
+
+    /// Force WASAPI loopback reference capture on (learns "not me" from system audio on Windows).
+    #[arg(long, global = true, conflicts_with = "no_loopback_reference")]
+    pub loopback_reference: bool,
+
+    /// Disable WASAPI loopback reference capture.
+    #[arg(long, global = true)]
+    pub no_loopback_reference: bool,
+
+    /// Record privacy-bounded raw/processed debug WAV snippets (requires the debug-capture feature).
+    #[arg(long, global = true)]
+    pub record_debug: bool,
+
+    /// Maximum debug snippets to keep in the debug folder (default 20).
+    #[arg(long, global = true)]
+    pub debug_max_files: Option<usize>,
+
+    /// Seconds captured per debug snippet, 0.5..10 (default 3).
+    #[arg(long, global = true)]
+    pub debug_seconds: Option<f32>,
+
+    /// Internal: run as the Windows service dispatcher body.
+    #[arg(long, global = true, hide = true)]
+    pub service_run: bool,
+
+
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -329,8 +402,35 @@ pub enum Command {
     },
     /// Open the native settings window (updates, features, recommendations).
     Ui,
+    /// Measure audio-quality metrics (SI-SDR, SNR, SegSNR, STOI-style) on WAV fixtures.
+    Bench {
+        /// Folder with fixtures: pairs named `<name>_clean.wav` and `<name>_noisy.wav`.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+        /// Seconds of synthetic speech/noise when --dir is omitted (default 4).
+        #[arg(long, default_value_t = 4.0)]
+        seconds: f32,
+    },
+    /// Manage the optional Windows background service (install/uninstall/status).
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
     /// Run the live processor (default if no subcommand given).
     Run,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum ServiceAction {
+    /// Install the Windows service (Administrator required).
+    Install,
+    /// Stop and remove the Windows service (Administrator required).
+    Uninstall,
+    /// Show the Windows service status.
+    Status,
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -413,6 +513,23 @@ pub enum ProfileAction {
         /// Optional profile TOML file to migrate in place instead of the active profile.
         file: Option<PathBuf>,
     },
+    /// Save the active voice profile under a name (multi-profile).
+    Save {
+        /// Profile name (letters, digits, '-', '_', up to 32 chars).
+        name: String,
+    },
+    /// Make a saved named profile the active profile.
+    Use {
+        /// Saved profile name.
+        name: String,
+    },
+    /// List saved named profiles.
+    List,
+    /// Delete a saved named profile.
+    Remove {
+        /// Saved profile name.
+        name: String,
+    },
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
@@ -432,6 +549,8 @@ pub enum ControlMsg {
     LabelMe,
     LabelNotMe,
     ResetNoiseFloor,
+    SwitchProfile(String),
+    SaveProfile(String),
     Quit,
 }
 
@@ -465,10 +584,26 @@ pub struct SharedState {
     /// can record `ipc-control` usage.
     pub ipc_used: AtomicBool,
     pub telemetry: Arc<AudioTelemetry>,
+    /// Active profile path (used by the IPC `profiles` command).
+    pub profile_path: PathBuf,
+    /// Far-end (system audio loopback) reference ring consumed by the AEC.
+    pub far_end: Arc<loopback::FarEndBuffer>,
+    /// Recent far-end history used for loopback "not me" learning.
+    pub far_history: Arc<loopback::FarEndBuffer>,
+    /// Input sample rate reported by the audio supervisor (for loopback resampling/learning).
+    pub input_rate: Arc<AtomicU32>,
+    /// Requests the loopback capture thread to stop.
+    pub loopback_stop: Arc<AtomicBool>,
+    /// True once the loopback capture thread has been started.
+    pub loopback_started: AtomicBool,
+    /// Optional debug-capture recorder, set when `--record-debug` is active.
+    pub debug: parking_lot::Mutex<Option<Arc<diagnostics::DebugRecorder>>>,
+    /// Last measured AEC echo-return-loss-enhancement in dB, stored as f32 bits.
+    pub aec_erle_db: AtomicU32,
 }
 
 impl SharedState {
-    pub fn new() -> Arc<Self> {
+    pub fn new(profile_path: PathBuf) -> Arc<Self> {
         Arc::new(Self {
             bypass: AtomicBool::new(false),
             running: AtomicBool::new(true),
@@ -477,6 +612,14 @@ impl SharedState {
             ipc_enabled: AtomicBool::new(false),
             ipc_used: AtomicBool::new(false),
             telemetry: Arc::new(AudioTelemetry::default()),
+            profile_path,
+            far_end: Arc::new(loopback::FarEndBuffer::new(48_000 * 2)),
+            far_history: Arc::new(loopback::FarEndBuffer::new(48_000 * 30)),
+            input_rate: Arc::new(AtomicU32::new(48_000)),
+            loopback_stop: Arc::new(AtomicBool::new(false)),
+            loopback_started: AtomicBool::new(false),
+            debug: parking_lot::Mutex::new(None),
+            aec_erle_db: AtomicU32::new(0),
         })
     }
 }
@@ -625,6 +768,10 @@ fn main() -> Result<()> {
     }
 
     let cli = Cli::parse();
+
+    if cli.service_run {
+        return service::run_service();
+    }
 
     if cli.uninstall {
         let profile_path = config::resolve_profile_path(cli.profile.clone())?;
@@ -793,6 +940,61 @@ fn main() -> Result<()> {
                     println!("Previous profile backed up to {}", b.display());
                 }
             }
+            ProfileAction::Save { name } => {
+                features::require_installed(&profile_path, "voice-isolation")?;
+                let saved = profiles::save_named(&profile_path, &name)?;
+                println!(
+                    "Saved active profile as '{}' ({} me frames, {} not-me frames)",
+                    saved.name, saved.me_count, saved.not_me_count
+                );
+            }
+            ProfileAction::Use { name } => {
+                features::require_installed(&profile_path, "voice-isolation")?;
+                let _instance = acquire_profile_writer()?;
+                let profile = profiles::use_named(&profile_path, &name)?;
+                let settings_path = config::settings_path(&profile_path);
+                if let Ok(mut cfg) = Config::load(&settings_path) {
+                    cfg.profile_name = name.clone();
+                    let _ = cfg.save(&settings_path);
+                }
+                features::mark_features_used(&profile_path, &["voice-isolation"], now)?;
+                println!(
+                    "Activated profile '{}' ({} me frames, {} not-me frames) at {}",
+                    name,
+                    profile.me_count,
+                    profile.not_me_count,
+                    profile_path.display()
+                );
+            }
+            ProfileAction::List => {
+                let list = profiles::list(&profile_path)?;
+                if list.is_empty() {
+                    println!("No named profiles saved yet. Use `microphone-utilities profile save NAME`.");
+                } else {
+                    println!("Named profiles ({}):", list.len());
+                    for p in list {
+                        println!(
+                            "  - {} ({}me: {} frames, not-me: {} frames)",
+                            p.name,
+                            if p.trained { "" } else { "untrained, " },
+                            p.me_count,
+                            p.not_me_count
+                        );
+                    }
+                }
+            }
+            ProfileAction::Remove { name } => {
+                profiles::remove_named(&profile_path, &name)?;
+                println!("Removed named profile '{}'", name);
+            }
+        },
+        Command::Bench { dir, json, seconds } => {
+            bench::run_bench(dir.as_deref(), json, seconds)?;
+        }
+        Command::Service { action } => match action {
+            ServiceAction::Install => service::install()?,
+            ServiceAction::Uninstall => service::uninstall()?,
+            ServiceAction::Status => service::status()?,
         },
         Command::Settings => {
             let (_, path, cfg) = resolve_config(&cli)?;
@@ -977,10 +1179,7 @@ fn main() -> Result<()> {
             }
         }
         Command::Run => {
-            let (_, settings_path, mut cfg) = resolve_config(&cli)?;
-            let feature_state = FeatureState::load_or_init(&profile_path, now)?;
-            features::apply_gates(&mut cfg, &feature_state);
-            run_processor(cli, profile_path, settings_path, cfg, feature_state)?;
+            run_processor(cli, profile_path)?;
         }
     }
 
@@ -1060,7 +1259,17 @@ fn run_feature_ui(profile_path: PathBuf, mode: &'static str, no_open: bool) -> R
     Ok(())
 }
 
-fn run_processor(
+/// Resolve config and feature state, then run the live processor. Shared by the
+/// CLI, the Windows service body, and the native app's headless engine path.
+pub(crate) fn run_processor(cli: Cli, profile_path: PathBuf) -> Result<()> {
+    let (_, settings_path, mut cfg) = resolve_config(&cli)?;
+    let now = features::now_unix();
+    let feature_state = FeatureState::load_or_init(&profile_path, now)?;
+    features::apply_gates(&mut cfg, &feature_state);
+    run_processor_with(cli, profile_path, settings_path, cfg, feature_state)
+}
+
+fn run_processor_with(
     cli: Cli,
     profile_path: PathBuf,
     settings_path: PathBuf,
@@ -1100,6 +1309,18 @@ fn run_processor(
         if changes.presence {
             gated.push("stereo-presence");
         }
+        if changes.ml {
+            gated.push("neural-isolation");
+        }
+        if changes.neural_vad {
+            gated.push("neural-vad");
+        }
+        if changes.aec {
+            gated.push("echo-cancellation");
+        }
+        if changes.loopback {
+            gated.push("loopback-reference");
+        }
         eprintln!(
             "[Microphone Utilities] ignoring settings for uninstalled feature(s): {}",
             gated.join(", ")
@@ -1133,7 +1354,7 @@ fn run_processor(
         );
     }
 
-    let state = SharedState::new();
+    let state = SharedState::new(profile_path.clone());
     let (tx, rx): (Sender<ControlMsg>, Receiver<ControlMsg>) = bounded(256);
 
     // Ctrl+C -> quit
@@ -1148,6 +1369,53 @@ fn run_processor(
     }
 
     let processor = Arc::new(parking_lot::Mutex::new(Processor::new(cfg.clone(), profile)));
+
+    // Optional WASAPI loopback reference capture (Windows only; no-op elsewhere).
+    let want_loopback = cfg.aec_enabled || cfg.loopback_reference;
+    if want_loopback && !state.loopback_started.swap(true, Ordering::SeqCst) {
+        if loopback::spawn_loopback(
+            state.far_end.clone(),
+            state.far_history.clone(),
+            state.input_rate.clone(),
+            state.loopback_stop.clone(),
+        )
+        .is_none()
+        {
+            state.loopback_started.store(false, Ordering::SeqCst);
+        }
+    }
+
+    // Optional privacy-bounded debug capture (opt-in via --record-debug).
+    let mut debug_stop: Option<Arc<AtomicBool>> = None;
+    let mut debug_handle: Option<thread::JoinHandle<()>> = None;
+    if cli.record_debug {
+        features::require_installed(&profile_path, "debug-capture")?;
+        let dir = config::debug_capture_dir(&profile_path);
+        let mut dcfg = diagnostics::DebugConfig::new(dir);
+        if let Some(max) = cli.debug_max_files {
+            dcfg.max_files = max;
+        }
+        if let Some(secs) = cli.debug_seconds {
+            dcfg.snippet_seconds = secs;
+        }
+        let dcfg = dcfg.sanitized();
+        eprintln!(
+            "[Microphone Utilities] debug capture enabled: {} (max {} files, {:.1} s snippets)",
+            dcfg.dir.display(),
+            dcfg.max_files,
+            dcfg.snippet_seconds
+        );
+        let recorder = diagnostics::DebugRecorder::new(dcfg);
+        *state.debug.lock() = Some(recorder.clone());
+        let stop = Arc::new(AtomicBool::new(false));
+        match diagnostics::spawn_writer(recorder, processor.clone(), stop.clone()) {
+            Ok(h) => {
+                debug_stop = Some(stop);
+                debug_handle = Some(h);
+            }
+            Err(e) => eprintln!("[Microphone Utilities] debug capture disabled: {:#}", e),
+        }
+    }
 
     // Spawn audio engine
     let audio_state = state.clone();
@@ -1176,7 +1444,7 @@ fn run_processor(
     state.ipc_enabled.store(ipc_handle.is_some(), Ordering::SeqCst);
 
     let ipc_banner = if ipc_handle.is_some() {
-        format!("127.0.0.1:{}", ipc::IPC_PORT)
+        ipc::endpoint_name()
     } else {
         "disabled".to_string()
     };
@@ -1265,6 +1533,14 @@ fn run_processor(
     }
 
     state.running.store(false, Ordering::SeqCst);
+    state.loopback_stop.store(true, Ordering::SeqCst);
+    *state.debug.lock() = None;
+    if let Some(stop) = debug_stop {
+        stop.store(true, Ordering::SeqCst);
+    }
+    if let Some(handle) = debug_handle {
+        let _ = handle.join();
+    }
     // Join the IPC thread so it removes the per-run token file deterministically.
     if let Some(handle) = ipc_handle {
         if handle.join().is_err() {
@@ -1370,6 +1646,7 @@ fn run_control_loop(
     let mut last_auto_check: Option<Instant> = None;
     let mut last_update_poll: Option<Instant> = None;
     let mut update_restart_scheduled = false;
+    let mut last_loopback_learn: Option<Instant> = None;
 
     while state.running.load(Ordering::SeqCst) {
         match rx.recv_timeout(Duration::from_millis(250)) {
@@ -1442,6 +1719,47 @@ fn run_control_loop(
                         handle_live_label(&processor, &profile_path, false);
                     } else {
                         eprintln!("[Microphone Utilities] live label ignored: 'voice-isolation' feature is not installed.");
+                    }
+                }
+                ControlMsg::SwitchProfile(name) => {
+                    if tracker.state().is_installed("voice-isolation") {
+                        match switch_profile_live(&processor, &profile_path, &settings_path, &mut last_settings, &name) {
+                            Ok(profile) => {
+                                tracker.mark_used("voice-isolation", features::now_unix());
+                                eprintln!(
+                                    "[Microphone Utilities] switched to profile '{}' ({} me frames, {} not-me frames)",
+                                    name, profile.me_count, profile.not_me_count
+                                );
+                            }
+                            Err(e) => eprintln!("[Microphone Utilities] profile switch failed: {:#}", e),
+                        }
+                    } else {
+                        eprintln!("[Microphone Utilities] profile switch ignored: 'voice-isolation' feature is not installed.");
+                    }
+                }
+                ControlMsg::SaveProfile(name) => {
+                    if tracker.state().is_installed("voice-isolation") {
+                        match crate::profiles::validate_name(&name) {
+                            Ok(clean) => {
+                                let snapshot = processor.lock().profile.clone();
+                                match snapshot.save(&profile_path) {
+                                    Ok(()) => match crate::profiles::save_named(&profile_path, &clean) {
+                                        Ok(saved) => {
+                                            tracker.mark_used("voice-isolation", features::now_unix());
+                                            eprintln!(
+                                                "[Microphone Utilities] saved active profile as '{}' ({} me frames, {} not-me frames)",
+                                                saved.name, saved.me_count, saved.not_me_count
+                                            );
+                                        }
+                                        Err(e) => eprintln!("[Microphone Utilities] profile save failed: {:#}", e),
+                                    },
+                                    Err(e) => eprintln!("[Microphone Utilities] profile save failed: {:#}", e),
+                                }
+                            }
+                            Err(e) => eprintln!("[Microphone Utilities] profile save failed: {:#}", e),
+                        }
+                    } else {
+                        eprintln!("[Microphone Utilities] profile save ignored: 'voice-isolation' feature is not installed.");
                     }
                 }
                 ControlMsg::ResetNoiseFloor => {
@@ -1524,7 +1842,23 @@ fn run_control_loop(
                             let needs_restart = new_cfg.fft_len != current.fft_len
                                 || new_cfg.hop != current.hop
                                 || new_cfg.input != current.input
-                                || new_cfg.output != current.output;
+                                || new_cfg.output != current.output
+                                || new_cfg.aec_enabled != current.aec_enabled
+                                || new_cfg.aec_taps != current.aec_taps;
+                            if (new_cfg.aec_enabled || new_cfg.loopback_reference)
+                                && !state.loopback_started.swap(true, Ordering::SeqCst)
+                            {
+                                if loopback::spawn_loopback(
+                                    state.far_end.clone(),
+                                    state.far_history.clone(),
+                                    state.input_rate.clone(),
+                                    state.loopback_stop.clone(),
+                                )
+                                .is_none()
+                                {
+                                    state.loopback_started.store(false, Ordering::SeqCst);
+                                }
+                            }
                             if needs_restart {
                                 if new_cfg.fft_len != current.fft_len
                                     || new_cfg.hop != current.hop
@@ -1545,7 +1879,7 @@ fn run_control_loop(
                                 *pending = Some(new_cfg);
                                 state.audio_restart.store(true, Ordering::SeqCst);
                             } else {
-                                processor.lock().config = new_cfg;
+                                processor.lock().reconfigure(new_cfg.clone());
                                 eprintln!(
                                     "[Microphone Utilities] reloaded settings from {}",
                                     settings_path.display()
@@ -1602,6 +1936,50 @@ fn run_control_loop(
             }
         }
 
+        // Loopback reference learning: when enabled, system audio captured from
+        // the default output is added to the voice profile as "not me" so the
+        // isolator can reject speakers/headphones playing through the mic.
+        if tracker.state().is_installed("loopback-reference")
+            && last_loopback_learn
+                .map(|t| t.elapsed() >= Duration::from_secs(10))
+                .unwrap_or(true)
+        {
+            last_loopback_learn = Some(Instant::now());
+            let (enabled, rate) = {
+                let p = processor.lock();
+                (p.config.loopback_reference, state.input_rate.load(Ordering::Relaxed))
+            };
+            if enabled && rate >= 8000 {
+                let samples = state.far_history.snapshot_latest((rate as usize * 2).min(96_000));
+                if samples.len() >= (rate as usize / 2)
+                    && loopback::block_rms_dbfs(&samples) > -48.0
+                {
+                    let (updated, added) = {
+                        let mut p = processor.lock();
+                        let mut profile = p.profile.clone();
+                        let added = loopback::learn_not_me_from_samples(&mut profile, &samples, rate, 90);
+                        if added > 0 {
+                            p.profile = profile.clone();
+                        }
+                        (profile, added)
+                    };
+                    if added > 0 {
+                        match updated.save(&profile_path) {
+                            Ok(()) => eprintln!(
+                                "[Microphone Utilities] loopback reference: learned {} not-me frames from system audio",
+                                added
+                            ),
+                            Err(e) => eprintln!(
+                                "[Microphone Utilities] loopback learning saved no profile: {:#}",
+                                e
+                            ),
+                        }
+                        tracker.mark_used("loopback-reference", now);
+                    }
+                }
+            }
+        }
+
         // Persist the learned adaptive noise floor for the active input device
         // periodically so a room/microphone profile survives a crash/restart.
         if last_noise_save.elapsed() >= Duration::from_secs(60) {
@@ -1639,9 +2017,15 @@ fn run_control_loop(
             .unwrap_or(true)
         {
             last_usage_probe = Some(Instant::now());
-            let (auto_level, presence) = {
+            let (auto_level, presence, ml, vad, aec) = {
                 let p = processor.lock();
-                (p.config.auto_level, p.config.presence)
+                (
+                    p.config.auto_level,
+                    p.config.presence,
+                    p.ml_active(),
+                    p.neural_vad_active(),
+                    p.config.aec_enabled,
+                )
             };
             tracker.mark_used("voice-isolation", now);
             if auto_level {
@@ -1649,6 +2033,15 @@ fn run_control_loop(
             }
             if presence {
                 tracker.mark_used("stereo-presence", now);
+            }
+            if ml {
+                tracker.mark_used("neural-isolation", now);
+            }
+            if vad {
+                tracker.mark_used("neural-vad", now);
+            }
+            if aec {
+                tracker.mark_used("echo-cancellation", now);
             }
         }
 
@@ -1664,12 +2057,44 @@ fn apply_gates_live(
     feature_state: &FeatureState,
 ) {
     let mut p = processor.lock();
-    let changes = features::apply_gates(&mut p.config, feature_state);
+    let mut cfg = p.config.clone();
+    let changes = features::apply_gates(&mut cfg, feature_state);
     if changes.any() {
+        p.reconfigure(cfg);
         eprintln!(
             "[Microphone Utilities] feature gates disabled uninstalled audio segments."
         );
     }
+}
+
+/// Switch the running processor to a saved named profile: persist the current
+/// in-memory profile data to the active profile, then load the named profile
+/// into the processor and settings.toml. Does not hold the DSP lock during I/O.
+fn switch_profile_live(
+    processor: &Arc<parking_lot::Mutex<Processor>>,
+    profile_path: &std::path::Path,
+    settings_path: &std::path::Path,
+    last_settings: &mut String,
+    name: &str,
+) -> Result<VoiceProfile> {
+    let name = profiles::validate_name(name)?;
+    let target = profiles::load_named(profile_path, &name)?;
+    // Persist the live profile (labels learned at runtime) before switching.
+    let current = {
+        let p = processor.lock();
+        p.profile.clone()
+    };
+    if let Err(e) = current.save(profile_path) {
+        eprintln!("[Microphone Utilities] could not save active profile before switch: {:#}", e);
+    }
+    {
+        let mut p = processor.lock();
+        p.profile = target.clone();
+        p.config.profile_name = name.clone();
+        p.reset_stream_state();
+    }
+    persist_live_change(settings_path, last_settings, |c| c.profile_name = name.clone());
+    Ok(target)
 }
 
 /// Label the most recent voiced frame and persist the profile without holding

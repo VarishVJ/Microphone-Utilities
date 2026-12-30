@@ -111,6 +111,14 @@ jobs:
           pwsh @packageArgs
           if ($LASTEXITCODE -ne 0) { throw "Release packaging failed" }
 
+      - name: Generate winget and Scoop manifests
+        if: steps.existing.outputs.exists != 'true'
+        shell: pwsh
+        run: |
+          $trayZip = Join-Path $env:RUNNER_TEMP "mu-release\microphone-utilities-v$env:VERSION-windows-x64-tray.zip"
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\write-package-manifests.ps1 -Version $env:VERSION -Msi ".\target\wix\microphone-utilities-v$env:VERSION-windows-x64.msi" -TrayZip $trayZip -OutputDir "$env:RUNNER_TEMP\mu-release"
+          if ($LASTEXITCODE -ne 0) { throw "Manifest generation failed" }
+
       - name: Smoke-test setup EXE and uninstallers
         if: steps.existing.outputs.exists != 'true'
         shell: pwsh
@@ -267,7 +275,7 @@ jobs:
         run: |
           $releaseDir = Join-Path $env:RUNNER_TEMP "mu-release"
           $assets = Get-ChildItem -LiteralPath $releaseDir -File | Sort-Object Name | ForEach-Object { $_.FullName }
-          if ($assets.Count -lt 4) { throw "Expected packaged release assets in $releaseDir" }
+          if ($assets.Count -lt 8) { throw "Expected packaged release assets and manifests in $releaseDir" }
           $tag = "v$env:VERSION"
           $ghArgs = @("release", "create", $tag) + $assets + @("--title", "Microphone Utilities $tag", "--notes-file", "RELEASE_NOTES.md")
           if ($env:GITHUB_REF_TYPE -ne "tag") {

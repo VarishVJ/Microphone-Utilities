@@ -1,0 +1,111 @@
+# Known limitations (v1.0.0)
+
+v1.0.0 completes the roadmap in `TODO.md`, but "complete" does not mean every
+part is equally validated on every platform. This page states the exact
+support boundaries so expectations stay honest.
+
+## AI / neural features
+
+- **Neural speaker isolation** (`--ml`, `--ml-model <path>`) and **neural VAD**
+  (`--neural-vad`, `--vad-model <path>`) use compact int8-quantized MLPs in the
+  self-contained `MUML1` format (30 → 18 → 25 and 30 → 12 → 1). They are trained
+  on synthetic features by `scripts/train_ai_models.py` and embedded in the
+  binary. They are **not** ONNX Runtime / Silero VAD / ECAPA-TDNN models; the
+  `ort` crate was unavailable in the offline build environment.
+- The models are **opt-in** and default off (`ml_enabled = false`,
+  `neural_vad = false`). Any model load or checksum error logs a message and
+  falls back to the DSP path without stopping audio.
+- Reported synthetic accuracy (100%) does not establish real-world accuracy.
+  Treat the neural stages as experimental enhancements; the enrolled-profile DSP
+  path remains the core isolator.
+- `--ml-model` / `--vad-model` custom files must use the `MUML1` format.
+
+## Echo cancellation and loopback
+
+- **AEC** (`--aec`) is an NLMS adaptive filter (default 512 taps, ~10.7 ms at
+  48 kHz) and is off by default.
+- The far-end reference requires **Windows WASAPI loopback** capture of the
+  default playback device. On Linux/macOS the loopback thread is not available;
+  AEC still loads but has a silent reference (no cancellation).
+- **Loopback negative-reference learning** (`--loopback-reference`) captures
+  system audio and periodically adds frames as `not-me` to the active profile
+  while the processor runs (Windows only). On non-Windows platforms it prints a
+  message and continues without it.
+- Real speaker echo paths and WASAPI loopback behavior were compile-checked for
+  Windows but **not executed** on physical Windows hardware in the release
+  environment; verify on your machine.
+
+## IPC transport
+
+- On Windows, IPC uses a **per-user named pipe** named
+  `\\.\pipe\MicrophoneUtilities-<user SID>` with a protected DACL granting
+  access only to the current user, plus the per-run authentication token.
+  If named-pipe setup fails, the app falls back to the authenticated localhost
+  port 47891.
+- On non-Windows platforms IPC uses the authenticated localhost TCP transport.
+- The Windows named-pipe code path is compile-checked on the Windows target and
+  exercised by unit tests for naming/DACL construction; live pipe connections
+  were not run in this Linux environment.
+
+## Windows service and packaging
+
+- `microphone-utilities service install|uninstall|status` drives `sc.exe` and
+  requires an **Administrator** terminal. `--service-run` is the Service Control
+  Manager entry point. Service installation and runtime were compile-checked for
+  Windows but not executed here.
+- Winget and Scoop manifests are generated at release time by
+  `scripts/write-package-manifests.ps1` and uploaded as release assets alongside
+  the MSI, setup EXE, zips, and checksums. Submitting them to the public winget
+  or Scoop repositories is a separate downstream step that needs those
+  repositories' review.
+- The MSI, setup EXE, and zip smoke tests run on Windows in the release
+  workflow. The interactive installer wizard and native GUI rendering were not
+  viewed on a Windows desktop in this environment.
+
+## Cross-platform support
+
+- Automated unit tests pass on Linux x64 (91 main + 6 setup stub in the release
+  environment).
+- Windows builds are compile-checked with `--features tray --bins --tests` and
+  built/tested by the Windows CI workflow.
+- Real CoreAudio (macOS) and PulseAudio/PipeWire (Linux) audio I/O, device
+  hot-swap on physical hardware, and macOS builds were **not** exercised here.
+  On non-Windows platforms the setup EXE, MSI, tray, Windows service, Windows
+  accent registry lookup, and WASAPI loopback are unavailable by design; the CLI
+  and offline processing build and run.
+
+## Localization and accessibility
+
+- English, Spanish, and German are included for navigation, tray labels, and key
+  status/calibration strings (`src/i18n.rs`). Most settings descriptions and CLI
+  messages remain English; unknown keys fall back to English.
+- Keyboard shortcuts: Ctrl+1..6 switch pages, F5 refreshes, Esc cancels color
+  picking or autoscroll. Middle-click the page to start autoscroll; click again
+  to stop. Tooltips are present on key controls.
+- Middle-click autoscroll and the new calibration page were compiled and
+  unit-tested for logic; they were not clicked through in a native Windows
+  window in this environment.
+
+## Audio quality measurement
+
+- `bench` reports SI-SDR, SNR, segmented SNR, and an in-project STOI-style
+  metric. It does not bundle PESQ (ITU-T P.862 licensing).
+- Fixtures are synthetic CC0 files, not real recordings. See
+  [AUDIO_QUALITY.md](AUDIO_QUALITY.md) for measured numbers and caveats.
+
+## Diagnostics capture
+
+- `--record-debug` is off by default, requires the `debug-capture` feature, and
+  only writes short snippets when voice probability is low. Files are bounded by
+  count (`--debug-max-files`, default 20), duration (`--debug-seconds`, default
+  3 s, range 0.5–10 s), and a cooldown; writes go through temp files + rename.
+  Nothing is uploaded; the debug folder is beside the profile directory.
+- Disk-full and interrupted-write behavior is covered by unit tests; real
+  full-disk runs were not performed.
+
+## Core audio limitation (unchanged)
+
+A single microphone physically capturing overlapping speech cannot be separated
+perfectly. The enrolled profile strongly suppresses voices that do not match
+your pitch/spectral signature and steady noise, but it is not a generative
+source separator.

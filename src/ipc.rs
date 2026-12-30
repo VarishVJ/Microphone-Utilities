@@ -11,12 +11,69 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
+#[cfg(windows)]
+use std::time::Instant;
 
-/// Localhost-only control port for `microphone-utilities send <command>`.
+/// Localhost-only control port used on non-Windows platforms and as a fallback
+/// when the Windows named pipe cannot be created.
 pub const IPC_PORT: u16 = 47891;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Per-user pipe name. The DACL on the pipe restricts access to the current
+/// user, so other local users cannot connect at all; the per-run token remains
+/// as an additional check.
+pub fn pipe_security_sddl(sid: &str) -> String {
+    format!("D:P(A;;GA;;;{sid})")
+}
+
+pub fn pipe_name_for(sid: &str) -> String {
+    let clean: String = sid
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let clean = if clean.is_empty() { "user".to_string() } else { clean };
+    format!("\\\\.\\pipe\\MicrophoneUtilities-{clean}")
+}
+
+pub fn endpoint_name() -> String {
+    #[cfg(windows)]
+    {
+        win::current_pipe_name()
+    }
+    #[cfg(not(windows))]
+    {
+        format!("127.0.0.1:{IPC_PORT}")
+    }
+}
+
 pub fn start_server(
+    state: Arc<SharedState>,
+    tx: Sender<ControlMsg>,
+    processor: Arc<Mutex<Processor>>,
+    token_path: PathBuf,
+) -> Result<Option<thread::JoinHandle<()>>> {
+    #[cfg(windows)]
+    {
+        // Prefer the per-user named pipe (no fixed port). If pipe setup fails
+        // for any reason, fall back to the authenticated localhost listener.
+        match win::start_pipe_server(
+            state.clone(),
+            tx.clone(),
+            processor.clone(),
+            token_path.clone(),
+        ) {
+            Ok(Some(handle)) => return Ok(Some(handle)),
+            Ok(None) => {}
+            Err(e) => eprintln!(
+                "[Microphone Utilities] named-pipe IPC unavailable ({}); falling back to localhost port {}",
+                e, IPC_PORT
+            ),
+        }
+    }
+    start_tcp_server(state, tx, processor, token_path)
+}
+
+fn start_tcp_server(
     state: Arc<SharedState>,
     tx: Sender<ControlMsg>,
     processor: Arc<Mutex<Processor>>,
@@ -31,14 +88,13 @@ pub fn start_server(
             return Ok(None);
         }
     };
-    // Generate a per-run random token and store it in the user's config directory.
-    let mut bytes = [0u8; 24];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
-    let token: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
-    if let Err(e) = write_token_file(&token_path, &token) {
-        let _ = std::fs::remove_file(&token_path);
-        return Err(e);
-    }
+    let token = match generate_token(&token_path) {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = std::fs::remove_file(&token_path);
+            return Err(e);
+        }
+    };
 
     listener.set_nonblocking(true).context("failed to set IPC listener non-blocking")?;
     // Set the live flag *before* spawning the accept loop; otherwise the new
@@ -54,9 +110,6 @@ pub fn start_server(
             {
                 match listener.accept() {
                     Ok((s, _)) => {
-                        // Handle each connection on its own thread so a slow or
-                        // idle client (within the 2 s auth timeout) cannot stall
-                        // accept/quit/status traffic.
                         let conn_state = spawn_state.clone();
                         let conn_tx = tx.clone();
                         let conn_processor = processor.clone();
@@ -64,7 +117,7 @@ pub fn start_server(
                         if let Err(e) = thread::Builder::new()
                             .name("mu-ipc-conn".into())
                             .spawn(move || {
-                                if let Err(e) = handle_connection(
+                                if let Err(e) = handle_tcp_connection(
                                     s,
                                     &conn_state,
                                     &conn_tx,
@@ -95,6 +148,14 @@ pub fn start_server(
         }
     };
     Ok(Some(handle))
+}
+
+fn generate_token(token_path: &Path) -> Result<String> {
+    let mut bytes = [0u8; 24];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let token: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
+    write_token_file(token_path, &token)?;
+    Ok(token)
 }
 
 fn write_token_file(path: &Path, token: &str) -> Result<()> {
@@ -133,7 +194,96 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-fn handle_connection(
+/// Shared command execution used by both TCP and named-pipe transports.
+fn handle_lines(
+    lines: &[String],
+    token: &str,
+    state: &Arc<SharedState>,
+    tx: &Sender<ControlMsg>,
+    processor: &Arc<Mutex<Processor>>,
+) -> Vec<String> {
+    let mut responses = Vec::new();
+    let Some(auth_line) = lines.first() else {
+        return vec!["auth failed".into()];
+    };
+    let provided = auth_line.trim().strip_prefix("auth ").unwrap_or("");
+    if !constant_time_eq(provided, token) {
+        return vec!["auth failed".into()];
+    }
+    responses.push("ok".into());
+    let cmd = lines.get(1).map(|s| s.trim().to_lowercase()).unwrap_or_default();
+    if !cmd.is_empty() {
+        state.ipc_used.store(true, Ordering::SeqCst);
+    }
+    let response = if cmd == "status" || cmd == "stats" {
+        let p = processor.lock();
+        let t = &state.telemetry;
+        let pitch = p.last_pitch.unwrap_or(0.0);
+        format!(
+            "bypass={} voice_prob={:.2} rms_dbfs={:.1} pitch={:.0} gain_db={:.1} target_dbfs={:.1} auto_level={} isolation={:.2} presence={} frames={} dsp_us={:.1} lat_ms={:.0} buf={}/{} peak_buf={} underruns={} ml={} ml_prob={:.2} neural_vad={} aec={} erle_db={:.1} profile={}",
+            state.bypass.load(Ordering::SeqCst),
+            p.last_voice_prob,
+            p.last_rms_dbfs,
+            pitch,
+            p.config.gain_db,
+            p.config.target_dbfs,
+            p.config.auto_level,
+            p.config.isolation,
+            p.config.presence,
+            p.frames_processed,
+            p.avg_processing_us,
+            t.latency_us.load(Ordering::Relaxed) as f32 / 1000.0,
+            t.buffered_frames.load(Ordering::Relaxed),
+            t.max_buffered_frames.load(Ordering::Relaxed),
+            t.peak_buffered_frames.load(Ordering::Relaxed),
+            t.underruns.load(Ordering::Relaxed),
+            p.ml_active(),
+            p.last_ml_prob,
+            p.neural_vad_active(),
+            p.config.aec_enabled,
+            f32::from_bits(state.aec_erle_db.load(Ordering::Relaxed)),
+            p.config.profile_name.replace(char::is_whitespace, "_"),
+        )
+    } else if cmd == "noise-status" || cmd == "noise_status" || cmd == "noise-snapshot" {
+        let p = processor.lock();
+        let snap = p.noise_snapshot();
+        format!(
+            "noise_bands_learned={}/24 noise_gate_mean={:.3} noise_ema_dbfs={:.1} adaptive={} strength={:.2} attack={:.3}",
+            snap.learned_bands,
+            snap.mean_gate,
+            snap.noise_ema_dbfs,
+            p.config.adaptive_noise_floor,
+            p.config.adaptive_noise_strength,
+            p.config.adaptive_noise_attack,
+        )
+    } else if cmd == "profiles" || cmd == "profile-list" {
+        let dir = crate::profiles::profiles_dir(&state.profile_path);
+        let mut names = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let path = e.path();
+                if path.extension().and_then(|x| x.to_str()) == Some("toml") {
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        names.push(stem.to_string());
+                    }
+                }
+            }
+        }
+        names.sort();
+        format!("profiles={}", names.join(","))
+    } else if let Some(msg) = parse_command(&cmd) {
+        match tx.send(msg) {
+            Ok(_) => "ok".into(),
+            Err(_) => "control channel closed".into(),
+        }
+    } else {
+        "unknown command (try: me, not-me, bypass, gain N, isolation N, auto-level on|off, presence on|off, presence-strength N, noise-reset, noise-status, profile NAME, profiles, status, quit)".into()
+    };
+    responses.push(response);
+    responses
+}
+
+fn handle_tcp_connection(
     stream: TcpStream,
     state: &Arc<SharedState>,
     tx: &Sender<ControlMsg>,
@@ -148,63 +298,26 @@ fn handle_connection(
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut out = stream.try_clone()?;
 
+    let mut lines = Vec::new();
     let mut auth_line = String::new();
-    reader.read_line(&mut auth_line)?;
-    let auth = auth_line.trim();
-    let provided = auth.strip_prefix("auth ").unwrap_or("");
-    if !constant_time_eq(provided, token) {
+    if reader.read_line(&mut auth_line)? > 0 {
+        lines.push(auth_line.trim().to_string());
+    }
+    let responses = handle_lines(&lines, token, state, tx, processor);
+    if responses.first().map(|s| s.as_str()) != Some("ok") {
         writeln!(out, "auth failed")?;
         return Ok(());
     }
     writeln!(out, "ok")?;
-
     let mut line = String::new();
     reader.read_line(&mut line)?;
-    let cmd = line.trim().to_lowercase();
-    if !cmd.is_empty() {
-        state.ipc_used.store(true, Ordering::SeqCst);
+    lines.push(line.trim().to_string());
+    // Re-run the full protocol with both lines so response formatting stays in
+    // one place; skip the duplicate auth reply.
+    let responses = handle_lines(&lines, token, state, tx, processor);
+    if let Some(resp) = responses.get(1) {
+        writeln!(out, "{}", resp)?;
     }
-
-    let response = if cmd == "status" || cmd == "stats" {
-        let p = processor.lock();
-        let t = &state.telemetry;
-        format!(
-            "bypass={} voice_prob={:.2} rms_dbfs={:.1} gain_db={:.1} target_dbfs={:.1} auto_level={} isolation={:.2} presence={} frames={} dsp_us={:.1} lat_ms={:.0} buf={}/{} peak_buf={} underruns={}",
-            state.bypass.load(Ordering::SeqCst),
-            p.last_voice_prob,
-            p.last_rms_dbfs,
-            p.config.gain_db,
-            p.config.target_dbfs,
-            p.config.auto_level,
-            p.config.isolation,
-            p.config.presence,
-            p.frames_processed,
-            p.avg_processing_us,
-            t.latency_us.load(Ordering::Relaxed) as f32 / 1000.0,
-            t.buffered_frames.load(Ordering::Relaxed),
-            t.max_buffered_frames.load(Ordering::Relaxed),
-            t.peak_buffered_frames.load(Ordering::Relaxed),
-            t.underruns.load(Ordering::Relaxed),
-        )
-    } else if cmd == "noise-status" || cmd == "noise_status" || cmd == "noise-snapshot" {
-        let p = processor.lock();
-        let snap = p.noise_snapshot();
-        format!(
-            "noise_bands_learned={}/24 noise_gate_mean={:.3} noise_ema_dbfs={:.1} adaptive={} strength={:.2} attack={:.3}",
-            snap.learned_bands,
-            snap.mean_gate,
-            snap.noise_ema_dbfs,
-            p.config.adaptive_noise_floor,
-            p.config.adaptive_noise_strength,
-            p.config.adaptive_noise_attack,
-        )
-    } else if let Some(msg) = parse_command(&cmd) {
-        tx.send(msg)?;
-        "ok".into()
-    } else {
-        "unknown command (try: me, not-me, bypass, gain N, isolation N, auto-level on|off, presence on|off, presence-strength N, noise-reset, noise-status, status, quit)".into()
-    };
-    writeln!(out, "{}", response)?;
     Ok(())
 }
 
@@ -213,10 +326,51 @@ fn handle_connection(
 pub fn request_command(args: &[String], token_path: &Path, token_override: Option<&str>) -> Result<String> {
     if args.is_empty() {
         return Err(anyhow!(
-            "usage: microphone-utilities send <me|not-me|bypass|gain N|isolation N|auto-level on|off|presence on|off|presence-strength N|noise-reset|noise-status|status|quit>"
+            "usage: microphone-utilities send <me|not-me|bypass|gain N|isolation N|auto-level on|off|presence on|off|presence-strength N|noise-reset|noise-status|profile NAME|profiles|status|quit>"
         ));
     }
     let token = load_token(token_override, token_path)?;
+    let command = args.join(" ");
+    #[cfg(windows)]
+    {
+        match win::pipe_request(&token, &command) {
+            Ok(line) => return finish_response(&command, line),
+            Err(pipe_err) => {
+                // Fall back to the localhost port only when a server chose the
+                // TCP fallback (e.g. named-pipe setup failed).
+                match tcp_request(&token, &command) {
+                    Ok(line) => return finish_response(&command, line),
+                    Err(tcp_err) => {
+                        return Err(anyhow!(
+                            "could not connect to running Microphone Utilities over the named pipe ({}) or 127.0.0.1:{} ({})",
+                            pipe_err,
+                            IPC_PORT,
+                            tcp_err
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let line = tcp_request(&token, &command)?;
+        finish_response(&command, line)
+    }
+}
+
+fn finish_response(command: &str, line: String) -> Result<String> {
+    let line = line.trim().to_string();
+    if line.starts_with("unknown command")
+        || line.starts_with("auth failed")
+        || line.starts_with("control channel closed")
+    {
+        return Err(anyhow!("IPC command '{}' failed: {}", command, line));
+    }
+    Ok(line)
+}
+
+fn tcp_request(token: &str, command: &str) -> Result<String> {
     let mut stream = TcpStream::connect(("127.0.0.1", IPC_PORT))
         .with_context(|| format!("could not connect to running Microphone Utilities on 127.0.0.1:{}", IPC_PORT))?;
     let _ = stream.set_read_timeout(Some(AUTH_TIMEOUT));
@@ -230,17 +384,12 @@ pub fn request_command(args: &[String], token_path: &Path, token_override: Optio
     if response.trim() != "ok" {
         return Err(anyhow!("IPC authentication failed: {}", response.trim()));
     }
-    let command = args.join(" ");
     writeln!(stream, "{}", command)?;
     response.clear();
     if reader.read_line(&mut response)? == 0 {
         return Err(anyhow!("IPC server closed the connection without a response"));
     }
-    let line = response.trim();
-    if line.starts_with("unknown command") || line.starts_with("auth failed") {
-        return Err(anyhow!("IPC command '{}' failed: {}", command, line));
-    }
-    Ok(line.to_string())
+    Ok(response.trim().to_string())
 }
 
 pub fn send_command(args: &[String], token_path: &Path, token_override: Option<&str>) -> Result<()> {
@@ -251,7 +400,6 @@ pub fn send_command(args: &[String], token_path: &Path, token_override: Option<&
 
 /// Parsed fields of the `status` IPC response, shown in the native app.
 #[derive(Debug, Clone, Default, PartialEq)]
-#[cfg_attr(not(all(windows, feature = "gui")), allow(dead_code))]
 pub struct LiveStatus {
     pub bypass: bool,
     pub voice_prob: f32,
@@ -267,11 +415,18 @@ pub struct LiveStatus {
     pub buffer: String,
     pub peak_buf: u64,
     pub underruns: u64,
+    /// Detected pitch in Hz (0 when none).
+    pub pitch_hz: f32,
+    pub ml_active: bool,
+    pub ml_prob: f32,
+    pub neural_vad: bool,
+    pub aec: bool,
+    pub erle_db: f32,
+    pub profile: String,
 }
 
 /// Parse one `status` response line (`key=value` pairs). Returns `None` when the
 /// line is not a status response.
-#[cfg_attr(not(all(windows, feature = "gui")), allow(dead_code))]
 pub fn parse_status_line(line: &str) -> Option<LiveStatus> {
     let mut st = LiveStatus::default();
     let mut saw_any = false;
@@ -285,6 +440,7 @@ pub fn parse_status_line(line: &str) -> Option<LiveStatus> {
             "bypass" => st.bypass = bool_value(),
             "voice_prob" => st.voice_prob = value.parse().unwrap_or(0.0),
             "rms_dbfs" => st.rms_dbfs = value.parse().unwrap_or(0.0),
+            "pitch" | "pitch_hz" => st.pitch_hz = value.parse().unwrap_or(0.0),
             "gain_db" => st.gain_db = value.parse().unwrap_or(0.0),
             "target_dbfs" => st.target_dbfs = value.parse().unwrap_or(0.0),
             "auto_level" => st.auto_level = bool_value(),
@@ -296,6 +452,12 @@ pub fn parse_status_line(line: &str) -> Option<LiveStatus> {
             "buf" => st.buffer = value.to_string(),
             "peak_buf" => st.peak_buf = value.parse().unwrap_or(0),
             "underruns" => st.underruns = value.parse().unwrap_or(0),
+            "ml" | "ml_active" => st.ml_active = bool_value(),
+            "ml_prob" => st.ml_prob = value.parse().unwrap_or(0.0),
+            "neural_vad" => st.neural_vad = bool_value(),
+            "aec" => st.aec = bool_value(),
+            "erle_db" => st.erle_db = value.parse().unwrap_or(0.0),
+            "profile" => st.profile = value.to_string(),
             _ => {}
         }
     }
@@ -326,8 +488,356 @@ pub fn parse_command(line: &str) -> Option<ControlMsg> {
         ["presence", v] => parse_bool(v).map(ControlMsg::SetPresence),
         ["presence-strength", v] | ["presence_strength", v] => parse_num(v).map(ControlMsg::SetPresenceStrength),
         ["noise-reset"] | ["noise_reset"] | ["reset-noise"] => Some(ControlMsg::ResetNoiseFloor),
+        ["profile", name] | ["use-profile", name] | ["switch-profile", name] => {
+            if crate::profiles::validate_name(name).is_ok() {
+                Some(ControlMsg::SwitchProfile(name.to_string()))
+            } else {
+                None
+            }
+        }
+        ["profile-save", name] | ["save-profile", name] => {
+            if crate::profiles::validate_name(name).is_ok() {
+                Some(ControlMsg::SaveProfile(name.to_string()))
+            } else {
+                None
+            }
+        }
         ["quit"] | ["stop"] => Some(ControlMsg::Quit),
         _ => None,
+    }
+}
+
+#[cfg(windows)]
+mod win {
+    use super::*;
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING, GENERIC_READ,
+        GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+    };
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, PeekNamedPipe, PIPE_NOWAIT, PIPE_READMODE_BYTE,
+        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, WaitNamedPipeW,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, ReadFile, WriteFile, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    };
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn current_user_sid() -> Option<String> {
+        unsafe {
+            let mut token: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return None;
+            }
+            let mut needed = 0u32;
+            let _ = GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+            let mut buf = vec![0u8; needed.max(64) as usize];
+            let ok = GetTokenInformation(
+                token,
+                TokenUser,
+                buf.as_mut_ptr() as *mut c_void,
+                buf.len() as u32,
+                &mut needed,
+            );
+            CloseHandle(token);
+            if ok == 0 {
+                return None;
+            }
+            let user = &*(buf.as_ptr() as *const TOKEN_USER);
+            let mut sid_str: *mut u16 = std::ptr::null_mut();
+            if ConvertSidToStringSidW(user.User.Sid, &mut sid_str) == 0 || sid_str.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while *sid_str.add(len) != 0 && len < 256 {
+                len += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(sid_str, len));
+            // The string is a one-time allocation; free with LocalFree if available.
+            windows_sys::Win32::Foundation::LocalFree(sid_str as *mut c_void);
+            Some(s)
+        }
+    }
+
+    pub fn current_pipe_name() -> String {
+        let sid = current_user_sid().unwrap_or_else(|| "user".to_string());
+        pipe_name_for(&sid)
+    }
+
+    struct PipeAcl {
+        _sd: *mut c_void,
+        sa: SECURITY_ATTRIBUTES,
+    }
+    // SAFETY: the security descriptor is read-only after creation.
+    unsafe impl Send for PipeAcl {}
+
+    fn build_acl(sid: &str) -> Option<PipeAcl> {
+        let sddl = pipe_security_sddl(sid);
+        let sddl_w = wide(&sddl);
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_w.as_ptr(),
+                1, // SDDL_REVISION_1
+                &mut sd,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || sd.is_null() {
+            return None;
+        }
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+        Some(PipeAcl { _sd: sd, sa })
+    }
+
+    struct SendHandle(HANDLE);
+    unsafe impl Send for SendHandle {}
+
+    fn pipe_write(handle: HANDLE, text: &[u8]) -> Result<()> {
+        let mut written_total = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while written_total < text.len() && Instant::now() < deadline {
+            let mut written = 0u32;
+            let ok = unsafe {
+                WriteFile(
+                    handle,
+                    text[written_total..].as_ptr(),
+                    (text.len() - written_total) as u32,
+                    &mut written,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok != 0 && written > 0 {
+                written_total += written as usize;
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        if written_total == text.len() {
+            Ok(())
+        } else {
+            Err(anyhow!("named-pipe write timed out"))
+        }
+    }
+
+    fn pipe_read_line(handle: HANDLE, timeout: Duration) -> Result<Option<String>> {
+        let deadline = Instant::now() + timeout;
+        let mut buf: Vec<u8> = Vec::new();
+        while Instant::now() < deadline {
+            let mut avail = 0u32;
+            let ok = unsafe {
+                PeekNamedPipe(handle, std::ptr::null_mut(), 0, std::ptr::null_mut(), &mut avail, std::ptr::null_mut())
+            };
+            if ok == 0 {
+                return Ok(None);
+            }
+            if avail > 0 {
+                let mut tmp = [0u8; 512];
+                let want = (avail as usize).min(tmp.len());
+                let mut read = 0u32;
+                let ok = unsafe {
+                    ReadFile(handle, tmp.as_mut_ptr(), want as u32, &mut read, std::ptr::null_mut())
+                };
+                if ok == 0 || read == 0 {
+                    return Ok(None);
+                }
+                buf.extend_from_slice(&tmp[..read as usize]);
+                if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                    return Ok(Some(String::from_utf8_lossy(&buf[..pos]).to_string()));
+                }
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        Ok(None)
+    }
+
+    fn handle_pipe_conn(
+        handle: HANDLE,
+        state: &Arc<SharedState>,
+        tx: &Sender<ControlMsg>,
+        processor: &Arc<Mutex<Processor>>,
+        token: &str,
+    ) {
+        let auth = pipe_read_line(handle, AUTH_TIMEOUT).ok().flatten();
+        let Some(auth) = auth else {
+            unsafe { CloseHandle(handle) };
+            return;
+        };
+        let mut lines = vec![auth];
+        let responses = handle_lines(&lines, token, state, tx, processor);
+        if responses.first().map(|s| s.as_str()) != Some("ok") {
+            let _ = pipe_write(handle, b"auth failed\n");
+            unsafe { CloseHandle(handle) };
+            return;
+        }
+        if pipe_write(handle, b"ok\n").is_err() {
+            unsafe { CloseHandle(handle) };
+            return;
+        }
+        if let Ok(Some(cmd)) = pipe_read_line(handle, AUTH_TIMEOUT) {
+            lines.push(cmd);
+            let responses = handle_lines(&lines, token, state, tx, processor);
+            if let Some(resp) = responses.get(1) {
+                let _ = pipe_write(handle, format!("{}\n", resp).as_bytes());
+            }
+        }
+        unsafe { CloseHandle(handle) };
+    }
+
+    pub fn start_pipe_server(
+        state: Arc<SharedState>,
+        tx: Sender<ControlMsg>,
+        processor: Arc<Mutex<Processor>>,
+        token_path: PathBuf,
+    ) -> Result<Option<thread::JoinHandle<()>>> {
+        let sid = current_user_sid().ok_or_else(|| anyhow!("could not resolve current user SID"))?;
+        let acl = build_acl(&sid).ok_or_else(|| anyhow!("could not build user-only pipe DACL"))?;
+        let name = pipe_name_for(&sid);
+        let name_w = wide(&name);
+        // Probe that we can create an instance before writing a token/starting.
+        let probe = unsafe {
+            CreateNamedPipeW(
+                name_w.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT,
+                PIPE_UNLIMITED_INSTANCES,
+                4096,
+                4096,
+                0,
+                &acl.sa,
+            )
+        };
+        if probe == INVALID_HANDLE_VALUE {
+            return Err(anyhow!("CreateNamedPipeW failed: {}", unsafe { GetLastError() }));
+        }
+        unsafe { CloseHandle(probe) };
+        let token = generate_token(&token_path)?;
+        state.ipc_enabled.store(true, Ordering::SeqCst);
+        let spawn_state = state.clone();
+        let thread_token_path = token_path.clone();
+        let handle = thread::Builder::new()
+            .name("mu-ipc".into())
+            .spawn(move || {
+                let acl = acl;
+                while spawn_state.running.load(Ordering::SeqCst)
+                    && spawn_state.ipc_enabled.load(Ordering::SeqCst)
+                {
+                    let pipe = unsafe {
+                        CreateNamedPipeW(
+                            name_w.as_ptr(),
+                            PIPE_ACCESS_DUPLEX,
+                            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT,
+                            PIPE_UNLIMITED_INSTANCES,
+                            4096,
+                            4096,
+                            0,
+                            &acl.sa,
+                        )
+                    };
+                    if pipe == INVALID_HANDLE_VALUE {
+                        eprintln!(
+                            "[Microphone Utilities] named-pipe instance failed: {}",
+                            unsafe { GetLastError() }
+                        );
+                        thread::sleep(Duration::from_millis(100));
+                        continue;
+                    }
+                    // Wait for a client on this instance, checking shutdown state.
+                    let mut connected = false;
+                    while spawn_state.running.load(Ordering::SeqCst)
+                        && spawn_state.ipc_enabled.load(Ordering::SeqCst)
+                    {
+                        let ok = unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) };
+                        let err = if ok == 0 { unsafe { GetLastError() } } else { 0 };
+                        if ok != 0 || err == ERROR_PIPE_CONNECTED {
+                            connected = true;
+                            break;
+                        }
+                        if err != ERROR_PIPE_LISTENING && err != 232 /* ERROR_NO_DATA */ {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    if !connected {
+                        unsafe { CloseHandle(pipe) };
+                        break;
+                    }
+                    let conn_state = spawn_state.clone();
+                    let conn_tx = tx.clone();
+                    let conn_processor = processor.clone();
+                    let conn_token = token.clone();
+                    let h = SendHandle(pipe);
+                    if let Err(e) = thread::Builder::new()
+                        .name("mu-ipc-conn".into())
+                        .spawn(move || {
+                            let h = h;
+                            handle_pipe_conn(h.0, &conn_state, &conn_tx, &conn_processor, &conn_token)
+                        })
+                    {
+                        eprintln!("[Microphone Utilities] failed to spawn IPC pipe worker: {}", e);
+                        unsafe { CloseHandle(pipe) };
+                    }
+                }
+                let _ = std::fs::remove_file(&thread_token_path);
+            })
+            .context("failed to spawn named-pipe IPC thread")?;
+        Ok(Some(handle))
+    }
+
+    pub fn pipe_request(token: &str, command: &str) -> Result<String> {
+        let name = current_pipe_name();
+        let name_w = wide(&name);
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let mut handle: HANDLE = INVALID_HANDLE_VALUE;
+        while Instant::now() < deadline {
+            handle = unsafe {
+                CreateFileW(
+                    name_w.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    0,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    std::ptr::null_mut(),
+                )
+            };
+            if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
+                break;
+            }
+            unsafe {
+                WaitNamedPipeW(name_w.as_ptr(), 100);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return Err(anyhow!("could not open {}", name));
+        }
+        pipe_write(handle, format!("auth {}\n", token).as_bytes())?;
+        let auth_reply = pipe_read_line(handle, AUTH_TIMEOUT)?
+            .ok_or_else(|| anyhow!("IPC server closed the connection during authentication"))?;
+        if auth_reply.trim() != "ok" {
+            unsafe { CloseHandle(handle) };
+            return Err(anyhow!("IPC authentication failed: {}", auth_reply.trim()));
+        }
+        pipe_write(handle, format!("{}\n", command).as_bytes())?;
+        let reply = pipe_read_line(handle, AUTH_TIMEOUT)?
+            .ok_or_else(|| anyhow!("IPC server closed the connection without a response"))?;
+        unsafe { CloseHandle(handle) };
+        Ok(reply)
     }
 }
 
@@ -346,6 +856,8 @@ mod tests {
         assert!(matches!(parse_command("presence on"), Some(ControlMsg::SetPresence(true))));
         assert!(matches!(parse_command("presence-strength 0.4"), Some(ControlMsg::SetPresenceStrength(v)) if v == 0.4));
         assert!(matches!(parse_command("noise-reset"), Some(ControlMsg::ResetNoiseFloor)));
+        assert!(matches!(parse_command("profile office"), Some(ControlMsg::SwitchProfile(name)) if name == "office"));
+        assert_eq!(parse_command("profile ../bad"), None);
         assert_eq!(parse_command("nonsense"), None);
         assert_eq!(parse_command("gain nan"), None);
         assert_eq!(parse_command("isolation inf"), None);
@@ -366,6 +878,14 @@ mod tests {
         assert_eq!(st.underruns, 1);
         assert!(parse_status_line("ok").is_none());
         assert!(parse_status_line("").is_none());
+
+        let rich = "bypass=false voice_prob=0.5 rms_dbfs=-20 pitch=142 gain_db=0 target_dbfs=-16 auto_level=true isolation=0.9 presence=true frames=1 dsp_us=10 lat_ms=40 buf=1/2 peak_buf=2 underruns=0 ml=true ml_prob=0.77 neural_vad=true aec=true erle_db=12.5 profile=office";
+        let st = parse_status_line(rich).unwrap();
+        assert_eq!(st.pitch_hz, 142.0);
+        assert!(st.ml_active && st.neural_vad && st.aec);
+        assert!((st.ml_prob - 0.77).abs() < 1e-6);
+        assert!((st.erle_db - 12.5).abs() < 1e-6);
+        assert_eq!(st.profile, "office");
     }
 
     #[test]
@@ -379,5 +899,25 @@ mod tests {
         assert!(!constant_time_eq("deadbeef", "deadbee0"));
         assert!(!constant_time_eq("deadbeef", "deadbe"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pipe_name_and_dacl_are_user_scoped() {
+        let sid = "S-1-5-21-1234567890-123456789-123456789-1001";
+        let name = pipe_name_for(sid);
+        assert!(name.starts_with("\\\\.\\pipe\\MicrophoneUtilities-"));
+        assert!(name.ends_with(sid));
+        let sddl = pipe_security_sddl(sid);
+        assert_eq!(sddl, format!("D:P(A;;GA;;;{sid})"));
+        // SID strings with unusual characters are reduced to a safe pipe suffix.
+        let odd = pipe_name_for("S-1-5\\bad name");
+        assert!(!odd.contains(' ') && odd.contains("S-1-5badname"));
+    }
+
+    #[test]
+    fn response_errors_are_clear() {
+        assert!(finish_response("me", "ok".into()).is_ok());
+        assert!(finish_response("x", "unknown command (try: me)".into()).is_err());
+        assert!(finish_response("x", "auth failed".into()).is_err());
     }
 }

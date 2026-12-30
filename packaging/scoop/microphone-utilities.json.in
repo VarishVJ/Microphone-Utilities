@@ -1,0 +1,29 @@
+{
+  "version": "{{VERSION}}",
+  "description": "Real-time microphone cleanup with voice isolation, auto-leveling, neural AI, and echo cancellation.",
+  "homepage": "https://github.com/VarishVJ/Microphone-Utilities",
+  "license": "GPL-3.0-only",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/VarishVJ/Microphone-Utilities/releases/download/v{{VERSION}}/microphone-utilities-v{{VERSION}}-windows-x64-tray.zip",
+      "hash": "{{TRAY_SHA256}}"
+    }
+  },
+  "bin": "microphone-utilities.exe",
+  "shortcuts": [
+    [
+      "microphone-utilities.exe",
+      "Microphone Utilities"
+    ]
+  ],
+  "checkver": {
+    "github": "https://github.com/VarishVJ/Microphone-Utilities"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/VarishVJ/Microphone-Utilities/releases/download/v$version/microphone-utilities-v$version-windows-x64-tray.zip"
+      }
+    }
+  }
+}

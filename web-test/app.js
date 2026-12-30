@@ -1,8 +1,9 @@
 /*
- * Test-only visual prototype for the native Microphone Utilities GUI (v0.9.5).
+ * Test-only visual prototype for the native Microphone Utilities GUI (v1.0.0).
  * This file is NOT shipped in the app or installers. It mirrors the native
  * layout, colors, typography, themes, icons, scrollbar, tooltips, Settings,
- * Updates, Features, and Recommendations behavior for browser tests.
+ * Updates, Features, Recommendations, Calibration, Windows accent, profiles,
+ * language, AI toggles, and middle-click autoscroll for browser tests.
  */
 
 const ICONS = {
@@ -10,6 +11,7 @@ const ICONS = {
   features: '<svg viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="7" rx="1.7"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.7"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.7"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.7"/></svg>',
   updates: '<svg viewBox="0 0 24 24"><g transform="translate(-1 -0.5) scale(0.95)"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></g></svg>',
   recommendations: '<svg viewBox="0 0 24 24"><path d="m12 3.6 2.4 5.1 5.6.8-4 3.9.9 5.5-4.9-2.6-4.9 2.6.9-5.5-4-3.9 5.6-.8L12 3.6Z"/></svg>',
+  calibration: '<svg viewBox="0 0 24 24"><path d="M4 9v6M8 5v14M12 8v8M16 4v16M20 9v6"/></svg>',
   settings: '<svg viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>',
   check: '<svg viewBox="0 0 12 12"><path d="m2 6.2 2.6 2.6L10 3.4"/></svg>',
   chevron: '<svg viewBox="0 0 14 14"><path d="m3.5 5.2 3.5 3.6 3.5-3.6"/></svg>',
@@ -20,11 +22,18 @@ const TIP_TEXT =
 
 const TABS = [
   { id: 'home', label: 'Home', icon: 'home', group: 'workspace' },
+  { id: 'calibration', label: 'Calibration', icon: 'calibration', group: 'workspace' },
   { id: 'features', label: 'Features', icon: 'features', group: 'workspace' },
   { id: 'updates', label: 'Updates', icon: 'updates', group: 'workspace' },
   { id: 'recommendations', label: 'Recommendations', icon: 'recommendations', group: 'workspace' },
   { id: 'settings', label: 'Settings', icon: 'settings', group: 'system' },
 ];
+
+const NAV_LABELS = {
+  en: {},
+  es: { home: 'Inicio', calibration: 'Calibración', features: 'Funciones', updates: 'Actualizaciones', recommendations: 'Recomendaciones', settings: 'Configuración' },
+  de: { home: 'Start', calibration: 'Kalibrierung', features: 'Funktionen', updates: 'Updates', recommendations: 'Empfehlungen', settings: 'Einstellungen' },
+};
 
 const FEATURES = [
   { id: 'voice-isolation', name: 'Voice isolation', desc: 'Learned voice profile, adaptive noise gate, and transient protection for cleaner speech.', installed: true, core: true, age: 'used 2 minutes ago', unusedDays: 0 },
@@ -36,6 +45,11 @@ const FEATURES = [
   { id: 'tray-ui', name: 'System tray controls', desc: 'A lightweight tray helper for Open, Start/Stop, Bypass, and quick gain changes.', installed: true, core: false, age: 'used 3 minutes ago', unusedDays: 0 },
   { id: 'autostart', name: 'Logon auto-start', desc: 'Starts the background processor quietly when you sign in to Windows.', installed: true, core: false, age: 'used 3 days ago', unusedDays: 3 },
   { id: 'auto-update', name: 'Automatic updates', desc: 'Checks GitHub Releases, verifies the SHA-256 checksum, and stages new versions.', installed: true, core: false, age: 'used 3 minutes ago', unusedDays: 0 },
+  { id: 'neural-isolation', name: 'Neural speaker isolation', desc: 'Compact quantized neural speaker-mask model blended with the DSP pipeline.', installed: true, core: false, age: 'used 2 minutes ago', unusedDays: 0 },
+  { id: 'neural-vad', name: 'Neural voice detection', desc: 'Compact neural VAD probability blended with the DSP voice detector.', installed: true, core: false, age: 'used 2 minutes ago', unusedDays: 0 },
+  { id: 'echo-cancellation', name: 'Echo cancellation', desc: 'NLMS adaptive echo canceller using the Windows loopback reference.', installed: true, core: false, age: 'used 4 minutes ago', unusedDays: 0 },
+  { id: 'loopback-reference', name: 'WASAPI loopback reference', desc: 'Captures system audio on Windows, feeds AEC, and learns it as not-me.', installed: true, core: false, age: 'used 4 minutes ago', unusedDays: 0 },
+  { id: 'debug-capture', name: 'Debug capture', desc: 'Opt-in, privacy-bounded raw/processed WAV snippets for troubleshooting.', installed: true, core: false, age: 'used 20 days ago', unusedDays: 20 },
 ];
 
 const state = {
@@ -43,6 +57,18 @@ const state = {
   theme: 'light',
   themePref: 'system',
   accent: '#4f46e5',
+  windowsAccent: '#0078d4',
+  language: 'en',
+  mlEnabled: true,
+  neuralVad: true,
+  aec: false,
+  loopback: false,
+  profileNameDraft: '',
+  activeProfile: 'default',
+  profiles: [
+    { name: 'office', me: 42, notMe: 18 },
+    { name: 'home-desk', me: 36, notMe: 25 },
+  ],
   customBg: '#f5f6fa',
   customCard: '#ffffff',
   running: false,
@@ -57,7 +83,7 @@ const state = {
   enroll: false,
   autoUpdate: true,
   updateMode: 'next-launch',
-  updateMessage: 'You are running v0.9.5, the latest release.',
+  updateMessage: 'You are running v1.0.0, the latest release.',
   recEnabled: true,
   recDays: 30,
   recNever: {},
@@ -72,7 +98,9 @@ if (params.get('theme')) {
   state.themePref = params.get('theme');
   state.theme = params.get('theme') === 'dark' ? 'dark' : 'light';
 }
-if (params.get('accent')) state.accent = normHex(params.get('accent')) || state.accent;
+if (params.get('accent') === 'windows') state.accent = 'windows';
+else if (params.get('accent')) state.accent = normHex(params.get('accent')) || state.accent;
+if (params.get('lang')) state.language = params.get('lang');
 if (params.get('bg')) state.customBg = normHex(params.get('bg')) || state.customBg;
 if (params.get('card')) state.customCard = normHex(params.get('card')) || state.customCard;
 if (params.get('running') === '1') state.running = true;
@@ -243,6 +271,7 @@ function applyTheme() {
   root.dataset.theme = state.theme;
   root.removeAttribute('style');
   const dark = state.theme === 'dark';
+  const accent = state.accent === 'windows' ? state.windowsAccent : state.accent;
   let vars;
   if (state.themePref === 'monochrome') {
     vars = monochromeVars(dark);
@@ -271,13 +300,13 @@ function applyTheme() {
       '--warning': dark ? '#f2c36b' : '#9a6400',
       '--error': dark ? '#ff7b72' : '#be3434',
       '--error-bg': dark ? 'rgba(255, 123, 114, 0.12)' : 'rgba(190, 52, 52, 0.09)',
-      ...accentVars(state.accent, bg, card, dark, mixHex(bg, card, 0.55)),
+      ...accentVars(accent, bg, card, dark, mixHex(bg, card, 0.55)),
     };
   } else {
     const bg = dark ? '#0b0e15' : '#f5f6fa';
     const card = dark ? '#151a26' : '#ffffff';
     const panel = dark ? '#111520' : '#ffffff';
-    vars = accentVars(state.accent, bg, card, dark, panel);
+    vars = accentVars(accent, bg, card, dark, panel);
   }
   Object.entries(vars).forEach(([key, value]) => root.style.setProperty(key, value));
   state.theme = dark ? 'dark' : 'light';
@@ -313,7 +342,7 @@ function renderNav() {
         (t) => `
         <button class="nav-item ${state.tab === t.id ? 'active' : ''}" type="button" data-tab="${t.id}"
           aria-current="${state.tab === t.id ? 'page' : 'false'}">
-          ${icon(t.icon)}<span>${t.label}</span>
+          ${icon(t.icon)}<span>${(NAV_LABELS[state.language] && NAV_LABELS[state.language][t.id]) || t.label}</span>
         </button>`
       )
       .join('');
@@ -356,6 +385,16 @@ function statusCard() {
           </div>`
           )
           .join('')}
+      </div>
+      <div class="meters">
+        <div class="meter-row"><span class="meter-label">Voice probability</span><span class="meter-track"><span class="meter-fill" style="width:86%"></span></span><span class="meter-value">86%</span></div>
+        <div class="meter-row"><span class="meter-label">Input level</span><span class="meter-track"><span class="meter-fill ok" style="width:69%"></span></span><span class="meter-value">-18.4 dBFS</span></div>
+      </div>
+      <div class="chips">
+        <span class="chip on">Neural mask ON</span>
+        <span class="chip on">Neural VAD ON</span>
+        <span class="chip">AEC off</span>
+        <span class="chip accent">Pitch 142 Hz</span>
       </div>
       <div class="live-toggles">
         <button class="btn secondary small" type="button" data-toggle="bypass">Bypass: ${state.bypass ? 'ON' : 'off'}</button>
@@ -473,6 +512,56 @@ function renderHome() {
     </div>`;
 }
 
+function renderCalibration() {
+  const running = state.running;
+  const profiles = state.profiles
+    .map(
+      (p) => `
+      <div class="profile-row">
+        <span class="badge ${state.activeProfile === p.name ? 'accent' : ''}">${esc(p.name)}</span>
+        <span class="profile-meta">me ${p.me} / not-me ${p.notMe}</span>
+        ${state.activeProfile === p.name
+          ? '<span class="badge success">Active</span>'
+          : `<button class="btn secondary small" type="button" data-profile-use="${esc(p.name)}">Use profile</button>`}
+      </div>`
+    )
+    .join('');
+  return `
+    ${pageHead('Calibration', 'Check live meters and label frames to improve your voice profile.')}
+    <div class="card">
+      <div class="card-title">Live calibration</div>
+      <div class="card-sub">Live meters help you set gain and confirm the processor hears your voice.</div>
+      ${running
+        ? `
+      <div class="meters">
+        <div class="meter-row"><span class="meter-label">Voice probability</span><span class="meter-track"><span class="meter-fill" style="width:86%"></span></span><span class="meter-value">86%</span></div>
+        <div class="meter-row"><span class="meter-label">Input level</span><span class="meter-track"><span class="meter-fill ok" style="width:69%"></span></span><span class="meter-value">-18.4 dBFS</span></div>
+      </div>
+      <div class="stats-grid">
+        <div class="stat"><div class="stat-label">Voice probability</div><div class="stat-value">86%</div></div>
+        <div class="stat"><div class="stat-label">Input level</div><div class="stat-value">-18.4 dBFS</div></div>
+        <div class="stat"><div class="stat-label">Pitch</div><div class="stat-value">142 Hz</div></div>
+        <div class="stat"><div class="stat-label">Profile</div><div class="stat-value">${esc(state.activeProfile)}</div></div>
+      </div>
+      <div class="profile-row"><span class="badge success">Pitch matches profile range</span><span class="profile-meta">Profile pitch range: 118 - 236 Hz</span></div>
+      <div class="inline-actions">
+        <button class="btn primary" type="button" data-action="label-me">ME</button>
+        <button class="btn secondary" type="button" data-action="label-not-me">NOT ME</button>
+        <span class="tip">Labels the most recent voiced frame and saves the profile.</span>
+      </div>`
+        : '<div class="tip">Start the processor on Home to see live voice probability, level, and pitch here.</div>'}
+    </div>
+    <div class="card">
+      <div class="card-title">Named voice profiles</div>
+      <div class="card-sub">Save a separate voice profile for each microphone, room, or setup. Switching profiles applies live while the processor is running.</div>
+      <div class="stack-actions">
+        <input class="num-box wide" id="profile-name" type="text" maxlength="32" placeholder="Profile name (for example office)" value="${esc(state.profileNameDraft)}" aria-label="Profile name" />
+        <button class="btn primary" type="button" data-action="profile-save">Save current as profile</button>
+      </div>
+      ${profiles || '<div class="tip">No named profiles saved yet. Type a name above and click Save.</div>'}
+    </div>`;
+}
+
 function themePreview(c) {
   return `
     <div class="theme-preview" style="background:${c.bg}">
@@ -501,8 +590,9 @@ function colorRow(label, key, value, pickKey) {
 }
 
 function renderSettings() {
-  const darkAccent = ensureContrast(state.accent, '#0b0e15', 4.5);
-  const lightAccent = ensureContrast(ensureContrast(state.accent, '#ffffff', 4.5), '#f5f6fa', 4.5);
+  const accentOn = state.accent === 'windows' ? state.windowsAccent : state.accent;
+  const darkAccent = ensureContrast(accentOn, '#0b0e15', 4.5);
+  const lightAccent = ensureContrast(ensureContrast(accentOn, '#ffffff', 4.5), '#f5f6fa', 4.5);
   const darkPrev = { bg: '#0b0e15', panel: '#151a26', border: '#283044', accent: darkAccent, line: '#3a455e' };
   const lightPrev = { bg: '#f5f6fa', panel: '#ffffff', border: '#e2e6ef', accent: lightAccent, line: '#cbd5e1' };
   const monoDark = { bg: '#0c0c0c', panel: '#191919', border: '#2e2e2e', accent: '#d6d6d6', line: '#464646' };
@@ -516,7 +606,7 @@ function renderSettings() {
     bg: state.customBg,
     panel: customCard,
     border: mixHex(customCard, customInk, 0.2),
-    accent: state.accent,
+    accent: accentOn,
     line: mixHex(customCard, customInk, 0.3),
   };
   const systemPrev = state.theme === 'dark' ? darkPrev : lightPrev;
@@ -560,6 +650,10 @@ function renderSettings() {
       <div class="card-title">Accent color</div>
       <div class="card-sub">Pick a highlight color for buttons, links, sliders, and selected items.</div>
       <div class="accent-swatches">
+        <button class="swatch ${state.accent === 'windows' ? 'selected' : ''}" type="button" data-accent="windows" title="Windows accent (${state.windowsAccent})" aria-label="Windows accent" style="background:${state.windowsAccent}; color:${bestOn(state.windowsAccent)}">
+          ${state.accent === 'windows' ? icon('check') : ''}
+        </button>
+        <button class="btn ${state.accent === 'windows' ? 'primary' : 'secondary'} small" type="button" data-accent="windows">Windows accent (${state.windowsAccent})</button>
         ${ACCENT_PRESETS.map(
           ([name, hex]) => `
           <button class="swatch ${state.accent === hex ? 'selected' : ''}" type="button" data-accent="${hex}" title="${name}" aria-label="${name} accent" style="background:${hex}; color:${bestOn(hex)}">
@@ -570,6 +664,35 @@ function renderSettings() {
       ${colorRow('Custom color', 'accent', state.accent, 'accent')}
       <div class="tip" style="margin-top:10px">Pick from screen samples any pixel on your desktop. Left-click to pick a color; right-click or Esc cancels.</div>
       ${state.themePref === 'monochrome' ? '<div class="mono-note">The Monochrome theme ignores the accent color and uses grays only.</div>' : ''}
+    </div>
+    <div class="card">
+      <div class="card-title">Audio intelligence</div>
+      <div class="card-sub">Optional neural and echo-cancellation stages. Changes save to settings.toml and apply live to a running processor.</div>
+      <div class="switch-row" data-switch="mlEnabled" role="switch" tabindex="0" aria-checked="${state.mlEnabled}">
+        <div class="switch-text"><strong>Neural speaker isolation</strong><span>Blends a compact quantized neural mask with the DSP pipeline.</span></div>
+        <span class="switch ${state.mlEnabled ? 'on' : ''}"></span>
+      </div>
+      <div class="switch-row" data-switch="neuralVad" role="switch" tabindex="0" aria-checked="${state.neuralVad}">
+        <div class="switch-text"><strong>Neural voice activity detection</strong><span>Blends a compact neural VAD probability with the DSP voice detector.</span></div>
+        <span class="switch ${state.neuralVad ? 'on' : ''}"></span>
+      </div>
+      <div class="switch-row" data-switch="aec" role="switch" tabindex="0" aria-checked="${state.aec}">
+        <div class="switch-text"><strong>Echo cancellation (AEC)</strong><span>NLMS adaptive echo canceller using the Windows loopback reference.</span></div>
+        <span class="switch ${state.aec ? 'on' : ''}"></span>
+      </div>
+      <div class="switch-row" data-switch="loopback" role="switch" tabindex="0" aria-checked="${state.loopback}">
+        <div class="switch-text"><strong>WASAPI loopback reference</strong><span>Learns system audio as not-me so speaker playback is rejected.</span></div>
+        <span class="switch ${state.loopback ? 'on' : ''}"></span>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-title">Language</div>
+      <div class="card-sub">Language for navigation, tray labels, and key status messages. Other text stays in English.</div>
+      <div class="inline-actions">
+        ${[['en', 'English'], ['es', 'Español'], ['de', 'Deutsch']]
+          .map(([code, label]) => `<button class="btn ${state.language === code ? 'primary' : 'secondary'} small" type="button" data-lang="${code}">${label}</button>`)
+          .join('')}
+      </div>
     </div>
     ${state.themePref === 'custom'
       ? `<div class="card">
@@ -610,8 +733,9 @@ function renderSettings() {
     </div>
     <div class="card">
       <div class="card-title">About</div>
-      <div class="card-sub">Microphone Utilities v0.9.5. Background voice isolation, auto-leveling, and stereo presence.</div>
+      <div class="card-sub">Microphone Utilities v1.0.0. Background voice isolation, neural AI, echo cancellation, auto-leveling, and stereo presence.</div>
       <div class="about-folder mono">Profile and settings folder: C:\\Users\\you\\AppData\\Roaming\\Microphone Utilities\\Microphone Utilities\\config</div>
+      <div class="tip" style="margin-top:10px">Shortcuts: Ctrl+1..6 switch pages, F5 refreshes, Esc cancels color picking or autoscroll. Middle-click the page to start autoscroll; click again to stop.</div>
     </div>
     <div class="footer-space"></div>`;
 }
@@ -759,6 +883,7 @@ function render() {
   const page = document.getElementById('page');
   const views = {
     home: renderHome,
+    calibration: renderCalibration,
     features: renderFeatures,
     updates: renderUpdates,
     recommendations: renderRecommendations,
@@ -815,7 +940,25 @@ function bindPage() {
         setToast('Settings saved and applied.');
         render();
       } else if (a === 'check') {
-        state.updateMessage = 'Update check complete. You are running v0.9.5, the latest release.';
+        state.updateMessage = 'Update check complete. You are running v1.0.0, the latest release.';
+        render();
+      } else if (a === 'label-me') {
+        setToast('Labeled recent audio as ME and updated profile.');
+        render();
+      } else if (a === 'label-not-me') {
+        setToast('Labeled recent audio as NOT ME and updated profile.');
+        render();
+      } else if (a === 'profile-save') {
+        const input = document.getElementById('profile-name');
+        const name = input ? input.value.trim() : '';
+        if (!/^[A-Za-z0-9_-]{1,32}$/.test(name)) {
+          setToast('Profile names use letters, digits, - or _ (up to 32 characters).');
+        } else {
+          const existing = state.profiles.find((p) => p.name === name);
+          if (existing) { existing.me += 1; } else { state.profiles.push({ name, me: 1, notMe: 0 }); }
+          state.profileNameDraft = '';
+          setToast(`Saved active profile as '${name}'.`);
+        }
         render();
       } else if (a === 'rec-off') {
         state.recEnabled = false;
@@ -843,7 +986,37 @@ function bindPage() {
   document.querySelectorAll('[data-accent]').forEach((el) => {
     el.addEventListener('click', () => {
       state.accent = el.dataset.accent;
+      if (state.accent === 'windows') setToast(`Accent now follows the Windows accent color (${state.windowsAccent}).`);
       render();
+    });
+  });
+
+  document.querySelectorAll('[data-lang]').forEach((el) => {
+    el.addEventListener('click', () => {
+      state.language = el.dataset.lang;
+      setToast('Language updated.');
+      render();
+    });
+  });
+
+  document.querySelectorAll('[data-profile-use]').forEach((el) => {
+    el.addEventListener('click', () => {
+      state.activeProfile = el.dataset.profileUse;
+      setToast(`Switched to profile '${state.activeProfile}'.`);
+      render();
+    });
+  });
+
+  document.querySelectorAll('[data-switch]').forEach((el) => {
+    const toggle = () => {
+      const key = el.dataset.switch;
+      state[key] = !state[key];
+      setToast(`${key} ${state[key] ? 'on' : 'off'}.`);
+      render();
+    };
+    el.addEventListener('click', toggle);
+    el.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); }
     });
   });
 
@@ -1054,6 +1227,59 @@ rail.addEventListener('pointerdown', (e) => {
   scrollArea.scrollTop = ratio * (scrollArea.scrollHeight - scrollArea.clientHeight);
   updateScrollbar();
 });
+
+/* Middle-click autoscroll mirroring the native app: middle click sets an
+   anchor, moving the pointer away scrolls proportionally, any click or Esc
+   stops it. */
+let autoScroll = null;
+let autoRaf = 0;
+function stopAutoScroll() {
+  if (!autoScroll) return;
+  autoScroll.ring.remove();
+  autoScroll = null;
+  cancelAnimationFrame(autoRaf);
+  document.removeEventListener('pointermove', onAutoMove, true);
+  document.removeEventListener('pointerdown', onAutoStop, true);
+  document.removeEventListener('keydown', onAutoKey, true);
+}
+function onAutoMove(e) {
+  if (autoScroll) autoScroll.pointer = { x: e.clientX, y: e.clientY };
+}
+function onAutoStop() { stopAutoScroll(); }
+function onAutoKey(e) { if (e.key === 'Escape') stopAutoScroll(); }
+function autoStep(now) {
+  if (!autoScroll) return;
+  const dt = Math.min(Math.max((now - autoScroll.last) / 1000, 0), 0.05);
+  autoScroll.last = now;
+  const dy = autoScroll.pointer.y - autoScroll.y;
+  const mag = Math.abs(dy);
+  let dir = '';
+  if (mag > 16) {
+    const speed = Math.sign(dy) * Math.min((mag - 16) * 14, 2400);
+    scrollArea.scrollTop += speed * dt;
+    updateScrollbar();
+    dir = dy > 0 ? 'down' : 'up';
+  }
+  autoScroll.ring.dataset.dir = dir;
+  autoRaf = requestAnimationFrame(autoStep);
+}
+scrollArea.addEventListener('pointerdown', (e) => {
+  if (e.button !== 1) return;
+  e.preventDefault();
+  stopAutoScroll();
+  const host = document.querySelector('.window').getBoundingClientRect();
+  const ring = document.createElement('div');
+  ring.className = 'autoscroll-ring';
+  ring.style.left = `${e.clientX - host.left - 17}px`;
+  ring.style.top = `${e.clientY - host.top - 17}px`;
+  document.querySelector('.window').appendChild(ring);
+  autoScroll = { x: e.clientX, y: e.clientY, pointer: { x: e.clientX, y: e.clientY }, ring, last: performance.now() };
+  document.addEventListener('pointermove', onAutoMove, true);
+  document.addEventListener('pointerdown', onAutoStop, true);
+  document.addEventListener('keydown', onAutoKey, true);
+  autoRaf = requestAnimationFrame(autoStep);
+});
+scrollArea.addEventListener('auxclick', (e) => { if (e.button === 1) e.preventDefault(); });
 
 document.querySelectorAll('.caption[data-action="caption"]').forEach((el) => {
   el.addEventListener('click', () => {

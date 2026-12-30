@@ -61,6 +61,26 @@ pub struct Config {
     pub custom_card: String,
     /// Minimize the native app window to the system tray instead of exiting it.
     pub close_to_tray: bool,
+    /// Display name of the active voice profile (stored profiles live in `profiles/`).
+    pub profile_name: String,
+    /// Interface language: "en", "es", or "de".
+    pub language: String,
+    /// Enable the optional quantized neural speaker/mask model (`--ml`).
+    pub ml_enabled: bool,
+    /// Blend strength 0..1 for the neural isolation model and voice probability.
+    pub ml_strength: f32,
+    /// Optional path to a custom `.muml` neural isolation model.
+    pub ml_model: Option<String>,
+    /// Use the dedicated neural VAD model for speech/noise decisions.
+    pub neural_vad: bool,
+    /// Optional path to a custom `.muml` VAD model.
+    pub vad_model: Option<String>,
+    /// Enable acoustic echo cancellation (NLMS) using a speaker/loopback reference.
+    pub aec_enabled: bool,
+    /// Echo canceller filter length in samples (64..2048; ~5 ms at 256 taps/48 kHz).
+    pub aec_taps: usize,
+    /// Learn from loopback audio as an automatic "not-me" reference.
+    pub loopback_reference: bool,
 }
 
 impl Default for Config {
@@ -92,6 +112,16 @@ impl Default for Config {
             custom_bg: "#f5f6fa".to_string(),
             custom_card: "#ffffff".to_string(),
             close_to_tray: true,
+            profile_name: "default".to_string(),
+            language: "en".to_string(),
+            ml_enabled: false,
+            ml_strength: 0.65,
+            ml_model: None,
+            neural_vad: false,
+            vad_model: None,
+            aec_enabled: false,
+            aec_taps: 256,
+            loopback_reference: false,
         }
     }
 }
@@ -137,7 +167,7 @@ impl Config {
             "system" | "light" | "dark" | "monochrome" | "custom" => theme,
             _ => defaults.theme,
         };
-        self.accent = normalize_hex_color(&self.accent).unwrap_or(defaults.accent);
+        self.accent = normalize_accent(&self.accent).unwrap_or(defaults.accent);
         self.custom_bg = normalize_hex_color(&self.custom_bg).unwrap_or(defaults.custom_bg);
         self.custom_card =
             normalize_hex_color(&self.custom_card).unwrap_or(defaults.custom_card);
@@ -169,6 +199,20 @@ impl Config {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let language = self.language.trim().to_ascii_lowercase();
+        self.language = match language.as_str() {
+            "es" | "es-es" => "es".to_string(),
+            "de" | "de-de" => "de".to_string(),
+            _ => "en".to_string(),
+        };
+        self.profile_name = self.profile_name.trim().to_string();
+        if self.profile_name.is_empty() {
+            self.profile_name = "default".to_string();
+        }
+        self.ml_strength = finite(self.ml_strength, defaults.ml_strength).clamp(0.0, 1.0);
+        self.aec_taps = self.aec_taps.clamp(64, 2048);
+        self.ml_model = normalize_optional_path(self.ml_model.take());
+        self.vad_model = normalize_optional_path(self.vad_model.take());
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -257,6 +301,40 @@ impl Config {
         if let Some(mode) = cli.update_mode {
             self.update_mode = mode.as_str().to_string();
         }
+        if cli.ml {
+            self.ml_enabled = true;
+        } else if cli.no_ml {
+            self.ml_enabled = false;
+        }
+        if let Some(v) = cli.ml_strength {
+            if v.is_finite() {
+                self.ml_strength = v.clamp(0.0, 1.0);
+            }
+        }
+        if let Some(v) = &cli.ml_model {
+            self.ml_model = normalize_optional_path(Some(v.clone()));
+        }
+        if cli.neural_vad {
+            self.neural_vad = true;
+        } else if cli.no_neural_vad {
+            self.neural_vad = false;
+        }
+        if let Some(v) = &cli.vad_model {
+            self.vad_model = normalize_optional_path(Some(v.clone()));
+        }
+        if cli.aec {
+            self.aec_enabled = true;
+        } else if cli.no_aec {
+            self.aec_enabled = false;
+        }
+        if let Some(v) = cli.aec_taps {
+            self.aec_taps = v.clamp(64, 2048);
+        }
+        if cli.loopback_reference {
+            self.loopback_reference = true;
+        } else if cli.no_loopback_reference {
+            self.loopback_reference = false;
+        }
         if let Some(v) = &cli.input {
             // Empty/whitespace string clears a persisted device choice.
             let t = v.trim();
@@ -266,6 +344,86 @@ impl Config {
             let t = v.trim();
             self.output = if t.is_empty() { None } else { Some(t.to_string()) };
         }
+    }
+}
+
+fn normalize_optional_path(value: Option<String>) -> Option<String> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Normalize an accent value: `"windows"` (use the native Windows accent
+/// color) or a `#rrggbb` hex color.
+pub fn normalize_accent(input: &str) -> Option<String> {
+    let trimmed = input.trim().to_ascii_lowercase();
+    if matches!(trimmed.as_str(), "windows" | "system" | "win") {
+        return Some("windows".to_string());
+    }
+    normalize_hex_color(&trimmed)
+}
+
+/// Convert a Windows DWM `AccentColor` DWORD (0xAABBGGRR) to RGB.
+pub fn accent_dword_to_rgb(dword: u32) -> (u8, u8, u8) {
+    ((dword & 0xff) as u8, ((dword >> 8) & 0xff) as u8, ((dword >> 16) & 0xff) as u8)
+}
+
+/// Read the native Windows accent color as `#rrggbb`. Falls back to the
+/// default indigo when the value is unavailable (or on non-Windows hosts).
+pub fn windows_accent_hex() -> String {
+    #[cfg(windows)]
+    {
+        if let Some(dword) = read_windows_accent_dword() {
+            let (r, g, b) = accent_dword_to_rgb(dword);
+            if r | g | b != 0 {
+                return format!("#{r:02x}{g:02x}{b:02x}");
+            }
+        }
+    }
+    if let Ok(v) = std::env::var("MU_WINDOWS_ACCENT") {
+        if let Some(hex) = normalize_hex_color(&v) {
+            return hex;
+        }
+    }
+    "#4f46e5".to_string()
+}
+
+#[cfg(windows)]
+fn read_windows_accent_dword() -> Option<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let wide = |s: &str| -> Vec<u16> { std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect() };
+    let subkey = wide("Software\\Microsoft\\Windows\\DWM");
+    let value = wide("AccentColor");
+    let mut data: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            &mut data as *mut u32 as *mut std::ffi::c_void,
+            &mut size,
+        )
+    };
+    if status == ERROR_SUCCESS {
+        Some(data)
+    } else {
+        None
+    }
+}
+
+/// Resolve an accent setting (`"windows"` or hex) to a concrete lower-case hex.
+pub fn resolve_accent(value: &str) -> String {
+    match normalize_accent(value).as_deref() {
+        Some("windows") => windows_accent_hex(),
+        Some(hex) => hex.to_string(),
+        None => "#4f46e5".to_string(),
     }
 }
 
@@ -373,6 +531,16 @@ pub fn noise_profiles_path(profile_path: &Path) -> PathBuf {
     profile_path.with_file_name("noise_profiles.toml")
 }
 
+/// Folder for opt-in privacy-bounded debug capture WAV snippets (stored next
+/// to the profile directory so it is easy for the user to find and delete).
+pub fn debug_capture_dir(profile_path: &Path) -> PathBuf {
+    profile_path
+        .parent()
+        .map(|p| p.join("debug-capture"))
+        .unwrap_or_else(|| PathBuf::from("debug-capture"))
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -456,10 +624,18 @@ mod tests {
         assert_eq!(normalize_hex_color("abc").as_deref(), Some("#aabbcc"));
         assert_eq!(normalize_hex_color("#12345"), None);
         assert_eq!(normalize_hex_color("#gggggg"), None);
+        assert_eq!(normalize_accent("Windows").as_deref(), Some("windows"));
+        assert_eq!(normalize_accent("#4F46E5").as_deref(), Some("#4f46e5"));
+        assert_eq!(normalize_accent("nonsense"), None);
+        assert_eq!(resolve_accent("windows"), windows_accent_hex());
+        assert_eq!(accent_dword_to_rgb(0xFFDC5A7F), (0x7f, 0x5a, 0xdc));
         // Older settings files without the new fields keep safe defaults.
         let old: Config = toml::from_str("gain_db = 1.5\n").unwrap();
         assert_eq!(old.theme, "system");
         assert!(old.close_to_tray);
+        assert_eq!(old.language, "en");
+        assert!(!old.ml_enabled);
+        assert_eq!(old.aec_taps, 256);
     }
 }
 

@@ -1,6 +1,7 @@
 use crate::config;
 use crate::dsp::Processor;
 use crate::features;
+use crate::i18n;
 use crate::instance::{self, InstanceGuard};
 use crate::ipc::{self, LiveStatus};
 use crate::update;
@@ -14,7 +15,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tray_icon::menu::{
-    CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem,
+    CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu,
 };
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use winit::application::ApplicationHandler;
@@ -80,6 +81,7 @@ struct TrayApp {
     manage_item: MenuItem,
     rec_toggle_item: CheckMenuItem,
     rec_off_item: MenuItem,
+    profile_submenu: Submenu,
     tray_icon: TrayIcon,
     last_feature_refresh: Instant,
     last_feature_flags: FeatureUiFlags,
@@ -227,6 +229,12 @@ impl ApplicationHandler<UserEvent> for TrayApp {
                     }
                     "label_me" => control = Some(ControlMsg::LabelMe),
                     "label_not_me" => control = Some(ControlMsg::LabelNotMe),
+                    other if other.starts_with("profile:") => {
+                        let name = other.trim_start_matches("profile:").to_string();
+                        if crate::profiles::validate_name(&name).is_ok() {
+                            control = Some(ControlMsg::SwitchProfile(name));
+                        }
+                    }
                     "features_manage" => self.open_native_ui(),
                     "update_check" => {
                         let installed = features::FeatureState::load_or_default(
@@ -354,6 +362,7 @@ pub fn run_tray(
         None,
     );
     let gain_db = p.config.gain_db;
+    let active_profile = p.config.profile_name.clone();
     drop(p);
 
     let label_me_item = MenuItem::with_id("label_me", "Label last audio: ME", flags.voice_installed, None);
@@ -378,6 +387,31 @@ pub fn run_tray(
     );
     let initial_tooltip = tray_tooltip(&flags);
 
+    // Named voice profiles submenu (saved with `profile save NAME` or the app).
+    let saved_profiles = crate::profiles::list(&profile_path).unwrap_or_default();
+    let profile_items: Vec<MenuItem> = saved_profiles
+        .iter()
+        .map(|np| {
+            let id = format!("profile:{}", np.name);
+            let label = if np.name == active_profile {
+                format!("{} (active)", np.name)
+            } else {
+                np.name.clone()
+            };
+            MenuItem::with_id(id, label, true, None)
+        })
+        .collect();
+    let profile_refs: Vec<&dyn tray_icon::menu::IsMenuItem> = profile_items
+        .iter()
+        .map(|i| i as &dyn tray_icon::menu::IsMenuItem)
+        .collect();
+    let profile_submenu = if profile_refs.is_empty() {
+        let hint = MenuItem::with_id("profile:none", "No saved profiles", false, None);
+        Submenu::with_items("Profiles", true, &[&hint])?
+    } else {
+        Submenu::with_items("Profiles", true, &profile_refs)?
+    };
+
     let menu = Menu::with_items(&[
         &bypass_item,
         &auto_level_item,
@@ -386,6 +420,7 @@ pub fn run_tray(
         &MenuItem::with_id("gain_down", "Voice gain -3 dB", true, None),
         &label_me_item,
         &label_not_me_item,
+        &profile_submenu,
         &PredefinedMenuItem::separator(),
         &manage_item,
         &rec_toggle_item,
@@ -419,6 +454,7 @@ pub fn run_tray(
         manage_item,
         rec_toggle_item,
         rec_off_item,
+        profile_submenu,
         tray_icon,
         last_feature_refresh: Instant::now(),
         last_feature_flags: flags,
@@ -627,6 +663,7 @@ struct TrayHelperApp {
     update_item: MenuItem,
     rec_toggle_item: CheckMenuItem,
     rec_off_item: MenuItem,
+    profile_submenu: Submenu,
     tray_icon: TrayIcon,
     last_feature_refresh: Instant,
     last_poll: Instant,
@@ -871,6 +908,12 @@ impl ApplicationHandler<UserEvent> for TrayHelperApp {
                     }
                     "helper_label_me" => self.send_command(&["me"]),
                     "helper_label_not_me" => self.send_command(&["not-me"]),
+                    other if other.starts_with("helper_profile:") => {
+                        let name = other.trim_start_matches("helper_profile:").to_string();
+                        if crate::profiles::validate_name(&name).is_ok() {
+                            self.send_command(&["profile", name.as_str()]);
+                        }
+                    }
                     "helper_rec_toggle" => {
                         let next = self.rec_toggle_item.is_checked();
                         let now = features::now_unix();
@@ -982,17 +1025,43 @@ pub fn run_tray_helper(
     }));
 
     let flags = helper_flags(&feature_state, now);
-    let open_item = MenuItem::with_id("helper_open", "Open Microphone Utilities…", true, None);
-    let status_item = MenuItem::with_id("helper_status", "Processor: stopped", false, None);
-    let start_stop_item = MenuItem::with_id("helper_toggle", "Start processor", true, None);
-    let bypass_item = CheckMenuItem::new("Bypass", false, false, None);
-    let auto_level_item = CheckMenuItem::new("Auto-level (AGC)", flags.auto_level_installed, true, None);
-    let presence_item = CheckMenuItem::new("Stereo presence", flags.presence_installed, true, None);
-    let gain_up_item = MenuItem::with_id("helper_gain_up", "Voice gain +3 dB", false, None);
-    let gain_down_item = MenuItem::with_id("helper_gain_down", "Voice gain -3 dB", false, None);
-    let label_me_item = MenuItem::with_id("helper_label_me", "Label last audio: ME", false, None);
-    let label_not_me_item = MenuItem::with_id("helper_label_not_me", "Label last audio: NOT ME", false, None);
-    let update_item = MenuItem::with_id("helper_update", "Check for updates", flags.update_installed, None);
+    let lang = config::Config::load(&config::settings_path(&profile_path))
+        .map(|c| c.language)
+        .unwrap_or_else(|_| "en".to_string());
+    let tr = |key: &str| i18n::t(&lang, key);
+    let open_item = MenuItem::with_id("helper_open", tr("tray.open"), true, None);
+    let status_item = MenuItem::with_id(
+        "helper_status",
+        format!("Processor: {}", tr("status.stopped")),
+        false,
+        None,
+    );
+    let start_stop_item = MenuItem::with_id("helper_toggle", tr("tray.start"), true, None);
+    let bypass_item = CheckMenuItem::new(tr("tray.bypass"), false, false, None);
+    let auto_level_item = CheckMenuItem::new(tr("tray.auto_level"), flags.auto_level_installed, true, None);
+    let presence_item = CheckMenuItem::new(tr("tray.presence"), flags.presence_installed, true, None);
+    let gain_up_item = MenuItem::with_id("helper_gain_up", tr("tray.gain_up"), false, None);
+    let gain_down_item = MenuItem::with_id("helper_gain_down", tr("tray.gain_down"), false, None);
+    let label_me_item = MenuItem::with_id("helper_label_me", tr("tray.label_me"), false, None);
+    let label_not_me_item = MenuItem::with_id("helper_label_not_me", tr("tray.label_not_me"), false, None);
+    let update_item = MenuItem::with_id("helper_update", tr("tray.check_updates"), flags.update_installed, None);
+
+    // Named voice profiles submenu for quick switching from the tray.
+    let saved_profiles = crate::profiles::list(&profile_path).unwrap_or_default();
+    let helper_profile_items: Vec<MenuItem> = saved_profiles
+        .iter()
+        .map(|np| MenuItem::with_id(format!("helper_profile:{}", np.name), &np.name, true, None))
+        .collect();
+    let helper_profile_refs: Vec<&dyn tray_icon::menu::IsMenuItem> = helper_profile_items
+        .iter()
+        .map(|i| i as &dyn tray_icon::menu::IsMenuItem)
+        .collect();
+    let profile_submenu = if helper_profile_refs.is_empty() {
+        let hint = MenuItem::with_id("helper_profile:none", "No saved profiles", false, None);
+        Submenu::with_items(tr("tray.profiles"), true, &[&hint])?
+    } else {
+        Submenu::with_items(tr("tray.profiles"), true, &helper_profile_refs)?
+    };
     let rec_toggle_item = CheckMenuItem::new(
         "Recommend uninstalling unused features",
         true,
@@ -1017,13 +1086,14 @@ pub fn run_tray_helper(
         &gain_down_item,
         &label_me_item,
         &label_not_me_item,
+        &profile_submenu,
         &PredefinedMenuItem::separator(),
         &rec_toggle_item,
         &rec_off_item,
         &PredefinedMenuItem::separator(),
         &update_item,
         &PredefinedMenuItem::separator(),
-        &MenuItem::with_id("helper_quit", "Quit Microphone Utilities", true, None),
+        &MenuItem::with_id("helper_quit", tr("tray.quit"), true, None),
     ])?;
 
     let tray_icon = TrayIconBuilder::new()
@@ -1050,6 +1120,7 @@ pub fn run_tray_helper(
         update_item,
         rec_toggle_item,
         rec_off_item,
+        profile_submenu,
         tray_icon,
         last_feature_refresh: Instant::now(),
         last_poll: Instant::now() - Duration::from_secs(1),

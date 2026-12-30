@@ -1,0 +1,22 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: VarishVJ.MicrophoneUtilities
+PackageVersion: {{VERSION}}
+PackageLocale: en-US
+Publisher: VarishVJ
+PublisherUrl: https://github.com/VarishVJ/Microphone-Utilities
+PackageName: Microphone Utilities
+PackageUrl: https://github.com/VarishVJ/Microphone-Utilities
+License: GPL-3.0-only
+LicenseUrl: https://github.com/VarishVJ/Microphone-Utilities/blob/main/LICENSE
+ShortDescription: Real-time microphone cleanup with voice isolation, auto-leveling, neural AI, and echo cancellation.
+Description: Background voice isolation, automatic leveling, true stereo presence, optional quantized neural speaker isolation and VAD, NLMS echo cancellation with WASAPI loopback reference, live calibration, and named voice profiles.
+Moniker: microphone-utilities
+Tags:
+  - audio
+  - microphone
+  - noise-suppression
+  - voice
+  - virtual-cable
+ReleaseNotesUrl: https://github.com/VarishVJ/Microphone-Utilities/releases/tag/v{{VERSION}}
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

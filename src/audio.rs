@@ -1,4 +1,5 @@
-﻿use crate::config::Config;
+﻿use crate::aec::Aec;
+use crate::config::Config;
 use crate::dsp::{soft_limit, Processor};
 use crate::noise_profile;
 use crate::profile::{read_wav_mono, write_wav_mono, VoiceProfile};
@@ -741,6 +742,10 @@ struct InputChain {
     partial_sum: f32,
     partial_ch: usize,
     was_bypass: bool,
+    /// Optional acoustic echo canceller with a preallocated far-end pull buffer.
+    aec: Option<Aec>,
+    ref_buf: Vec<f32>,
+    ref_pos: usize,
 }
 
 /// Run the live input->process->output loop. Supervises the stream lifecycle so
@@ -922,6 +927,15 @@ fn run_live_once(
         eprintln!("[Microphone Utilities] NOTE: output device has only one channel; stereo presence widening is disabled.");
     }
     eprintln!("[Microphone Utilities] Tip: set --output to a virtual cable (e.g. 'CABLE Input' / VB-CABLE) and select that cable as your mic in apps.");
+    state.input_rate.store(in_rate, Ordering::Relaxed);
+    crate::diagnostics::set_recorder_sample_rate(in_rate);
+    if cfg.aec_enabled {
+        eprintln!(
+            "[Microphone Utilities] echo cancellation enabled ({} taps, NLMS){}",
+            cfg.aec_taps,
+            if cfg.loopback_reference || cfg!(windows) { "" } else { " (reference stream unavailable on this platform)" }
+        );
+    }
 
     // Reset per-stream telemetry counters (counters for this stream pair).
     {
@@ -957,6 +971,13 @@ fn run_live_once(
         partial_sum: 0.0,
         partial_ch: 0,
         was_bypass: false,
+        aec: if cfg.aec_enabled {
+            Some(Aec::new(cfg.aec_taps, 0.2))
+        } else {
+            None
+        },
+        ref_buf: vec![0.0; 4096],
+        ref_pos: 4096,
     };
 
     let proc = processor.clone();
@@ -1157,6 +1178,22 @@ fn handle_input<I: Iterator<Item = f32>>(
         chain.partial_sum = 0.0;
         chain.partial_ch = 0;
         state.telemetry.in_frames.fetch_add(1, Ordering::Relaxed);
+        // Optional AEC: pull far-end reference samples in chunks (one short
+        // lock per 4096 samples, never per sample) and subtract estimated echo.
+        let mono = if let Some(aec) = chain.aec.as_mut() {
+            if chain.ref_pos >= chain.ref_buf.len() {
+                let n = state.far_end.pop_into(&mut chain.ref_buf);
+                if n < chain.ref_buf.len() {
+                    chain.ref_buf[n..].fill(0.0);
+                }
+                chain.ref_pos = 0;
+            }
+            let reference = chain.ref_buf[chain.ref_pos];
+            chain.ref_pos += 1;
+            aec.process_sample(mono, reference)
+        } else {
+            mono
+        };
         chain.in_accum.push(mono);
 
         if chain.in_accum.len() == fft_len {
@@ -1175,6 +1212,13 @@ fn handle_input<I: Iterator<Item = f32>>(
                 proc.lock().process_frame(&chain.frame_buf, in_rate, &mut chain.hop_out);
             }
 
+            if let Some(aec) = chain.aec.as_ref() {
+                state.aec_erle_db.store(aec.erle_db().to_bits(), Ordering::Relaxed);
+            }
+            // Opt-in debug capture: copy the raw/processed hop into in-memory rings.
+            if let Some(debug) = state.debug.lock().as_ref() {
+                debug.push_hop(&chain.in_accum[..hop], &chain.hop_out);
+            }
             let occupied = state.telemetry.buffered_frames.load(Ordering::Relaxed);
             chain.resampler.set_drift_correction(occupied, chain.target_frames);
             chain.scratch.clear();

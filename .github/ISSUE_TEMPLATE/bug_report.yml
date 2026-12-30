@@ -1,0 +1,105 @@
+name: Bug report
+description: Report a reproducible problem with Microphone Utilities
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve Microphone Utilities. Please fill in as much as you can so the issue can be reproduced.
+  - type: input
+    id: version
+    attributes:
+      label: Microphone Utilities version
+      description: Shown in Settings > About or by running `microphone-utilities --version`.
+      placeholder: "1.0.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How did you install it?
+      options:
+        - MSI installer
+        - Setup EXE
+        - Portable tray zip
+        - Portable lean zip
+        - Built from source
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Windows version and architecture
+      placeholder: "Windows 11 23H2 x64"
+    validations:
+      required: true
+  - type: textarea
+    id: audio
+    attributes:
+      label: Audio setup
+      description: Input microphone, output device / virtual cable, and whether speakers or headphones are used.
+      placeholder: "USB mic -> VB-CABLE; output CABLE Input; speakers for monitoring"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open the app
+        2. Enable ...
+        3. See ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened instead?
+      description: Include error messages, dialogs, or the output of `microphone-utilities send status` when useful.
+    validations:
+      required: true
+  - type: dropdown
+    id: features
+    attributes:
+      label: Features involved (select all that apply)
+      multiple: true
+      options:
+        - Voice isolation
+        - Auto-level (AGC)
+        - Stereo presence
+        - Calibration page
+        - Named profiles
+        - Neural speaker isolation (--ml)
+        - Neural VAD (--neural-vad)
+        - Echo cancellation (--aec)
+        - Loopback reference (--loopback-reference)
+        - Debug capture (--record-debug)
+        - Tray helper
+        - Windows service
+        - Updates
+        - Installer / uninstall
+        - Other
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or debug output
+      description: Paste relevant lines from the console, `daemon.log`, or attach a debug snippet if `--record-debug` was on. Remove any private information first.
+      render: text
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
+        - label: I read docs/KNOWN_LIMITATIONS.md and my problem is not listed there as a known limitation.
+          required: true

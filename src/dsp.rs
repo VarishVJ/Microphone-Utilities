@@ -3,6 +3,7 @@ use crate::profile::{
     compute_features_from_spectrum, db_to_linear, detect_pitch_with_scratch, frame_rms,
     linear_to_db, VoiceProfile, FEATURE_BINS,
 };
+use crate::ml::{build_features, MlOutput, MlRuntime, VadRuntime, ML_INPUTS, ML_MASK_BANDS};
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use std::sync::Arc;
 use std::time::Instant;
@@ -75,6 +76,15 @@ pub struct Processor {
     // Feature buffer
     features: Vec<f32>,
 
+    // Optional neural isolation + neural VAD (preallocated, allocation-free)
+    ml: Option<MlRuntime>,
+    neural_vad: Option<VadRuntime>,
+    ml_input: [f32; ML_INPUTS],
+    ml_output: MlOutput,
+    ml_band_gain: [f32; NOISE_BANDS],
+    pub last_ml_prob: f32,
+    pub last_neural_vad: f32,
+
     // Recent frame capture for live labeling
     last_frame_features: Vec<f32>,
     last_frame_pitch: Option<f32>,
@@ -114,7 +124,7 @@ impl Processor {
         let mags = vec![0.0f32; spectrum.len()];
         let bin_band = vec![0u8; spectrum.len()];
         let spectrum_len = spectrum.len();
-        Self {
+        let mut proc = Self {
             config,
             profile,
             fft,
@@ -149,6 +159,13 @@ impl Processor {
             pitch_buf: vec![0.0f32; PITCH_SCRATCH],
             pitch_corr: vec![0.0f32; PITCH_SCRATCH],
             features: vec![0.0f32; FEATURE_BINS],
+            ml: None,
+            neural_vad: None,
+            ml_input: [0.0; ML_INPUTS],
+            ml_output: MlOutput { mask: [1.0; ML_MASK_BANDS], voice_prob: 0.0 },
+            ml_band_gain: [1.0; NOISE_BANDS],
+            last_ml_prob: 0.0,
+            last_neural_vad: 0.0,
             last_frame_features: vec![0.0f32; FEATURE_BINS],
             last_frame_pitch: None,
             last_frame_voiced: false,
@@ -159,7 +176,58 @@ impl Processor {
             last_peak: 0.0,
             frames_processed: 0,
             avg_processing_us: 0.0,
+        };
+        proc.reload_models();
+        proc
+    }
+
+    /// Load or unload optional neural models according to the current config.
+    /// Any model error is logged by the runtime and leaves the DSP path active.
+    fn reload_models(&mut self) {
+        let want_ml = self.config.ml_enabled && cfg!(feature = "ml");
+        let want_vad = self.config.neural_vad && cfg!(feature = "ml");
+        let ml_needed = want_ml;
+        if ml_needed {
+            let path = self.config.ml_model.as_deref();
+            let match_existing = self.ml.as_ref().is_some_and(|m| m.active() && m.source() == path.unwrap_or("built-in"));
+            if !match_existing {
+                let rt = MlRuntime::speaker(path);
+                if rt.active() {
+                    eprintln!("[Microphone Utilities] neural isolation model loaded ({})", rt.source());
+                    self.ml = Some(rt);
+                } else {
+                    self.ml = None;
+                }
+            }
+        } else {
+            self.ml = None;
         }
+        if want_vad {
+            let path = self.config.vad_model.as_deref();
+            let match_existing = self
+                .neural_vad
+                .as_ref()
+                .is_some_and(|v| v.active() && v.source() == path.unwrap_or("built-in"));
+            if !match_existing {
+                let rt = VadRuntime::new(path);
+                if rt.active() {
+                    eprintln!("[Microphone Utilities] neural VAD model loaded ({})", rt.source());
+                    self.neural_vad = Some(rt);
+                } else {
+                    self.neural_vad = None;
+                }
+            }
+        } else {
+            self.neural_vad = None;
+        }
+    }
+
+    pub fn ml_active(&self) -> bool {
+        self.ml.as_ref().is_some_and(|m| m.active())
+    }
+
+    pub fn neural_vad_active(&self) -> bool {
+        self.neural_vad.as_ref().is_some_and(|v| v.active())
     }
 
     pub fn hop(&self) -> usize {
@@ -186,6 +254,7 @@ impl Processor {
         let geometry_changed = config.fft_len != self.fft_len || config.hop != self.hop;
         self.config = config;
         if !geometry_changed {
+            self.reload_models();
             return;
         }
         let fft_len = self.config.fft_len;
@@ -226,6 +295,7 @@ impl Processor {
         let (bands, noise_ema_dbfs) = self.export_noise_state();
         self.reset();
         self.import_noise_state(&bands, noise_ema_dbfs);
+        self.reload_models();
     }
 
     /// Clear overlap-add and smoothing state (e.g. after toggling bypass) to avoid
@@ -238,6 +308,9 @@ impl Processor {
         self.voice_prob_smooth = 0.0;
         self.noise_bands.fill(0.0);
         self.band_gate.fill(1.0);
+        self.ml_band_gain.fill(1.0);
+        self.last_ml_prob = 0.0;
+        self.last_neural_vad = 0.0;
         self.prev_mags.fill(0.0);
         self.transient_gain = 1.0;
         self.last_spectral_flux = 0.0;
@@ -387,7 +460,7 @@ impl Processor {
         }
 
         // Voice probability from profile
-        let raw_prob = self.profile.score(&self.features, pitch);
+        let mut raw_prob = self.profile.score(&self.features, pitch);
 
         // Spectral flatness (Wiener entropy): broadband noise/music tends to be flatter than speech.
         // Conservative penalty only kicks in above 0.45 so normal speech is unaffected.
@@ -398,6 +471,32 @@ impl Processor {
         for (i, &m) in self.mags.iter().enumerate() {
             let b = self.bin_band[i] as usize;
             self.band_energy[b] += m * m;
+        }
+        // Optional neural speaker/mask model and dedicated neural VAD. All
+        // buffers are preallocated; inference never allocates on the audio thread.
+        self.last_ml_prob = 0.0;
+        self.last_neural_vad = 0.0;
+        if self.ml.is_some() || self.neural_vad.is_some() {
+            build_features(
+                &self.band_energy,
+                self.last_rms_dbfs,
+                flatness,
+                flux,
+                pitch,
+                self.transient_gain,
+                &mut self.ml_input,
+            );
+            if let Some(ml) = self.ml.as_mut() {
+                ml.predict(&self.ml_input, &mut self.ml_output);
+                self.last_ml_prob = self.ml_output.voice_prob;
+            }
+            if let Some(vad_net) = self.neural_vad.as_mut() {
+                self.last_neural_vad = vad_net.predict(&self.ml_input);
+            }
+            if self.ml.is_some() {
+                let s = self.config.ml_strength.clamp(0.0, 1.0) * 0.6;
+                raw_prob = (raw_prob * (1.0 - s) + self.last_ml_prob * s).clamp(0.0, 1.0);
+            }
         }
         let untrained = self.profile.me_count <= 20 && self.profile.not_me_count <= 20;
         let noise_like = (raw_prob < 0.35
@@ -442,13 +541,25 @@ impl Processor {
             };
             // Smooth band gates to avoid musical noise / zipper artifacts.
             self.band_gate[b] += 0.35 * (target - self.band_gate[b]);
+            // Neural mask: blends the predicted per-band speech gain into the
+            // same smoothed gain stage (never bypasses the limiter).
+            let ml_target = if self.ml.is_some() {
+                let s = self.config.ml_strength.clamp(0.0, 1.0);
+                1.0 - s * (1.0 - self.ml_output.mask[b].clamp(0.0, 1.0))
+            } else {
+                1.0
+            };
+            self.ml_band_gain[b] += 0.35 * (ml_target - self.ml_band_gain[b]);
         }
 
         let noise_penalty = ((flatness - 0.45) / 0.35).clamp(0.0, 1.0) * 0.35;
 
         // VAD: combine RMS gate, profile score, and flatness penalty
         let snr = rms / effective_noise.max(1e-7);
-        let vad = ((snr - 1.5) / 2.5).clamp(0.0, 1.0); // 0 when near noise floor
+        let mut vad = ((snr - 1.5) / 2.5).clamp(0.0, 1.0); // 0 when near noise floor
+        if self.neural_vad.is_some() {
+            vad = (vad * 0.45 + self.last_neural_vad * 0.55).clamp(0.0, 1.0);
+        }
         let voiced_prob = (raw_prob * vad * (1.0 - noise_penalty)).clamp(0.0, 1.0);
 
         // Smooth probability to avoid musical noise / pumping
@@ -518,7 +629,8 @@ impl Processor {
             } else {
                 1.0
             };
-            let denoise = self.band_gate[self.bin_band[i] as usize];
+            let band = self.bin_band[i] as usize;
+            let denoise = self.band_gate[band] * self.ml_band_gain[band];
             let g = final_gain * hp * presence * denoise * self.transient_gain;
             c.re *= g;
             c.im *= g;
@@ -1347,5 +1459,51 @@ mod tests {
                 "strength={strength} attack={attack}: voice should stay clear of noise (voice={voice_energy:e} noise={noise_energy:e})"
             );
         }
+    }
+
+    #[test]
+    fn neural_isolation_and_vad_run_and_fallback() {
+        // Neural isolation enabled: models load and inference runs in the frame path.
+        let cfg = Config {
+            isolation: 1.0,
+            auto_level: false,
+            presence: false,
+            adaptive_noise_floor: false,
+            transient_suppression: false,
+            true_peak_limiter: false,
+            ml_enabled: true,
+            ml_strength: 0.8,
+            neural_vad: true,
+            ..Config::default()
+        };
+        let mut proc = Processor::new(cfg, VoiceProfile::default());
+        assert!(proc.ml_active(), "built-in neural model should load");
+        assert!(proc.neural_vad_active(), "built-in VAD should load");
+        let hop = proc.hop();
+        let fft_len = proc.fft_len();
+        let mut out = vec![0.0f32; hop];
+        let voiced = sine(160.0, 48000, fft_len, 0.25);
+        for _ in 0..30 {
+            proc.process_frame(&voiced, 48000, &mut out);
+        }
+        assert!(out.iter().all(|v| v.is_finite()));
+        assert!(proc.last_ml_prob.is_finite());
+        assert!(proc.last_neural_vad.is_finite());
+
+        // Invalid custom model path must fall back to the DSP path, not fail.
+        let fallback_cfg = Config {
+            ml_enabled: true,
+            ml_model: Some("/definitely/missing/model.muml".into()),
+            neural_vad: true,
+            vad_model: Some("/definitely/missing/vad.muml".into()),
+            ..Config::default()
+        };
+        let mut fallback = Processor::new(fallback_cfg, VoiceProfile::default());
+        assert!(!fallback.ml_active());
+        assert!(!fallback.neural_vad_active());
+        for _ in 0..5 {
+            fallback.process_frame(&voiced, 48000, &mut out);
+        }
+        assert!(out.iter().all(|v| v.is_finite()));
     }
 }

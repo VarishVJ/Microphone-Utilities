@@ -1,0 +1,207 @@
+//! Acoustic echo cancellation (AEC) for speaker/loopback leakage.
+//!
+//! A small normalized least-mean-squares (NLMS) adaptive filter subtracts the
+//! far-end reference (what the speakers are playing) from the microphone
+//! signal. The filter is allocation-free after construction and can run on the
+//! real-time audio thread. Adaptation freezes during double-talk (when the
+//! near-end voice is much louder than the estimated echo) so the user's voice
+//! does not train the filter.
+
+#[cfg(test)]
+use std::f32::consts::PI;
+
+
+pub struct Aec {
+    taps: usize,
+    weights: Vec<f32>,
+    history: Vec<f32>,
+    pos: usize,
+    mu: f32,
+    /// Smoothed powers for double-talk detection and ERLE telemetry.
+    mic_power: f32,
+    out_power: f32,
+    echo_power: f32,
+    last_erle_db: f32,
+    frames: u64,
+}
+
+impl Aec {
+    /// Create an echo canceller. `taps` is the filter length in samples
+    /// (typically 128-512, covering 3-11 ms at 48 kHz; double it for larger
+    /// rooms/speaker latency). `mu` is the normalised step size (0.01..0.5).
+    pub fn new(taps: usize, mu: f32) -> Self {
+        let taps = taps.clamp(16, 4096);
+        let mu = if mu.is_finite() { mu.clamp(0.001, 1.0) } else { 0.15 };
+        Self {
+            taps,
+            weights: vec![0.0; taps],
+            history: vec![0.0; taps],
+            pos: 0,
+            mu,
+            mic_power: 1e-6,
+            out_power: 1e-6,
+            echo_power: 1e-6,
+            last_erle_db: 0.0,
+            frames: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.weights.fill(0.0);
+        self.history.fill(0.0);
+        self.pos = 0;
+        self.mic_power = 1e-6;
+        self.out_power = 1e-6;
+        self.echo_power = 1e-6;
+        self.last_erle_db = 0.0;
+        self.frames = 0;
+    }
+
+    pub fn taps(&self) -> usize {
+        self.taps
+    }
+
+    /// Last measured echo-return-loss-enhancement estimate in dB.
+    pub fn erle_db(&self) -> f32 {
+        self.last_erle_db
+    }
+
+    pub fn frames(&self) -> u64 {
+        self.frames
+    }
+
+    /// Cancel echo for one sample. Allocation-free. Returns the cleaned
+    /// near-end signal (microphone minus estimated echo).
+    #[inline]
+    pub fn process_sample(&mut self, mic: f32, reference: f32) -> f32 {
+        let mic = if mic.is_finite() { mic } else { 0.0 };
+        let reference = if reference.is_finite() { reference } else { 0.0 };
+        // Store the newest reference sample at `pos`.
+        self.history[self.pos] = reference;
+        // y = sum_k w[k] * x[n-k]; weights index k reads history[(pos - k) mod taps].
+        let mut echo = 0.0f32;
+        let mut ref_energy = 0.0f32;
+        let mut idx = self.pos;
+        for w in self.weights.iter() {
+            let x = self.history[idx];
+            echo += *w * x;
+            ref_energy += x * x;
+            idx = if idx == 0 { self.taps - 1 } else { idx - 1 };
+        }
+        let err = mic - echo;
+        self.frames += 1;
+
+        // Normalized LMS update. Freeze during strong double-talk: if the mic
+        // signal is far above the estimated echo, updating would train on the
+        // user's voice and diverge.
+        let double_talk = mic * mic > 6.0 * echo * echo + 1e-4 && echo * echo > 1e-8;
+        if !double_talk && ref_energy > 1e-9 {
+            // NLMS: w_k += mu * err * x_k / (||x||^2 + eps). The error already
+            // contains the current reference, so no extra reference factor.
+            let step = self.mu * err / (ref_energy + 1e-6);
+            idx = self.pos;
+            for w in self.weights.iter_mut() {
+                let x = self.history[idx];
+                *w = (*w + step * x).clamp(-2.0, 2.0);
+                idx = if idx == 0 { self.taps - 1 } else { idx - 1 };
+            }
+        }
+        self.pos = if self.pos == 0 { self.taps - 1 } else { self.pos - 1 };
+
+        // Smoothed telemetry (~1 s at 48 kHz).
+        let a = 0.0005f32;
+        self.mic_power += a * (mic * mic - self.mic_power);
+        self.out_power += a * (err * err - self.out_power);
+        self.echo_power += a * (echo * echo - self.echo_power);
+        if self.frames > 2048 {
+            self.last_erle_db =
+                10.0 * ((self.mic_power + 1e-12) / (self.out_power + 1e-12)).log10();
+        }
+        if err.is_finite() { err } else { 0.0 }
+    }
+}
+
+/// Offline helper used by tests and diagnostics: run `taps`/`mu` NLMS over a
+/// whole microphone/reference pair and return the cleaned signal.
+pub fn cancel_echo(mic: &[f32], reference: &[f32], taps: usize, mu: f32) -> Vec<f32> {
+    let mut aec = Aec::new(taps, mu);
+    let mut out = Vec::with_capacity(mic.len());
+    for i in 0..mic.len() {
+        let r = reference.get(i).copied().unwrap_or(0.0);
+        out.push(aec.process_sample(mic[i], r));
+    }
+    out
+}
+
+/// Synthetic echo for tests/bench: delayed, filtered, attenuated reference.
+pub fn synthesize_echo(reference: &[f32], delay: usize, gain: f32) -> Vec<f32> {
+    let mut out = vec![0.0f32; reference.len()];
+    for i in 0..reference.len() {
+        let d0 = reference.get(i.wrapping_sub(delay)).copied().unwrap_or(0.0);
+        let d1 = reference.get(i.wrapping_sub(delay + 7)).copied().unwrap_or(0.0);
+        let d2 = reference.get(i.wrapping_sub(delay + 19)).copied().unwrap_or(0.0);
+        out[i] = gain * (0.75 * d0 + 0.18 * d1 - 0.07 * d2);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn signal(n: usize, rate: f32) -> Vec<f32> {
+        (0..n)
+            .map(|i| {
+                let t = i as f32 / rate;
+                0.35 * (2.0 * PI * 440.0 * t).sin()
+                    + 0.2 * (2.0 * PI * 880.0 * t + 0.4).sin()
+                    + 0.08 * (2.0 * PI * 1760.0 * t).sin()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn cancels_synthetic_echo_with_good_erle() {
+        let rate = 48000.0;
+        let reference = signal(48000, rate);
+        let echo = synthesize_echo(&reference, 9, 0.5);
+        let mut aec = Aec::new(256, 0.35);
+        let mut mic_energy = 0.0f32;
+        let mut out_energy = 0.0f32;
+        // Skip initial convergence when measuring.
+        for i in 0..reference.len() {
+            let y = aec.process_sample(echo[i], reference[i]);
+            if i >= 24000 {
+                mic_energy += echo[i] * echo[i];
+                out_energy += y * y;
+            }
+        }
+        let reduction_db = 10.0 * (mic_energy / out_energy.max(1e-12)).log10();
+        assert!(
+            reduction_db > 15.0,
+            "expected >15 dB echo reduction, got {reduction_db:.1} dB (telemetry {:.1})",
+            aec.erle_db()
+        );
+    }
+
+    #[test]
+    fn passes_near_end_when_reference_is_silent() {
+        let mut aec = Aec::new(128, 0.2);
+        let voice = signal(4800, 48000.0);
+        for &s in &voice {
+            let out = aec.process_sample(s, 0.0);
+            assert!((out - s).abs() < 1e-7);
+        }
+    }
+
+    #[test]
+    fn handles_non_finite_input_without_poisoning_filter() {
+        let mut aec = Aec::new(64, 0.2);
+        let mut out = 0.0;
+        for i in 0..500 {
+            out = aec.process_sample(if i == 3 { f32::NAN } else { 0.1 }, if i == 7 { f32::INFINITY } else { 0.2 });
+        }
+        assert!(out.is_finite());
+        assert!(aec.weights.iter().all(|w| w.is_finite()));
+    }
+}
