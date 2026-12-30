@@ -923,10 +923,13 @@ fn run_setup_wizard(
 /// command separators. The companion PowerShell script reads the original
 /// launcher command line safely instead.
 fn uninstall_cmd_script() -> String {
+    // Keep the Powershell call and the exit on one compound line. The
+    // uninstaller may delete this .cmd file before cmd.exe returns, so cmd must
+    // not read another line from disk after Powershell exits (that prints
+    // "The system cannot find the path specified" and returns exit code 1).
     "@echo off\r\n\
-     setlocal\r\n\
-     powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%~dp0uninstall.ps1\"\r\n\
-     exit /b %ERRORLEVEL%\r\n"
+     setlocal EnableDelayedExpansion\r\n\
+     powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%~dp0uninstall.ps1\" & exit /b !ERRORLEVEL!\r\n"
         .to_string()
 }
 
@@ -1517,6 +1520,8 @@ mod tests {
         let cmd = uninstall_cmd_script();
         let script = uninstall_script(dir);
         assert!(cmd.contains("uninstall.ps1"));
+        // Exit on the same compound line so deleting uninstall.cmd cannot break cmd.exe.
+        assert!(cmd.contains("& exit /b !ERRORLEVEL!"));
         // The batch file never expands user arguments into its command line.
         assert!(!cmd.contains("%~1"));
         assert!(!cmd.contains("%*"));
