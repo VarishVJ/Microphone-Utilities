@@ -942,7 +942,7 @@ fn uninstall_ps1_script(install_dir: &Path) -> String {
     let marker_text = format!("{}\n", env!("CARGO_PKG_VERSION"));
     let marker = ps_escape(marker_text.trim());
     let cleanup = format!(
-        "Start-Sleep -Milliseconds 800; $d = '{dir}'; for ($i = 0; $i -lt 60; $i++) {{ if (-not (Test-Path -LiteralPath $d)) {{ break }}; $m = Get-Content -LiteralPath (Join-Path $d '.mu-install') -Raw -ErrorAction SilentlyContinue; if ($null -eq $m -or $m.Trim() -ne '{marker}') {{ break }}; Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500 }}"
+        "Start-Sleep -Milliseconds 2500; $d = '{dir}'; for ($i = 0; $i -lt 60; $i++) {{ if (-not (Test-Path -LiteralPath $d)) {{ break }}; $m = Get-Content -LiteralPath (Join-Path $d '.mu-install') -Raw -ErrorAction SilentlyContinue; if ($null -eq $m -or $m.Trim() -ne '{marker}') {{ break }}; Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500 }}"
     );
     format!(
         "$ErrorActionPreference = 'SilentlyContinue'\r\n\

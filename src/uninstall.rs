@@ -38,7 +38,8 @@ pub fn cleanup_script(install_dir: &Path, wait_pid: u32, script_path: &Path) -> 
     s.push_str("$ErrorActionPreference = 'SilentlyContinue'\r\n");
     s.push_str(&format!("$waitPid = {}\r\n", wait_pid));
     s.push_str("for ($i = 0; $i -lt 900; $i++) { if (-not (Get-Process -Id $waitPid -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 100 }\r\n");
-    s.push_str("Start-Sleep -Milliseconds 250\r\n");
+    // Give the calling PowerShell/cmd.exe time to finish before the folder disappears.
+    s.push_str("Start-Sleep -Milliseconds 2500\r\n");
     let marker_text = std::fs::read_to_string(install_dir.join(INSTALL_MARKER))
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
