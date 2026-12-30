@@ -62,19 +62,20 @@ function Wait-PathGone {
 }
 
 function Find-MsiProduct {
-    # Match only the MSI product code under test; a legacy setup install uses
-    # the same DisplayName but a different registry key and must not be touched.
+    # Match only a Windows Installer product for this version; a legacy setup
+    # install uses the same DisplayName but has no WindowsInstaller value.
     $roots = @(
         "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall",
         "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall",
         "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"
     )
     foreach ($root in $roots) {
-        if (-not (Test-Path $root)) { continue }
-        $keyPath = Join-Path $root $script:ProductCode
-        if (Test-Path -LiteralPath $keyPath) {
-            $props = Get-ItemProperty -Path $keyPath -ErrorAction SilentlyContinue
-            if ($null -ne $props -and $props.DisplayName -eq "Microphone Utilities") {
+        if (-not (Test-Path -LiteralPath $root)) { continue }
+        foreach ($key in Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue) {
+            $props = Get-ItemProperty -LiteralPath $key.PSPath -ErrorAction SilentlyContinue
+            if ($null -ne $props -and $props.DisplayName -eq "Microphone Utilities" -and
+                $props.WindowsInstaller -eq 1 -and [string]$props.DisplayVersion -eq $Version) {
+                $script:ProductCode = $key.PSChildName
                 return $props
             }
         }
@@ -173,11 +174,10 @@ if ($propMap["DESKTOP_SHORTCUT"] -ne "0") { throw "Unexpected DESKTOP_SHORTCUT d
 if ($propMap.ContainsKey("ALLUSERS") -and $propMap["ALLUSERS"] -eq "1") { throw "MSI is per-machine (ALLUSERS=1)" }
 if ($propMap["ProductVersion"] -ne $Version) { throw "Unexpected ProductVersion: $($propMap['ProductVersion'])" }
 if ($propMap["ProductName"] -ne "Microphone Utilities") { throw "Unexpected ProductName: $($propMap['ProductName'])" }
+# ProductCode is resolved from the installed product's registry key when found.
 $script:ProductCode = ([string]$propMap["ProductCode"]).Trim()
-if ([string]::IsNullOrWhiteSpace($script:ProductCode)) {
-    throw "Could not read ProductCode from the MSI Property table"
-}
-if ($script:ProductCode -notmatch '^\{[0-9A-Fa-f-]{36}\}$') {
+if (-not [string]::IsNullOrWhiteSpace($script:ProductCode) -and
+    $script:ProductCode -notmatch '^\{[0-9A-Fa-f-]{36}\}$') {
     throw "Unexpected MSI ProductCode: $($script:ProductCode)"
 }
 
