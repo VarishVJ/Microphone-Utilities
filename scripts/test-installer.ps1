@@ -174,6 +174,10 @@ if ($propMap["DESKTOP_SHORTCUT"] -ne "0") { throw "Unexpected DESKTOP_SHORTCUT d
 if ($propMap.ContainsKey("ALLUSERS") -and $propMap["ALLUSERS"] -eq "1") { throw "MSI is per-machine (ALLUSERS=1)" }
 if ($propMap["ProductVersion"] -ne $Version) { throw "Unexpected ProductVersion: $($propMap['ProductVersion'])" }
 if ($propMap["ProductName"] -ne "Microphone Utilities") { throw "Unexpected ProductName: $($propMap['ProductName'])" }
+if ($propMap["ARPPRODUCTICON"] -ne "AppIcon.ico") { throw "Unexpected ARPPRODUCTICON: $($propMap['ARPPRODUCTICON'])" }
+if ([string]::IsNullOrWhiteSpace($propMap["ARPCOMMENTS"])) { throw "ARPCOMMENTS is missing" }
+$allIcons = Get-MsiRows $db "SELECT ``Name`` FROM ``Icon``"
+if ($allIcons -notcontains "AppIcon.ico") { throw "Icon table is missing AppIcon.ico: $($allIcons -join ', ')" }
 # ProductCode is resolved from the installed product's registry key when found.
 $script:ProductCode = ([string]$propMap["ProductCode"]).Trim()
 if (-not [string]::IsNullOrWhiteSpace($script:ProductCode) -and
@@ -211,7 +215,7 @@ $defaultDir = Join-Path $env:LOCALAPPDATA "Programs\Microphone Utilities"
 
 function Assert-Installed {
     param([string]$Dir, [bool]$ExpectDesktop)
-    foreach ($name in @("microphone-utilities.exe", "README.md", "LICENSE", ".mu-install")) {
+    foreach ($name in @("microphone-utilities.exe", "README.md", "LICENSE", "THIRD_PARTY.md", ".mu-install")) {
         if (-not (Test-Path -LiteralPath (Join-Path $Dir $name))) { throw "Installed file missing: $Dir\$name" }
     }
     $markerText = (Get-Content -LiteralPath (Join-Path $Dir ".mu-install") -Raw).Trim()
@@ -248,6 +252,9 @@ if ($null -ne (Find-MsiProduct)) {
 
 Write-Output "MSI table checks passed."
 
+# Clear any leftover Desktop shortcut preference so the default install test is clean.
+Remove-ItemProperty -Path "HKCU:\Software\Microphone Utilities\Installer" -Name "DesktopShortcut" -ErrorAction SilentlyContinue
+
 # 2) Default silent install (per-user LocalAppData, Start Menu shortcut, no Desktop shortcut), then uninstall.
 Write-Output "Testing default silent install and uninstall"
 Invoke-Msi @("/i", "`"$Msi`"", "/qn", "/norestart")
@@ -266,6 +273,19 @@ if (Test-Path -LiteralPath $defaultDir) { throw "Default directory was created d
 Invoke-Msi @("/x", "`"$Msi`"", "/qn", "/norestart")
 Wait-PathGone $customDir
 Assert-Uninstalled -Dir $customDir
+
+# 4) Existing Desktop shortcut preference is kept on a later install/upgrade that does not pass DESKTOP_SHORTCUT.
+Write-Output "Testing Desktop shortcut preference persistence"
+if (Test-Path -LiteralPath $desktopLink) { Remove-Item -LiteralPath $desktopLink -Force }
+New-Item -Path "HKCU:\Software\Microphone Utilities\Installer" -Force | Out-Null
+New-ItemProperty -Path "HKCU:\Software\Microphone Utilities\Installer" -Name "DesktopShortcut" -PropertyType DWord -Value 1 -Force | Out-Null
+Invoke-Msi @("/i", "`"$Msi`"", "/qn", "/norestart")
+Assert-Installed -Dir $defaultDir -ExpectDesktop $true
+Invoke-Msi @("/x", "`"$Msi`"", "/qn", "/norestart")
+Wait-PathGone $defaultDir
+Assert-Uninstalled -Dir $defaultDir
+Remove-ItemProperty -Path "HKCU:\Software\Microphone Utilities\Installer" -Name "DesktopShortcut" -ErrorAction SilentlyContinue
+if (Test-Path -LiteralPath $desktopLink) { Remove-Item -LiteralPath $desktopLink -Force }
 
 Remove-Item -LiteralPath $LogDir -Recurse -Force -ErrorAction SilentlyContinue
 Write-Output "MSI installer checks passed for v$Version."

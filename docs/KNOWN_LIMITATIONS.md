@@ -1,4 +1,4 @@
-# Known limitations (v1.1.1)
+# Known limitations (v1.1.2)
 
 Microphone Utilities ships as feature-complete; "complete" does not mean every
 part is equally validated on every platform. This page states the exact
@@ -100,9 +100,28 @@ support boundaries so expectations stay honest.
   refresh were compile-checked and unit-tested here but not run on a Windows
   desktop in this environment.
 
+## Credits, setup window, and MSI changes (v1.1.2)
+
+- The setup EXE wizard, its Setup complete window, inline folder validation,
+  and hover styling are compile-checked, unit-tested as generated script text,
+  and run by the Windows release smoke test (silent modes), but the visual
+  wizard and finish window were not viewed on a Windows desktop in this
+  environment. The setup EXE still uses the Windows folder tree dialog for
+  Browse, not the modern Explorer picker that the MSI uses.
+- The MSI Installed apps icon (`ARPPRODUCTICON`), `ARPCOMMENTS`, and Desktop
+  shortcut preference registry search are built and checked by
+  `scripts/test-installer.ps1` on Windows CI; they were not executed locally
+  in this Linux release environment.
+- `docs/THIRD_PARTY.md` is generated from `Cargo.lock`/`cargo metadata` and
+  lists every locked crate, including optional and non-Windows crates that are
+  not compiled into the Windows release binary. Regenerate it with
+  `python scripts/generate_credits.py` after dependency changes.
+- The setup wizard and MSI installer dialogs are English only; translations
+  cover the app navigation, tray, and key status strings.
+
 ## Cross-platform support
 
-- Automated unit tests pass on Linux x64 (117 main + 9 setup stub in the release
+- Automated unit tests pass on Linux x64 (117 main + 11 setup stub in the release
   environment).
 - Windows builds are compile-checked with `--features tray --bins --tests` and
   built/tested by the Windows CI workflow.

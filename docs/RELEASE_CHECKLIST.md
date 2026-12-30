@@ -1,6 +1,6 @@
 # Release checklist
 
-Use this checklist before tagging or publishing a release. The v1.1.1 release
+Use this checklist before tagging or publishing a release. The v1.1.2 release
 workflow (`.github/workflows/release.yml`) automates the Windows build, tests,
 packaging, smoke tests, and publish steps; this list covers the checks that need
 human review.
@@ -12,6 +12,8 @@ human review.
 - [ ] `installer/MicrophoneUtilities.wixproj` default `<Version>` matches.
 - [ ] `RELEASE_NOTES.md` describes the user-visible changes, assets, install
       steps, and known limitations for this version.
+- [ ] `python scripts/generate_credits.py` was run after any dependency change,
+      and `docs/THIRD_PARTY.md` and the README Credits section are current.
 - [ ] `TODO.md` reflects completed and open items honestly.
 - [ ] `docs/KNOWN_LIMITATIONS.md` and `docs/AUDIO_QUALITY.md` match what was
       actually verified in this cycle.
@@ -26,9 +28,14 @@ human review.
 
 ## On a physical Windows desktop (when available)
 
-- [ ] MSI installs per-user without elevation, creates Start Menu shortcut, and
-      uninstalls cleanly while keeping `%APPDATA%` data.
-- [ ] Setup EXE installs, uninstalls, and cleans up startup entries.
+- [ ] MSI installs per-user without elevation, creates Start Menu shortcut,
+      shows the app icon in Installed apps, keeps the Desktop shortcut choice
+      on upgrade, and uninstalls cleanly while keeping `%APPDATA%` data.
+- [ ] Setup EXE wizard (logo, inline validation, upgrade note, hover colors),
+      Setup complete window, and its Launch Microphone Utilities now checkbox
+      look right at 100% and 150% DPI.
+- [ ] Setup EXE installs, uninstalls, and cleans up startup entries, and
+      installs `README.md`, `LICENSE`, and `THIRD_PARTY.md`.
 - [ ] Native window: themes, Windows accent swatch, custom colors, eyedropper,
       caption buttons, and Settings cards look correct at 100% and 150% DPI.
 - [ ] Middle-click autoscroll starts in the content area, scrolls with pointer

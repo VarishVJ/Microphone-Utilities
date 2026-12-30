@@ -4425,6 +4425,12 @@ impl GuiApp {
                 .size(14.0)
                 .color(p.muted),
             );
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(i18n::t(&lang, "settings.credits_text"))
+                    .size(13.0)
+                    .color(p.muted),
+            );
             ui.add_space(8.0);
             let folder = self
                 .profile_path

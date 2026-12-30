@@ -229,7 +229,7 @@ jobs:
             Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue
             $r = Invoke-GuiExe -FilePath $setup -ArgumentList @("/S", "/DIR=$Dir", "/NOADDREMOVE", "/NOSTARTMENU", "/NODESKTOP")
             if ($r.ExitCode -ne 0) { throw "Silent setup failed with exit code $($r.ExitCode): $($r.Output)" }
-            foreach ($name in @("microphone-utilities.exe", "README.md", "LICENSE", "uninstall.cmd", ".mu-install")) {
+            foreach ($name in @("microphone-utilities.exe", "README.md", "LICENSE", "THIRD_PARTY.md", "uninstall.cmd", ".mu-install")) {
               if (-not (Test-Path -LiteralPath (Join-Path $Dir $name))) { throw "Installed file missing: $name" }
             }
             Write-Host $r.Output

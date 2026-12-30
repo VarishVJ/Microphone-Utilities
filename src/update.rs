@@ -1422,7 +1422,12 @@ fn build_swap_script(
         // installed app in place (same folder) and updates the Installed apps
         // version. Exit codes 0, 3010 and 1641 all mean success.
         s.push_str("try {\r\n");
-        s.push_str("  $argLine = '/i \"' + $src + '\" /passive /norestart INSTALLFOLDER=\"' + $installDir + '\"'\r\n");
+        // msiexec parses the property after the closing quote; a trailing
+        // backslash would escape that quote, so trim it from the folder.
+        s.push_str("  $installArg = $installDir.TrimEnd('\\')\r\n");
+        s.push_str("  if ($installArg -match '^[A-Za-z]:$') { $installArg = $installArg + '\\\\' }\r\n");
+        s.push_str("  if (-not $installArg) { $installArg = $installDir }\r\n");
+        s.push_str("  $argLine = '/i \"' + $src + '\" /passive /norestart INSTALLFOLDER=\"' + $installArg + '\"'\r\n");
         s.push_str("  $p = Start-Process -FilePath 'msiexec.exe' -ArgumentList $argLine -Wait -PassThru -ErrorAction Stop\r\n");
         s.push_str("  $code = $p.ExitCode\r\n");
         s.push_str("  if ($code -eq 0 -or $code -eq 3010 -or $code -eq 1641) { $ok = $true } else { $lastError = 'msiexec exit code ' + $code }\r\n");
@@ -2138,6 +2143,9 @@ mod tests {
             "$dst must be assigned before the process-wait loop"
         );
         assert!(wait_pos < msi_pos, "wait for processes before msiexec");
+        assert!(script.contains("$installArg = $installDir.TrimEnd("));
+        assert!(script.contains(r#"INSTALLFOLDER="' + $installArg"#));
+        assert!(script.contains("$installArg -match '^[A-Za-z]:$'"));
         // A failed MSI install must not delete the staged payload or pending file.
         let fail_branch = script
             .split("update install failed")

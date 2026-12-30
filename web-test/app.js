@@ -1,5 +1,5 @@
 /*
- * Test-only visual prototype for the native Microphone Utilities GUI (v1.1.1).
+ * Test-only visual prototype for the native Microphone Utilities GUI (v1.1.2).
  * This file is NOT shipped in the app or installers. It mirrors the native
  * layout, colors, typography, themes, icons, scrollbar, tooltips, Settings,
  * Updates, Features, Recommendations, Calibration, Windows accent, profiles,
@@ -19,6 +19,9 @@ const ICONS = {
 
 const TIP_TEXT =
   'Pick a virtual audio cable input (for example VB-CABLE) as the output so apps can use the cleaned microphone.';
+
+const APP_VERSION = '1.1.2';
+const NEXT_VERSION = '1.1.3';
 
 const TABS = [
   { id: 'home', label: 'Home', icon: 'home', group: 'workspace' },
@@ -58,6 +61,7 @@ const state = {
   themePref: 'system',
   accent: '#4f46e5',
   windowsAccent: '#0078d4',
+  iconAccent: 'app',
   language: 'en',
   mlEnabled: true,
   neuralVad: true,
@@ -84,8 +88,12 @@ const state = {
   enrollRemaining: 12,
   autoUpdate: true,
   updateMode: 'next-launch',
-  updateMessage: 'You are running v1.1.1, the latest release.',
+  version: APP_VERSION,
+  updateState: 'idle',
+  lastChecked: '3 minutes ago',
+  updateMessage: `You are running v${APP_VERSION}, the latest release.`,
   testMode: false,
+  testError: false,
   recEnabled: true,
   recDays: 30,
   recNever: {},
@@ -95,6 +103,7 @@ const state = {
 };
 
 let enrollTimer = null;
+let updateTimer = null;
 
 const params = new URLSearchParams(location.search);
 if (params.get('tab')) state.tab = params.get('tab');
@@ -104,11 +113,22 @@ if (params.get('theme')) {
 }
 if (params.get('accent') === 'windows') state.accent = 'windows';
 else if (params.get('accent')) state.accent = normHex(params.get('accent')) || state.accent;
+const iconParam = params.get('icon');
+if (iconParam === 'app' || iconParam === 'windows' || iconParam === 'monochrome') state.iconAccent = iconParam;
+else if (iconParam) state.iconAccent = normHex(iconParam) || state.iconAccent;
 if (params.get('lang')) state.language = params.get('lang');
 if (params.get('bg')) state.customBg = normHex(params.get('bg')) || state.customBg;
 if (params.get('card')) state.customCard = normHex(params.get('card')) || state.customCard;
 if (params.get('running') === '1') state.running = true;
 if (params.get('startup')) state.startup = params.get('startup');
+if (params.get('testerror') === '1') {
+  state.testMode = false;
+  state.testError = true;
+}
+if (params.get('update') === 'ready') {
+  state.updateState = 'ready';
+  state.updateMessage = `Update v${NEXT_VERSION} is available and staged for install.`;
+}
 
 const ACCENT_PRESETS = [
   ['Indigo', '#4f46e5'],
@@ -290,6 +310,26 @@ function monochromeVars(dark) {
   };
 }
 
+function resolveIconColor() {
+  const accentOn = state.accent === 'windows' ? state.windowsAccent : state.accent;
+  if (state.iconAccent === 'app') return accentOn;
+  if (state.iconAccent === 'windows') return state.windowsAccent;
+  if (state.iconAccent === 'monochrome') return '#111111';
+  return normHex(state.iconAccent) || accentOn;
+}
+
+function micIconSvg(color, cls) {
+  return `<svg class="${cls}" viewBox="0 0 64 64" aria-hidden="true">
+    <rect width="64" height="64" rx="16" fill="${esc(color)}" />
+    <g fill="#ffffff">
+      <rect x="26" y="13" width="12" height="25" rx="6" />
+      <path d="M19 31a13 13 0 0 0 26 0h-3a10 10 0 0 1-20 0z" />
+      <rect x="30.5" y="44" width="3" height="7" />
+      <rect x="23" y="50" width="18" height="3" rx="1.5" />
+    </g>
+  </svg>`;
+}
+
 function applyTheme() {
   const root = document.documentElement;
   const systemDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
@@ -352,6 +392,7 @@ function applyTheme() {
     vars = accentVars(accent, bg, card, dark, panel);
   }
   Object.entries(vars).forEach(([key, value]) => root.style.setProperty(key, value));
+  root.style.setProperty('--icon-color', resolveIconColor());
   state.theme = dark ? 'dark' : 'light';
 }
 
@@ -736,6 +777,28 @@ function renderSettings() {
       ${state.themePref === 'monochrome' ? '<div class="mono-note">The Monochrome theme ignores the accent color and uses grays only.</div>' : ''}
     </div>
     <div class="card">
+      <div class="card-title">App icon color</div>
+      <div class="card-sub">Choose the color of the app icon in the title bar, taskbar, tray, and shortcuts. It can be different from the accent color.</div>
+      <div class="icon-row">
+        ${micIconSvg(resolveIconColor(), 'settings-icon')}
+        <span class="tip mono" style="margin-top:0">Icon color: ${esc(resolveIconColor())}</span>
+      </div>
+      <div class="inline-actions" style="margin-top:10px">
+        ${[['app', 'App accent'], ['windows', 'Windows accent'], ['monochrome', 'Black and white']]
+          .map(([id, label]) => `<button class="btn ${state.iconAccent === id ? 'primary' : 'secondary'} small" type="button" data-icon-accent="${id}">${label}</button>`)
+          .join('')}
+      </div>
+      ${colorRow(
+        'Custom icon color',
+        'iconAccent',
+        state.iconAccent === 'app' || state.iconAccent === 'windows' || state.iconAccent === 'monochrome'
+          ? resolveIconColor()
+          : state.iconAccent,
+        'iconAccent'
+      )}
+      <div class="tip" style="margin-top:10px">Black and white uses neutral grays. A custom color changes only the icon, not the rest of the app.</div>
+    </div>
+    <div class="card">
       <div class="card-title">Language</div>
       <div class="card-sub">Language for navigation, tray labels, and key status messages. Other text stays in English.</div>
       <div class="inline-actions">
@@ -784,9 +847,10 @@ function renderSettings() {
     </div>
     <div class="card">
       <div class="card-title">About</div>
-      <div class="card-sub">Microphone Utilities v1.1.1. Background voice isolation, neural AI, echo cancellation, auto-leveling, and stereo presence.</div>
+      <div class="card-sub">Microphone Utilities v${state.version}. Background voice isolation, neural AI, echo cancellation, auto-leveling, and stereo presence.</div>
       <div class="about-folder mono">Profile and settings folder: C:\\Users\\you\\AppData\\Roaming\\Microphone Utilities\\Microphone Utilities\\config</div>
-      <div class="tip" style="margin-top:10px">Shortcuts: Ctrl+1..6 switch pages, F5 refreshes, Esc cancels color picking or autoscroll. Middle-click the page to start autoscroll; click again to stop.</div>
+      <div class="tip" style="margin-top:10px">Built with Rust, egui/eframe, and WiX Toolset. Credits and licenses are in the README (Credits) and docs/THIRD_PARTY.md.</div>
+      <div class="tip" style="margin-top:6px">Shortcuts: Ctrl+1..6 switch pages, F5 refreshes, Esc cancels color picking or autoscroll. Middle-click the page to start autoscroll; click again to stop.</div>
     </div>
     <div class="footer-space"></div>`;
 }
@@ -846,15 +910,37 @@ function renderFeatures() {
 
 function renderUpdates() {
   const updateOk = featureInstalled('auto-update');
+  const busy = state.updateState === 'checking' || state.updateState === 'installing';
+  const canCheck = updateOk && !busy;
+  let extra = '';
+  if (state.updateState === 'ready') {
+    extra = `
+      <div class="notice info" style="margin-top: 12px">
+        Update v${NEXT_VERSION} is downloaded and staged. It installs using the timing below.
+        <button class="btn primary small" type="button" data-action="install-now" ${updateOk ? '' : 'disabled'}>Install update now</button>
+      </div>`;
+  } else if (state.updateState === 'installing') {
+    extra = `
+      <div class="notice warn" style="margin-top: 12px">
+        Installing update... Windows Installer is updating Microphone Utilities and shows its progress popup. The app restarts when it finishes.
+      </div>`;
+  } else if (state.updateState === 'done') {
+    extra = `
+      <div class="notice info" style="margin-top: 12px">
+        Update complete. Version v${NEXT_VERSION} is installed.
+      </div>`;
+  }
+  const checkLabel = state.updateState === 'checking' ? 'Checking...' : 'Check for updates';
   return `
     ${pageHead('Updates', 'Keep Microphone Utilities up to date from GitHub Releases.')}
     <div class="card">
       <div class="card-title">Update status</div>
-      <div class="card-sub">${state.updateMessage}</div>
-      <div class="tip" style="margin-top: 6px">Last checked: 3 minutes ago.</div>
+      <div class="card-sub">${esc(state.updateMessage)}</div>
+      <div class="tip" style="margin-top: 6px">Last checked: ${esc(state.lastChecked)}.</div>
       ${updateOk ? '' : '<div class="notice warn" style="margin-top: 10px">Install the \'Automatic updates\' feature on the Features page to check for updates and change update settings.</div>'}
+      ${extra}
       <div class="inline-actions">
-        <button class="btn primary" type="button" data-action="check" ${updateOk ? '' : 'disabled'}>Check for updates</button>
+        <button class="btn primary" type="button" data-action="check" ${canCheck ? '' : 'disabled'}>${checkLabel}</button>
       </div>
     </div>
     <div class="section-title">Update preferences</div>
@@ -869,10 +955,10 @@ function renderUpdates() {
       <div class="tip" style="margin-top: 16px; font-weight: 600; color: var(--text)">When to install an update:</div>
       <div class="choice-list">
         ${[
-          ['immediate', 'Immediately', 'Stops the processor, installs the update, and restarts right away.'],
-          ['background', 'In the background', 'Installs and restarts while you are not using the app.'],
-          ['on-exit', 'On exit', 'Installs the update when you quit, without reopening the app.'],
-          ['next-launch', 'On next launch', 'Stages the update, then installs and restarts the next time you open the app.'],
+          ['immediate', 'Immediately', 'Stops the live processor (needs Live IPC control), installs the update, and restarts right away.'],
+          ['background', 'In the background', 'Installs when the app exits and reopens the new version.'],
+          ['on-exit', 'On exit', 'Installs when the app is closed; it does not reopen automatically.'],
+          ['next-launch', 'On next launch', 'Stages the update and installs it the next time the app starts.'],
         ]
           .map(
             ([id, title, desc]) => `
@@ -947,8 +1033,16 @@ function renderRecommendations() {
     </div>`;
 }
 
+function renderVersion() {
+  const version = `v${state.version}`;
+  const pill = document.querySelector('.version-pill');
+  if (pill) pill.textContent = version;
+  document.title = `Microphone Utilities · UI test preview (${version})`;
+}
+
 function render() {
   applyTheme();
+  renderVersion();
   renderNav();
   document.getElementById('side-dot').classList.toggle('on', state.running);
   document.getElementById('proc-card').classList.toggle('on', state.running);
@@ -970,7 +1064,12 @@ function render() {
   const toast = state.toast
     ? `<div class="toast" role="status"><span>${esc(state.toast)}</span><button type="button" data-dismiss aria-label="Dismiss">×</button></div>`
     : '';
-  page.innerHTML = toast + (views[state.tab] || renderHome)();
+  const testBanner = state.testError
+    ? `<div class="notice error" role="alert"><strong>Listening test failed.</strong> Audio stream unavailable: the output device could not be opened. <button class="btn secondary small" type="button" data-action="dismiss-test-error">Dismiss</button></div>`
+    : state.testMode
+      ? `<div class="notice info" role="status">Listening test is running. You should hear your processed microphone. <button class="btn secondary small" type="button" data-action="test-error">Simulate stream error</button></div>`
+      : '';
+  page.innerHTML = toast + testBanner + (views[state.tab] || renderHome)();
   bindPage();
   updateScrollbar();
 }
@@ -1047,8 +1146,41 @@ function bindPage() {
         setToast('Settings saved and applied.');
         render();
       } else if (a === 'check') {
-        if (!featureInstalled('auto-update')) return;
-        state.updateMessage = 'Update check complete. You are running v1.1.1, the latest release.';
+        if (!featureInstalled('auto-update') || state.updateState === 'checking' || state.updateState === 'installing') return;
+        state.updateState = 'checking';
+        state.updateMessage = 'Checking GitHub Releases...';
+        render();
+        if (updateTimer) clearTimeout(updateTimer);
+        updateTimer = setTimeout(() => {
+          updateTimer = null;
+          if (state.updateState !== 'checking') return;
+          state.updateState = 'ready';
+          state.lastChecked = 'just now';
+          state.updateMessage = `Update v${NEXT_VERSION} is available and staged for install.`;
+          render();
+        }, 800);
+      } else if (a === 'install-now') {
+        if (!featureInstalled('auto-update') || state.updateState !== 'ready') return;
+        state.updateState = 'installing';
+        state.updateMessage = 'Installing update...';
+        render();
+        if (updateTimer) clearTimeout(updateTimer);
+        updateTimer = setTimeout(() => {
+          updateTimer = null;
+          if (state.updateState !== 'installing') return;
+          state.updateState = 'done';
+          state.version = NEXT_VERSION;
+          state.lastChecked = 'just now';
+          state.updateMessage = `Update complete. You are running v${NEXT_VERSION}.`;
+          render();
+        }, 1400);
+      } else if (a === 'test-error') {
+        state.testMode = false;
+        state.testError = true;
+        state.toast = '';
+        render();
+      } else if (a === 'dismiss-test-error') {
+        state.testError = false;
         render();
       } else if (a === 'label-me') {
         if (!featureInstalled('voice-isolation')) return;
@@ -1111,6 +1243,15 @@ function bindPage() {
     el.addEventListener('click', () => {
       state.accent = el.dataset.accent;
       if (state.accent === 'windows') setToast(`Accent now follows the Windows accent color (${state.windowsAccent}).`);
+      render();
+    });
+  });
+
+  document.querySelectorAll('[data-icon-accent]').forEach((el) => {
+    el.addEventListener('click', () => {
+      state.iconAccent = el.dataset.iconAccent;
+      const labels = { app: 'App accent', windows: 'Windows accent', monochrome: 'Black and white' };
+      setToast(`App icon color set to ${labels[state.iconAccent] || state.iconAccent}.`);
       render();
     });
   });
@@ -1251,6 +1392,10 @@ function bindPage() {
         if (f.id === 'loopback-reference') state.loopback = false;
         if (f.id === 'autostart') state.startup = 'off';
         if (f.id === 'tray-ui') state.closeToTray = false;
+        if (f.id === 'auto-update') {
+          state.updateState = 'idle';
+          state.updateMessage = `You are running v${state.version}, the latest release.`;
+        }
         if (f.id === 'ipc-control' && state.running) {
           state.running = false;
           setToast(`${f.name} uninstalled. The processor was stopped.`);
@@ -1503,8 +1648,35 @@ document.querySelectorAll('.caption[data-action="caption"]').forEach((el) => {
 
 document.getElementById('test-btn').addEventListener('click', () => {
   state.testMode = !state.testMode;
+  if (state.testMode) state.testError = false;
   setToast(state.testMode ? 'Listening test started (preview only).' : 'Listening test stopped.');
   render();
+});
+
+/* Keyboard shortcuts matching the native app: Ctrl+1..6 switch tabs, F5
+   refreshes. Esc autoscroll handling lives in the capture listener above. */
+document.addEventListener('keydown', (e) => {
+  const target = e.target;
+  const tag = target && target.tagName ? target.tagName : '';
+  const editing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (target && target.isContentEditable);
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && !editing && /^[1-6]$/.test(e.key)) {
+    const next = TABS[Number(e.key) - 1];
+    if (next) {
+      e.preventDefault();
+      state.tab = next.id;
+      state.toast = '';
+      render();
+      document.getElementById('scroll-area').scrollTop = 0;
+      updateScrollbar();
+    }
+    return;
+  }
+  if (e.key === 'F5') {
+    e.preventDefault();
+    if (state.tab === 'updates') setToast(`Update status refreshed. You are running v${state.version}.`);
+    else setToast('Refreshed.');
+    render();
+  }
 });
 
 render();

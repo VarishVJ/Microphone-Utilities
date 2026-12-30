@@ -21,6 +21,11 @@
     <SummaryInformation Description="Microphone Utilities installer (per-user)"
                         Manufacturer="VarishVJ" />
 
+    <Icon Id="AppIcon.ico" SourceFile="$(var.AppIconFile)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+    <Property Id="ARPCOMMENTS" Value="Voice isolation, automatic leveling, and stereo presence for your microphone." />
+    <Property Id="ARPHELPLINK" Value="https://github.com/VarishVJ/Microphone-Utilities/blob/main/README.md" />
+
     <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
@@ -35,8 +40,17 @@
                       Name="InstallDir"
                       Type="raw" />
     </Property>
-    <!-- Optional Desktop shortcut checkbox; 0 by default, can be set to 1 on the msiexec command line. -->
+    <!-- Optional Desktop shortcut checkbox; 0 by default, can be set to 1 on the msiexec command line.
+         The registry search reads the saved DWORD choice (raw returns "#1") so an existing
+         Desktop shortcut choice survives MSI upgrades and repairs. -->
     <Property Id="DESKTOP_SHORTCUT" Value="0" Secure="yes" />
+    <Property Id="DESKTOP_SHORTCUT_SAVED" Secure="yes">
+      <RegistrySearch Id="FindDesktopShortcut"
+                      Root="HKCU"
+                      Key="Software\Microphone Utilities\Installer"
+                      Name="DesktopShortcut"
+                      Type="raw" />
+    </Property>
     <Property Id="ARPNOMODIFY" Value="1" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/VarishVJ/Microphone-Utilities" />
 
@@ -82,6 +96,11 @@
         <File Id="License" Source="$(var.LicenseFile)" />
         <RegistryValue Root="HKCU" Key="Software\Microphone Utilities\Installer" Name="LicenseFile" Type="integer" Value="1" KeyPath="yes" />
       </Component>
+      <!-- Third-party credits and license notices travel with the installed app. -->
+      <Component Id="ThirdPartyFile" Guid="0c9c8f2b-5d5e-4f5f-9a3e-7a1b2c3d4e5f">
+        <File Id="ThirdPartyNotices" Source="$(var.ThirdPartyFile)" Name="THIRD_PARTY.md" />
+        <RegistryValue Root="HKCU" Key="Software\Microphone Utilities\Installer" Name="ThirdPartyFile" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
       <!-- Installation marker so the app recognizes MSI-installed copies.
            Also remove legacy setup-only files and registration on install so a
            legacy setup copy cannot leave duplicate uninstall entries behind. -->
@@ -107,7 +126,7 @@
     </Component>
 
     <!-- Optional Desktop shortcut, installed only when DESKTOP_SHORTCUT=1. -->
-    <Component Id="DesktopShortcut" Directory="DesktopFolder" Guid="aff7fab3-afdd-4beb-864b-510eff596f43" Condition="DESKTOP_SHORTCUT = 1">
+    <Component Id="DesktopShortcut" Directory="DesktopFolder" Guid="aff7fab3-afdd-4beb-864b-510eff596f43" Condition="DESKTOP_SHORTCUT = 1 OR DESKTOP_SHORTCUT_SAVED = &quot;1&quot; OR DESKTOP_SHORTCUT_SAVED = &quot;#1&quot;">
       <Shortcut Id="DesktopShortcutLnk"
                 Name="Microphone Utilities"
                 Description="Microphone Utilities"

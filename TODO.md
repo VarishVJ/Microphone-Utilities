@@ -2,6 +2,19 @@
 
 Tracking board for **Microphone Utilities**. See [README.md](README.md) for usage and [AGENTS.md](AGENTS.md) for agent notes, architecture, invariants, and verification recipes.
 
+## v1.1.2 credits, installer polish, and web preview release (complete)
+
+v1.1.2 adds full third-party credits and license notices to the README and installed files, polishes the setup EXE and MSI installers, and brings the browser UI preview up to date with the native app.
+
+- [x] **README Credits and third-party licenses:** added a Credits section covering the author, Rust/Cargo, Python scripts, direct Rust crates with authors and licenses, bundled egui default fonts with their notices, WiX Toolset v7 (exact MS-RL copyright line), .NET SDK, Visual Studio/Windows SDK, MinGW-w64/WinLibs, Windows PowerShell/Forms, Windows Installer/curl/reg/wscript, GitHub Actions, models/fixtures, and referenced VB-CABLE/Voicemod links. Added `scripts/generate_credits.py` and generated `docs/THIRD_PARTY.md` with all 432 crates (version, license, authors or license copyright lines, repository, used-for), 15 crate/font license notice texts, and the full WiX Toolset MS-RL license text.
+- [x] **Notices ship with the app:** MSI installs `THIRD_PARTY.md`; setup EXE bundle/extraction installs it; tray and lean ZIPs include it with an inner `SHA256SUMS.txt`; test-installer and release smoke tests check it.
+- [x] **Setup EXE polish:** new Setup complete window with summary and "Launch Microphone Utilities now" checkbox; app logo in wizard/finish headers; right-aligned per-user badge; flat button hover/pressed colors; inline folder validation (errors under the path box, cleared on edit); upgrade note for existing setup installs; finish-dialog parser and tests.
+- [x] **MSI polish and fixes:** Installed apps icon (`ARPPRODUCTICON`) plus comments and help link; Desktop shortcut choice preserved across MSI upgrades/repairs via a raw HKCU registry search (`DESKTOP_SHORTCUT_SAVED`); `scripts/test-installer.ps1` checks icon table, ARP metadata, `THIRD_PARTY.md`, and shortcut preference persistence.
+- [x] **Updater fix:** the MSI helper trims a trailing backslash from `INSTALLFOLDER` before calling `msiexec` while keeping drive roots valid (`D:\\`); test asserts the generated script.
+- [x] **Browser UI preview:** App icon color card and live tinted SVG title-bar icon; simulated update status flow (checking, staged, "Install update now", Installing, done) with aligned timing descriptions; listening-test error banner preview; working Ctrl+1..6 and F5 shortcuts; About credits and v1.1.2; new query params (`icon`, `testerror`, `update`).
+- [x] **Native About card:** credits line added with English, Spanish, and German translations.
+- [x] **Docs and release:** version 1.1.2 across Cargo, lockfile, WiX project, README, docs, issue template, and web preview; updated release notes, known limitations, release checklist, and ideas; Linux tests pass (117 main + 11 setup-stub); Windows cross-target check passes; the release workflow publishes the 4 packaged assets, 4 `.sha256` files, `SHA256SUMS.txt`, 3 winget manifests, and 1 Scoop manifest (13 assets).
+
 ## v1.1.1 fix release (complete)
 
 v1.1.1 fixes the native Windows app border/close overlay, listening-test errors, update timing/install flow with MSI updates, Installed apps version, app icon color, and README structure.
@@ -75,7 +88,7 @@ your desktop — see [docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md)).
 
 ## Remaining product / feature TODO
 
-Nothing open. Every action item on this board is complete as of v1.1.1. Unscheduled ideas are kept separately in [docs/IDEAS.md](docs/IDEAS.md), not on the TODO board.
+Nothing open. Every action item on this board is complete as of v1.1.2. Unscheduled ideas are kept separately in [docs/IDEAS.md](docs/IDEAS.md), not on the TODO board.
 
 ### Core audio quality
 - [x] **Neural speaker isolation (`--ml`):** self-contained quantized int8 MLP runtime (`src/ml.rs`, `MUML1` format with CRC-32) with embedded `assets/models/speaker_mask.muml` (30 → 18 → 25, 1,200 bytes), `--ml`/`--no-ml`, `--ml-strength`, `--ml-model <path>`, feature gate `neural-isolation`, and automatic DSP fallback on any model error. Trained by `scripts/train_ai_models.py` (stdlib only). This replaces ONNX/`ort` (unavailable in the offline build environment) — documented honestly.

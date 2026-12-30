@@ -31,7 +31,8 @@ if (-not [string]::IsNullOrWhiteSpace($Msi)) {
 $RepoRoot = (Resolve-Path $RepoRoot).Path
 $readme = Join-Path $RepoRoot "README.md"
 $license = Join-Path $RepoRoot "LICENSE"
-foreach ($p in @($readme, $license)) {
+$thirdParty = Join-Path $RepoRoot "docs\THIRD_PARTY.md"
+foreach ($p in @($readme, $license, $thirdParty)) {
     if (-not (Test-Path $p)) { throw "Missing required file: $p" }
 }
 
@@ -52,7 +53,7 @@ function Write-TextFile([string]$Path, [string[]]$Lines) {
 }
 
 function Write-InnerSums([string]$StageDir) {
-    $lines = foreach ($name in @("microphone-utilities.exe", "README.md", "LICENSE")) {
+    $lines = foreach ($name in @("microphone-utilities.exe", "README.md", "LICENSE", "THIRD_PARTY.md")) {
         $hash = Get-Sha256Lower (Join-Path $StageDir $name)
         "$hash  $name"
     }
@@ -64,6 +65,7 @@ Copy-Item $LeanExe (Join-Path $leanStage "microphone-utilities.exe")
 foreach ($stage in @($trayStage, $leanStage)) {
     Copy-Item $readme (Join-Path $stage "README.md")
     Copy-Item $license (Join-Path $stage "LICENSE")
+    Copy-Item $thirdParty (Join-Path $stage "THIRD_PARTY.md")
     Write-InnerSums $stage
 }
 
@@ -96,7 +98,8 @@ public static class MuSetupCrc32 {
 $entries = @(
     @{ Name = "microphone-utilities.exe"; Bytes = [System.IO.File]::ReadAllBytes($TrayExe) },
     @{ Name = "README.md"; Bytes = [System.IO.File]::ReadAllBytes($readme) },
-    @{ Name = "LICENSE"; Bytes = [System.IO.File]::ReadAllBytes($license) }
+    @{ Name = "LICENSE"; Bytes = [System.IO.File]::ReadAllBytes($license) },
+    @{ Name = "THIRD_PARTY.md"; Bytes = [System.IO.File]::ReadAllBytes($thirdParty) }
 )
 $bundleStream = New-Object System.IO.MemoryStream
 $bw = $null

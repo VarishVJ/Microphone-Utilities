@@ -127,9 +127,25 @@ body {
 .titlebar-icon {
   width: 28px;
   height: 28px;
+  flex: 0 0 28px;
   border-radius: 8px;
-  box-shadow: 0 2px 6px rgba(64, 52, 192, 0.26);
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.18);
 }
+.icon-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 12px;
+}
+.settings-icon {
+  width: 44px;
+  height: 44px;
+  flex: 0 0 44px;
+  border-radius: 12px;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.16);
+}
+.notice .btn { margin-left: 8px; vertical-align: middle; }
+.notice strong { margin-right: 4px; }
 .titlebar-name {
   font-family: 'Segoe UI Variable Display', 'Segoe UI', 'Aptos', 'Helvetica Neue', Arial, sans-serif;
   font-size: 15px;

@@ -19,7 +19,6 @@ const BUNDLE_MAGIC: &[u8; 8] = b"MUPK0001";
 const FOOTER_MAGIC: &[u8; 8] = b"MUSETUP1";
 const FOOTER_LEN: usize = 24;
 const UNINSTALL_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Microphone Utilities";
-const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "Microphone Utilities";
 const INSTALL_MARKER: &str = ".mu-install";
 #[cfg(windows)]
@@ -545,6 +544,7 @@ fn wizard_script(
     desktop: bool,
     start_menu: bool,
     setup_icon_path: &Path,
+    upgrading: bool,
 ) -> String {
     let script = r#"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName System.Windows.Forms
@@ -552,6 +552,7 @@ Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 $default_install = __DEFAULT_DIR__
 $setupIconPath = __SETUP_ICON__
+$setupIcon = $null
 $script:result = $null
 $bodyColor = [System.Drawing.Color]::FromArgb(245, 246, 250)
 $cardColor = [System.Drawing.Color]::White
@@ -559,6 +560,7 @@ $inkColor = [System.Drawing.Color]::FromArgb(17, 24, 39)
 $mutedColor = [System.Drawing.Color]::FromArgb(91, 100, 117)
 $accentColor = [System.Drawing.Color]::FromArgb(79, 70, 229)
 $borderColor = [System.Drawing.Color]::FromArgb(211, 217, 230)
+$errorColor = [System.Drawing.Color]::FromArgb(180, 35, 35)
 
 function Initialize-FlatButton($button, [bool]$primary) {
   $button.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
@@ -568,11 +570,15 @@ function Initialize-FlatButton($button, [bool]$primary) {
     $button.BackColor = $accentColor
     $button.ForeColor = [System.Drawing.Color]::White
     $button.FlatAppearance.BorderColor = $accentColor
+    $button.FlatAppearance.MouseOverBackColor = [System.Drawing.Color]::FromArgb(67, 56, 202)
+    $button.FlatAppearance.MouseDownBackColor = [System.Drawing.Color]::FromArgb(55, 48, 163)
     $button.Font = New-Object System.Drawing.Font('Segoe UI', 10, [System.Drawing.FontStyle]::Bold)
   } else {
     $button.BackColor = [System.Drawing.Color]::White
     $button.ForeColor = $inkColor
     $button.FlatAppearance.BorderColor = $borderColor
+    $button.FlatAppearance.MouseOverBackColor = [System.Drawing.Color]::FromArgb(238, 240, 250)
+    $button.FlatAppearance.MouseDownBackColor = [System.Drawing.Color]::FromArgb(226, 231, 245)
     $button.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
   }
 }
@@ -649,8 +655,18 @@ $header.Size = New-Object System.Drawing.Size(684, 96)
 $header.BackColor = [System.Drawing.Color]::FromArgb(20, 24, 40)
 $form.Controls.Add($header)
 
+$logoBox = New-Object System.Windows.Forms.PictureBox
+$logoBox.Location = New-Object System.Drawing.Point(24, 24)
+$logoBox.Size = New-Object System.Drawing.Size(48, 48)
+$logoBox.SizeMode = [System.Windows.Forms.PictureBoxSizeMode]::Zoom
+$logoBox.BackColor = [System.Drawing.Color]::Transparent
+try {
+  if ($setupIcon) { $logoBox.Image = $setupIcon.ToBitmap() }
+} catch {}
+$header.Controls.Add($logoBox)
+
 $accentBar = New-Object System.Windows.Forms.Panel
-$accentBar.Location = New-Object System.Drawing.Point(28, 24)
+$accentBar.Location = New-Object System.Drawing.Point(84, 24)
 $accentBar.Size = New-Object System.Drawing.Size(5, 48)
 $accentBar.BackColor = [System.Drawing.Color]::FromArgb(129, 140, 248)
 $header.Controls.Add($accentBar)
@@ -659,7 +675,7 @@ $title = New-Object System.Windows.Forms.Label
 $title.Text = 'Microphone Utilities'
 $title.Font = New-Object System.Drawing.Font('Segoe UI', 19, [System.Drawing.FontStyle]::Bold)
 $title.ForeColor = [System.Drawing.Color]::White
-$title.Location = New-Object System.Drawing.Point(46, 18)
+$title.Location = New-Object System.Drawing.Point(98, 18)
 $title.AutoSize = $true
 $header.Controls.Add($title)
 
@@ -667,7 +683,7 @@ $subtitle = New-Object System.Windows.Forms.Label
 $subtitle.Text = 'Setup  |  Version __VERSION__'
 $subtitle.Font = New-Object System.Drawing.Font('Segoe UI', 10)
 $subtitle.ForeColor = [System.Drawing.Color]::FromArgb(166, 176, 204)
-$subtitle.Location = New-Object System.Drawing.Point(48, 55)
+$subtitle.Location = New-Object System.Drawing.Point(100, 55)
 $subtitle.AutoSize = $true
 $header.Controls.Add($subtitle)
 
@@ -675,8 +691,9 @@ $badge = New-Object System.Windows.Forms.Label
 $badge.Text = 'Per-user install  -  no admin needed'
 $badge.Font = New-Object System.Drawing.Font('Segoe UI', 9)
 $badge.ForeColor = [System.Drawing.Color]::FromArgb(166, 176, 204)
-$badge.Location = New-Object System.Drawing.Point(430, 38)
-$badge.AutoSize = $true
+$badge.Location = New-Object System.Drawing.Point(430, 40)
+$badge.Size = New-Object System.Drawing.Size(228, 22)
+$badge.TextAlign = [System.Drawing.ContentAlignment]::MiddleRight
 $header.Controls.Add($badge)
 
 $installCard = New-Object System.Windows.Forms.Panel
@@ -694,7 +711,7 @@ $pathLabel.AutoSize = $true
 $installCard.Controls.Add($pathLabel)
 
 $desc = New-Object System.Windows.Forms.Label
-$desc.Text = 'Choose where the app files go. Browse with Explorer, or create a new folder here.'
+$desc.Text = __DESC__
 $desc.ForeColor = $mutedColor
 $desc.Location = New-Object System.Drawing.Point(20, 38)
 $desc.AutoSize = $true
@@ -711,22 +728,16 @@ $browse = New-Object System.Windows.Forms.Button
 $browse.Text = 'Browse...'
 $browse.Location = New-Object System.Drawing.Point(474, 64)
 $browse.Size = New-Object System.Drawing.Size(142, 32)
+Initialize-FlatButton $browse $false
 $browse.BackColor = $bodyColor
-$browse.ForeColor = $inkColor
-$browse.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
-$browse.FlatAppearance.BorderColor = $borderColor
-$browse.Cursor = [System.Windows.Forms.Cursors]::Hand
 $installCard.Controls.Add($browse)
 
 $newFolder = New-Object System.Windows.Forms.Button
 $newFolder.Text = 'New folder...'
 $newFolder.Location = New-Object System.Drawing.Point(474, 102)
 $newFolder.Size = New-Object System.Drawing.Size(142, 30)
+Initialize-FlatButton $newFolder $false
 $newFolder.BackColor = $bodyColor
-$newFolder.ForeColor = $inkColor
-$newFolder.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
-$newFolder.FlatAppearance.BorderColor = $borderColor
-$newFolder.Cursor = [System.Windows.Forms.Cursors]::Hand
 $installCard.Controls.Add($newFolder)
 
 $hint = New-Object System.Windows.Forms.Label
@@ -736,6 +747,14 @@ $hint.Font = New-Object System.Drawing.Font('Segoe UI', 9)
 $hint.Location = New-Object System.Drawing.Point(20, 112)
 $hint.Size = New-Object System.Drawing.Size(430, 32)
 $installCard.Controls.Add($hint)
+
+$pathError = New-Object System.Windows.Forms.Label
+$pathError.ForeColor = $errorColor
+$pathError.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+$pathError.Location = New-Object System.Drawing.Point(20, 108)
+$pathError.Size = New-Object System.Drawing.Size(430, 38)
+$pathError.Visible = $false
+$installCard.Controls.Add($pathError)
 
 $optionsCard = New-Object System.Windows.Forms.Panel
 $optionsCard.Location = New-Object System.Drawing.Point(24, 284)
@@ -889,25 +908,36 @@ $newFolder.Add_Click({
   }
 })
 
-$installBtn.Add_Click({
-  $dir = $pathBox.Text.Trim().Trim('"')
+function Clear-PathProblem {
+  $pathError.Visible = $false
+  $hint.Visible = $true
+}
+
+function Show-PathProblem([string]$message) {
+  $pathError.Text = $message
+  $pathError.Visible = $true
+  $hint.Visible = $false
+}
+
+function Test-InstallPath([string]$dir) {
+  $result = @{ error = ''; full = '' }
   if (-not $dir) {
-    [System.Windows.Forms.MessageBox]::Show('Choose an install folder.', 'Microphone Utilities Setup') | Out-Null
-    return
+    $result.error = 'Choose an install folder.'
+    return $result
   }
   if (-not [System.IO.Path]::IsPathRooted($dir)) {
-    [System.Windows.Forms.MessageBox]::Show('Enter a full folder path starting with a drive letter, such as C:\Users\You\AppData\Local\Programs\Microphone Utilities.', 'Microphone Utilities Setup') | Out-Null
-    return
+    $result.error = 'Enter a full folder path starting with a drive letter, such as C:\Users\You\AppData\Local\Programs\Microphone Utilities.'
+    return $result
   }
   try {
     $full = [System.IO.Path]::GetFullPath($dir)
   } catch {
-    [System.Windows.Forms.MessageBox]::Show('Enter a valid folder path.', 'Microphone Utilities Setup') | Out-Null
-    return
+    $result.error = 'Enter a valid folder path.'
+    return $result
   }
   if ([System.IO.File]::Exists($full)) {
-    [System.Windows.Forms.MessageBox]::Show('The selected path is a file, not a folder.', 'Microphone Utilities Setup') | Out-Null
-    return
+    $result.error = 'The selected path is a file, not a folder.'
+    return $result
   }
   if ([System.IO.Directory]::Exists($full)) {
     $marker = Join-Path $full '.mu-install'
@@ -915,18 +945,32 @@ $installBtn.Add_Click({
       $markerText = ''
       try { $markerText = ([System.IO.File]::ReadAllText($marker)).Trim() } catch {}
       if ($markerText -eq 'msi') {
-        [System.Windows.Forms.MessageBox]::Show('This folder contains a Microphone Utilities MSI installation. Uninstall it from Settings > Apps > Installed apps, or choose a different folder.', 'Microphone Utilities Setup') | Out-Null
-        return
+        $result.error = 'This folder contains a Microphone Utilities MSI installation. Uninstall it from Settings > Apps > Installed apps, or choose a different folder.'
+        return $result
       }
     } else {
       $entries = @()
       try { $entries = [System.IO.Directory]::GetFileSystemEntries($full) } catch { $entries = @('?') }
       if ($entries.Count -gt 0) {
-        [System.Windows.Forms.MessageBox]::Show('That folder is not empty and is not an existing Microphone Utilities setup installation. Choose an empty folder or the existing setup install folder.', 'Microphone Utilities Setup') | Out-Null
-        return
+        $result.error = 'That folder is not empty and is not an existing Microphone Utilities setup installation. Choose an empty folder or the existing setup install folder.'
+        return $result
       }
     }
   }
+  $result.full = $full
+  return $result
+}
+
+$pathBox.Add_TextChanged({ Clear-PathProblem })
+
+$installBtn.Add_Click({
+  $check = Test-InstallPath $pathBox.Text.Trim().Trim('"')
+  if ($check.error) {
+    Show-PathProblem $check.error
+    return
+  }
+  Clear-PathProblem
+  $full = $check.full
   $startupChoice = 'off'
   if ($startCore.Checked) { $startupChoice = 'core' }
   if ($startTray.Checked) { $startupChoice = 'tray' }
@@ -957,10 +1001,16 @@ if ($script:result.cancelled) {
 "#;
     let ps_lit = |p: &Path| format!("'{}'", ps_escape(&p.to_string_lossy()));
     let ps_bool = |b: bool| if b { "$true" } else { "$false" };
+    let desc = if upgrading {
+        "Existing installation found. Files in this folder will be updated in place."
+    } else {
+        "Choose where the app files go. Browse with Explorer, or create a new folder here."
+    };
     script
         .replace("__VERSION__", env!("CARGO_PKG_VERSION"))
         .replace("__DEFAULT_DIR__", &ps_lit(default_dir))
         .replace("__INITIAL_DIR__", &ps_lit(initial_dir))
+        .replace("__DESC__", &format!("'{}'", ps_escape(desc)))
         .replace("__START_OFF__", ps_bool(startup == StartupMode::Off))
         .replace("__START_CORE__", ps_bool(startup == StartupMode::Core))
         .replace("__START_TRAY__", ps_bool(startup == StartupMode::Tray))
@@ -1011,29 +1061,13 @@ fn parse_wizard_output(output: &str) -> Option<WizardResult> {
 }
 
 #[cfg(windows)]
-fn run_setup_wizard(
-    default_dir: &Path,
-    initial_dir: &Path,
-    startup: StartupMode,
-    desktop: bool,
-    start_menu: bool,
-) -> Result<Option<WizardResult>> {
+fn run_wizard_ps(script: &str) -> io::Result<std::process::Output> {
     use std::os::windows::process::CommandExt;
-    let setup_icon = std::env::current_exe().unwrap_or_default();
-    let script = wizard_script(
-        default_dir,
-        initial_dir,
-        startup,
-        desktop,
-        start_menu,
-        &setup_icon,
-    );
     let temp = std::env::temp_dir();
     let path = temp.join(format!("microphone-utilities-setup-{}.ps1", std::process::id()));
     let mut contents = String::from("\u{feff}");
-    contents.push_str(&script);
-    std::fs::write(&path, contents)
-        .with_context(|| format!("failed to write setup wizard script {}", path.display()))?;
+    contents.push_str(script);
+    std::fs::write(&path, contents)?;
     let run_shell = |program: &str| -> io::Result<std::process::Output> {
         let mut cmd = Command::new(program);
         cmd.args([
@@ -1052,7 +1086,29 @@ fn run_setup_wizard(
     };
     let output = run_shell("powershell").or_else(|_| run_shell("pwsh"));
     let _ = std::fs::remove_file(&path);
-    match output {
+    output
+}
+
+#[cfg(windows)]
+fn run_setup_wizard(
+    default_dir: &Path,
+    initial_dir: &Path,
+    startup: StartupMode,
+    desktop: bool,
+    start_menu: bool,
+    upgrading: bool,
+) -> Result<Option<WizardResult>> {
+    let setup_icon = std::env::current_exe().unwrap_or_default();
+    let script = wizard_script(
+        default_dir,
+        initial_dir,
+        startup,
+        desktop,
+        start_menu,
+        &setup_icon,
+        upgrading,
+    );
+    match run_wizard_ps(&script) {
         Ok(out) => {
             let text = String::from_utf8_lossy(&out.stdout);
             if let Some(result) = parse_wizard_output(&text) {
@@ -1073,6 +1129,202 @@ fn run_setup_wizard(
             Ok(None)
         }
     }
+}
+
+/// Final "Setup complete" window shown after a wizard install. Returns true
+/// when the user leaves "Launch Microphone Utilities now" ticked.
+fn finish_script(
+    version: &str,
+    install_dir: &Path,
+    start_menu: bool,
+    desktop: bool,
+    startup_label: &str,
+    setup_icon_path: &Path,
+) -> String {
+    let ps_lit = |p: &Path| format!("'{}'", ps_escape(&p.to_string_lossy()));
+    let yes_no = |b: bool| if b { "yes" } else { "no" };
+    let version = ps_escape(version);
+    let startup_lit = format!("'{}'", ps_escape(startup_label));
+    let script = r#"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+[System.Windows.Forms.Application]::EnableVisualStyles()
+$setupIconPath = __ICON__
+$setupIcon = $null
+$bodyColor = [System.Drawing.Color]::FromArgb(245, 246, 250)
+$cardColor = [System.Drawing.Color]::White
+$inkColor = [System.Drawing.Color]::FromArgb(17, 24, 39)
+$mutedColor = [System.Drawing.Color]::FromArgb(91, 100, 117)
+$accentColor = [System.Drawing.Color]::FromArgb(79, 70, 229)
+$borderColor = [System.Drawing.Color]::FromArgb(211, 217, 230)
+
+$form = New-Object System.Windows.Forms.Form
+$form.Text = 'Microphone Utilities v__VERSION__ Setup'
+try {
+  if (Test-Path -LiteralPath $setupIconPath) {
+    $setupIcon = [System.Drawing.Icon]::ExtractAssociatedIcon($setupIconPath)
+    if ($setupIcon) { $form.Icon = $setupIcon }
+  }
+} catch {}
+$form.StartPosition = 'CenterScreen'
+$form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Dpi
+$form.AutoScaleDimensions = New-Object System.Drawing.SizeF(96, 96)
+$form.ClientSize = New-Object System.Drawing.Size(532, 364)
+$form.FormBorderStyle = 'FixedDialog'
+$form.MaximizeBox = $false
+$form.MinimizeBox = $false
+$form.BackColor = $bodyColor
+$form.Font = New-Object System.Drawing.Font('Segoe UI', 10)
+
+$header = New-Object System.Windows.Forms.Panel
+$header.Location = New-Object System.Drawing.Point(0, 0)
+$header.Size = New-Object System.Drawing.Size(532, 86)
+$header.BackColor = [System.Drawing.Color]::FromArgb(20, 24, 40)
+$form.Controls.Add($header)
+
+$logoBox = New-Object System.Windows.Forms.PictureBox
+$logoBox.Location = New-Object System.Drawing.Point(24, 22)
+$logoBox.Size = New-Object System.Drawing.Size(44, 44)
+$logoBox.SizeMode = [System.Windows.Forms.PictureBoxSizeMode]::Zoom
+$logoBox.BackColor = [System.Drawing.Color]::Transparent
+try {
+  if ($setupIcon) { $logoBox.Image = $setupIcon.ToBitmap() }
+} catch {}
+$header.Controls.Add($logoBox)
+
+$accentBar = New-Object System.Windows.Forms.Panel
+$accentBar.Location = New-Object System.Drawing.Point(80, 21)
+$accentBar.Size = New-Object System.Drawing.Size(5, 44)
+$accentBar.BackColor = [System.Drawing.Color]::FromArgb(129, 140, 248)
+$header.Controls.Add($accentBar)
+
+$title = New-Object System.Windows.Forms.Label
+$title.Text = 'Setup complete'
+$title.Font = New-Object System.Drawing.Font('Segoe UI', 17, [System.Drawing.FontStyle]::Bold)
+$title.ForeColor = [System.Drawing.Color]::White
+$title.Location = New-Object System.Drawing.Point(94, 16)
+$title.AutoSize = $true
+$header.Controls.Add($title)
+
+$subtitle = New-Object System.Windows.Forms.Label
+$subtitle.Text = 'Microphone Utilities v__VERSION__ is installed.'
+$subtitle.Font = New-Object System.Drawing.Font('Segoe UI', 10)
+$subtitle.ForeColor = [System.Drawing.Color]::FromArgb(166, 176, 204)
+$subtitle.Location = New-Object System.Drawing.Point(96, 48)
+$subtitle.AutoSize = $true
+$header.Controls.Add($subtitle)
+
+$infoCard = New-Object System.Windows.Forms.Panel
+$infoCard.Location = New-Object System.Drawing.Point(24, 104)
+$infoCard.Size = New-Object System.Drawing.Size(484, 148)
+$infoCard.BackColor = $cardColor
+$form.Controls.Add($infoCard)
+
+$pathLabel = New-Object System.Windows.Forms.Label
+$pathLabel.Text = 'Installed to'
+$pathLabel.Font = New-Object System.Drawing.Font('Segoe UI', 9, [System.Drawing.FontStyle]::Bold)
+$pathLabel.ForeColor = $mutedColor
+$pathLabel.Location = New-Object System.Drawing.Point(18, 14)
+$pathLabel.AutoSize = $true
+$infoCard.Controls.Add($pathLabel)
+
+$pathValue = New-Object System.Windows.Forms.Label
+$pathValue.Text = __DIR__
+$pathValue.ForeColor = $inkColor
+$pathValue.Location = New-Object System.Drawing.Point(18, 34)
+$pathValue.Size = New-Object System.Drawing.Size(448, 34)
+$pathValue.AutoEllipsis = $true
+$infoCard.Controls.Add($pathValue)
+
+$tip = New-Object System.Windows.Forms.ToolTip
+$tip.SetToolTip($pathValue, __DIR__)
+
+$summary = New-Object System.Windows.Forms.Label
+$summary.Text = 'Start Menu shortcut: __STARTMENU__    Desktop shortcut: __DESKTOP__' + [Environment]::NewLine + 'Start with Windows: ' + __STARTUP__
+$summary.ForeColor = $mutedColor
+$summary.Location = New-Object System.Drawing.Point(18, 76)
+$summary.Size = New-Object System.Drawing.Size(448, 54)
+$infoCard.Controls.Add($summary)
+
+$launch = New-Object System.Windows.Forms.CheckBox
+$launch.Text = 'Launch Microphone Utilities now'
+$launch.Location = New-Object System.Drawing.Point(26, 266)
+$launch.AutoSize = $true
+$launch.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$launch.ForeColor = $inkColor
+$launch.Checked = $true
+$form.Controls.Add($launch)
+
+$note = New-Object System.Windows.Forms.Label
+$note.Text = 'Your voice profile and settings are kept separately when you uninstall.'
+$note.ForeColor = $mutedColor
+$note.Font = New-Object System.Drawing.Font('Segoe UI', 8.75)
+$note.Location = New-Object System.Drawing.Point(26, 294)
+$note.AutoSize = $true
+$form.Controls.Add($note)
+
+$finishBtn = New-Object System.Windows.Forms.Button
+$finishBtn.Text = 'Finish'
+$finishBtn.Location = New-Object System.Drawing.Point(392, 308)
+$finishBtn.Size = New-Object System.Drawing.Size(116, 38)
+$finishBtn.BackColor = $accentColor
+$finishBtn.ForeColor = [System.Drawing.Color]::White
+$finishBtn.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$finishBtn.FlatAppearance.BorderSize = 1
+$finishBtn.FlatAppearance.BorderColor = $accentColor
+$finishBtn.FlatAppearance.MouseOverBackColor = [System.Drawing.Color]::FromArgb(67, 56, 202)
+$finishBtn.FlatAppearance.MouseDownBackColor = [System.Drawing.Color]::FromArgb(55, 48, 163)
+$finishBtn.Font = New-Object System.Drawing.Font('Segoe UI', 10, [System.Drawing.FontStyle]::Bold)
+$finishBtn.Cursor = [System.Windows.Forms.Cursors]::Hand
+$finishBtn.DialogResult = [System.Windows.Forms.DialogResult]::OK
+$form.Controls.Add($finishBtn)
+$form.AcceptButton = $finishBtn
+
+$form.Add_Shown({ $form.Activate(); $finishBtn.Focus() })
+$res = $form.ShowDialog()
+if ($res -eq [System.Windows.Forms.DialogResult]::OK -and $launch.Checked) {
+  Write-Output 'LAUNCH=1'
+} else {
+  Write-Output 'LAUNCH=0'
+}
+"#;
+    script
+        .replace("__VERSION__", &version)
+        .replace("__DIR__", &ps_lit(install_dir))
+        .replace("__STARTMENU__", yes_no(start_menu))
+        .replace("__DESKTOP__", yes_no(desktop))
+        .replace("__STARTUP__", &startup_lit)
+        .replace("__ICON__", &ps_lit(setup_icon_path))
+}
+
+fn parse_finish_launch(output: &str) -> Option<bool> {
+    for line in output.lines() {
+        if let Some(value) = line.trim().strip_prefix("LAUNCH=") {
+            return Some(value.trim() == "1");
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn run_finish_dialog(
+    version: &str,
+    install_dir: &Path,
+    start_menu: bool,
+    desktop: bool,
+    startup_label: &str,
+) -> Option<bool> {
+    let setup_icon = std::env::current_exe().unwrap_or_default();
+    let script = finish_script(
+        version,
+        install_dir,
+        start_menu,
+        desktop,
+        startup_label,
+        &setup_icon,
+    );
+    let out = run_wizard_ps(&script).ok()?;
+    parse_finish_launch(&String::from_utf8_lossy(&out.stdout))
 }
 
 /// Batch launcher for uninstall. It deliberately does not expand command-line
@@ -1242,12 +1494,14 @@ fn install(opts: &Options, entries: Vec<PayloadEntry>) -> Result<()> {
             .clone()
             .or_else(|| previous_dir.clone())
             .unwrap_or_else(|| default_dir.clone());
+        let upgrading = initial_dir.join(INSTALL_MARKER).is_file();
         wizard = run_setup_wizard(
             &default_dir,
             &initial_dir,
             opts.startup.unwrap_or(StartupMode::Off),
             opts.desktop.unwrap_or(false),
             opts.start_menu.unwrap_or(true),
+            upgrading,
         )?;
         if wizard.as_ref().map(|w| w.cancelled).unwrap_or(false) {
             println!("Installation cancelled.");
@@ -1351,7 +1605,7 @@ fn install(opts: &Options, entries: Vec<PayloadEntry>) -> Result<()> {
     let exe_path = install_dir.join("microphone-utilities.exe");
     write_install_file(&exe_path, &exe_bytes)?;
     let mut installed_docs = Vec::new();
-    for doc in ["README.md", "LICENSE"] {
+    for doc in ["README.md", "LICENSE", "THIRD_PARTY.md"] {
         if let Some(data) = files.remove(doc) {
             write_install_file(&install_dir.join(doc), &data)?;
             installed_docs.push(doc);
@@ -1394,6 +1648,9 @@ fn install(opts: &Options, entries: Vec<PayloadEntry>) -> Result<()> {
                 .map(|m| m.len())
                 .unwrap_or(0)
             + std::fs::metadata(install_dir.join("LICENSE"))
+                .map(|m| m.len())
+                .unwrap_or(0)
+            + std::fs::metadata(install_dir.join("THIRD_PARTY.md"))
                 .map(|m| m.len())
                 .unwrap_or(0)
             + std::fs::metadata(&uninstall_path).map(|m| m.len()).unwrap_or(0)
@@ -1487,25 +1744,42 @@ fn install(opts: &Options, entries: Vec<PayloadEntry>) -> Result<()> {
 
     #[cfg(windows)]
     if wizard.is_some() && !opts.silent {
-        let launch_line = match (start_menu, desktop) {
-            (true, true) => "Launch it from the Start Menu or Desktop shortcut to open the app window.".to_string(),
-            (true, false) => "Launch it from the Start Menu shortcut to open the app window.".to_string(),
-            (false, true) => "Launch it from the Desktop shortcut to open the app window.".to_string(),
-            (false, false) => format!("Launch it by running:\n{}", exe_path.display()),
-        };
-        show_message(
-            "Microphone Utilities Setup",
-            &format!(
-                "Microphone Utilities v{} was installed to:\n{}\n\n{}\n\nStart Menu shortcut: {}\nDesktop shortcut: {}\nStart with Windows: {}",
-                version,
-                install_dir.display(),
-                launch_line,
-                if start_menu { "yes" } else { "no" },
-                if desktop { "yes" } else { "no" },
-                startup_summary
-            ),
-            false,
+        let launch = run_finish_dialog(
+            version,
+            &install_dir,
+            start_menu,
+            desktop,
+            &startup_summary,
         );
+        match launch {
+            Some(true) => {
+                let _ = Command::new(&exe_path)
+                    .current_dir(&install_dir)
+                    .spawn();
+            }
+            Some(false) => {}
+            None => {
+                let launch_line = match (start_menu, desktop) {
+                    (true, true) => "Launch it from the Start Menu or Desktop shortcut to open the app window.".to_string(),
+                    (true, false) => "Launch it from the Start Menu shortcut to open the app window.".to_string(),
+                    (false, true) => "Launch it from the Desktop shortcut to open the app window.".to_string(),
+                    (false, false) => format!("Launch it by running:\n{}", exe_path.display()),
+                };
+                show_message(
+                    "Microphone Utilities Setup",
+                    &format!(
+                        "Microphone Utilities v{} was installed to:\n{}\n\n{}\n\nStart Menu shortcut: {}\nDesktop shortcut: {}\nStart with Windows: {}",
+                        version,
+                        install_dir.display(),
+                        launch_line,
+                        if start_menu { "yes" } else { "no" },
+                        if desktop { "yes" } else { "no" },
+                        startup_summary
+                    ),
+                    false,
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -1727,6 +2001,7 @@ mod tests {
             false,
             true,
             Path::new(r"C:\Program Files\Microphone Utilities\mu-setup.exe"),
+            false,
         );
         assert!(script.contains("FolderBrowserDialog"));
         assert!(script.contains("ShowNewFolderButton = $true"));
@@ -1746,6 +2021,13 @@ mod tests {
         assert!(script.contains("IsPathRooted"));
         assert!(script.contains("markerText -eq 'msi'"));
         assert!(script.contains("$dlg.ShowDialog($form)"));
+        assert!(script.contains("FlatAppearance.MouseOverBackColor"));
+        assert!(script.contains("FlatAppearance.MouseDownBackColor"));
+        assert!(script.contains("$logoBox.Image = $setupIcon.ToBitmap()"));
+        assert!(script.contains("Test-InstallPath"));
+        assert!(script.contains("$pathBox.Add_TextChanged({ Clear-PathProblem })"));
+        assert!(script.contains("Show-PathProblem"));
+        assert!(script.contains("Choose where the app files go."));
         assert!(script.contains(&format!("Version {}", env!("CARGO_PKG_VERSION"))));
         assert!(!script.contains("__VERSION__"));
         assert!(!script.contains("__DEFAULT_DIR__"));
@@ -1851,5 +2133,52 @@ mod tests {
         assert_eq!(date.len(), 8);
         assert!(date.chars().all(|c| c.is_ascii_digit()));
         assert!(date.starts_with("20"));
+    }
+
+    #[test]
+    fn wizard_upgrade_mode_changes_description() {
+        let script = wizard_script(
+            Path::new(r"C:\Default"),
+            Path::new(r"C:\Existing"),
+            StartupMode::Off,
+            false,
+            true,
+            Path::new(r"C:\Setup.exe"),
+            true,
+        );
+        assert!(script.contains("Existing installation found. Files in this folder will be updated in place."));
+        assert!(!script.contains("Choose where the app files go."));
+        assert!(script.contains("$startOff.Checked = $true"));
+    }
+
+    #[test]
+    fn finish_dialog_shows_summary_and_launch_option() {
+        let script = finish_script(
+            "1.2.3",
+            Path::new(r"C:\Users\O'Brien\Microphone Utilities"),
+            true,
+            false,
+            "enabled (core only (no tray icon))",
+            Path::new(r"C:\Setup.exe"),
+        );
+        assert!(script.contains("Setup complete"));
+        assert!(script.contains("Microphone Utilities v1.2.3 is installed."));
+        assert!(script.contains(r"C:\Users\O''Brien\Microphone Utilities"));
+        assert!(script.contains("Start Menu shortcut: yes"));
+        assert!(script.contains("Desktop shortcut: no"));
+        assert!(script.contains("Launch Microphone Utilities now"));
+        assert!(script.contains("$launch.Checked = $true"));
+        assert!(script.contains("LAUNCH=1"));
+        assert!(script.contains("LAUNCH=0"));
+        assert!(!script.contains("__VERSION__"));
+        assert!(!script.contains("__DIR__"));
+        assert!(!script.contains("__ICON__"));
+        assert!(!script.contains("__STARTUP__"));
+        assert!(!script.contains("__DESKTOP__"));
+        assert!(!script.contains("__STARTMENU__"));
+
+        assert_eq!(parse_finish_launch("noise\r\nLAUNCH=1\r\n"), Some(true));
+        assert_eq!(parse_finish_launch("LAUNCH=0\r\n"), Some(false));
+        assert_eq!(parse_finish_launch("nothing"), None);
     }
 }

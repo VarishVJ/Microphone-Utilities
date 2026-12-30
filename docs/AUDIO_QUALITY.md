@@ -1,7 +1,7 @@
-# Audio quality evidence (v1.1.1)
+# Audio quality evidence (v1.1.2)
 
 This document records the measurable audio-quality and performance evidence that
-ships with v1.1.1 (the DSP pipeline is unchanged from the v1.0.3 measurements below). All numbers below were produced in the Linux build environment
+ships with v1.1.2 (the DSP pipeline is unchanged from the v1.0.3 measurements below). All numbers below were produced in the Linux build environment
 with the commands shown, so they can be reproduced.
 
 ## Reproduce

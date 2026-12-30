@@ -31,7 +31,7 @@ Launch the **native Rust desktop app** (a normal window with a custom titlebar, 
 - **Authenticated localhost IPC** — `send` commands are gated by a per-run random token stored beside the profile (`ipc.token`); override with `--token` or `MU_IPC_TOKEN`.
 - **Background friendly** — `--daemon` detaches cleanly (`CreateProcessW` with an explicit handle list, so shells/pipes don't hang), `--log-file <PATH>` captures daemon stdout/stderr with 5 MB rotation to `<path>.old`, and `--install-autostart` / `--uninstall-autostart` manage a per-user HKCU Run entry with no admin rights. Logon can start **core only** (`--daemon --autostarted`, no window, no tray) or **core with tray icon** (`--autostart-tray`; the hidden tray helper starts the core); both use a generated hidden VBScript wrapper (`autostart-hidden.vbs`, run via `wscript.exe //B //Nologo`) so logon has no console flash. Uninstall removes both the registry value and wrapper script. If the executable moves while auto-start is installed, the next live run self-heals a missing/stale wrapper and registry pointer for the current executable (without creating an entry if you never opted in). A single-instance guard prevents two live processors from competing for the mic, and profile-editing commands refuse to overwrite a running instance's profile.
 - **Offline WAV processing** — `process in.wav out.wav` runs the exact same DSP pipeline without audio hardware, zero-pads the final partial frame, flushes the resampler tail on both resampling passes, and preserves the exact input length. Batch mode accepts a directory of top-level `.wav` files and an output directory, prints per-file progress, continues past individual failures, and never overwrites existing output files (`name.processed.wav`, `name.processed.2.wav`, ...).
-- **Windows setup & portable builds** — the release ships a self-extracting setup EXE with a redesigned Windows graphical wizard: dark header with version badge, card sections for the install folder (Explorer `Browse...` or same-window `New folder...`), shortcuts, and three **Start with Windows** choices (Off, Core only, Core with tray icon), flat buttons, and Install/Cancel. Silent/scripted flags still work, including `/STARTUP=off|core|tray`, `/AUTOSTART` (core only, no tray), `/AUTOSTART_TRAY`, and `/NOAUTOSTART`. Start Menu/Desktop shortcuts open the native app window directly, a Windows-native Apps & Features uninstaller, and embedded `README.md`/`LICENSE` are included, plus portable tray and lean zip builds with SHA-256 checksums.
+- **Windows setup & portable builds** — the release ships a self-extracting setup EXE with a polished Windows graphical wizard: dark header with the app logo and version badge, card sections for the install folder (`Browse...` folder picker or same-window `New folder...`), shortcuts, and three **Start with Windows** choices (Off, Core only, Core with tray icon), inline folder validation, flat buttons with hover colors, and Install/Cancel. A **Setup complete** window shows a summary and can launch the app when you click **Finish**. Silent/scripted flags still work, including `/STARTUP=off|core|tray`, `/AUTOSTART` (core only, no tray), `/AUTOSTART_TRAY`, and `/NOAUTOSTART`. Start Menu/Desktop shortcuts open the native app window directly, a Windows-native Apps & Features uninstaller, and embedded `README.md`/`LICENSE`/`THIRD_PARTY.md` are included, plus portable tray and lean zip builds with SHA-256 checksums.
 - **Native Rust desktop app** — on Windows, launching the installed EXE (or a shortcut) with no arguments opens a complete native app window built with Rust (egui/eframe, Windows GUI subsystem, no terminal) with a **custom borderless titlebar** (drag, double-click maximize/restore, custom minimize/maximize/close buttons), **Segoe UI typography**, and **System / Light / Dark / Monochrome / Custom** themes with accent presets, custom colors, and a screen eyedropper that sync with Windows. The app icon follows the accent color, or its own color setting, in the in-app logo, window/taskbar icon, system tray, and Start menu shortcut. The listening test shows an error banner when its audio stream cannot start. Tabs: Home (Start/Stop the background processor, live telemetry, meters, AI status chips, controls, device pickers, sound settings, voice enrollment), Calibration (live probability/level meters, pitch vs profile range, ME / NOT ME labeling, named profiles), Features, Updates, Recommendations, and Settings (theme, accent presets + **Windows accent**, audio-intelligence toggles, language, minimize/close-to-tray, Start with Windows mode, About with shortcuts). Closing or minimizing with the tray option enabled exits the app window to free UI memory, leaves the lightweight tray helper and running core processor active, and can be disabled in Settings. The same window opens with `microphone-utilities ui` and from the tray menu; the local browser Feature Manager remains available via `features manage`.
 - **Automatic updates** — checks GitHub Releases automatically (at startup and every 24 hours) and offers a **Check for updates** button in the native UI, the browser Feature Manager, and the tray menu. Choose when updates install: **immediately**, **in the background**, **when the app is closed**, or **on the next launch**. Downloads use `curl.exe`, are verified against the release's `SHA256SUMS.txt`, staged beside your profile, and swapped in by a small hidden PowerShell helper that waits for the app to exit (and optionally restarts it). Disable automatic checks or change the timing in the UI, `settings.toml`, or with `microphone-utilities update ...`.
 - **Run as app, background, or tray** — no arguments on Windows opens the native app; command-line arguments keep console behavior. `--mode background` runs without a UI (smallest footprint) and `--mode tray` adds a system-tray menu (requires `--features tray`).
@@ -96,7 +96,7 @@ When the `auto-update` feature is installed (Windows), the app checks the latest
 | `on-exit` | Install when the app is closed; it does not reopen automatically. |
 | `next-launch` (default) | Keep the update staged and apply it the next time the app starts. |
 
-Installed copies (MSI or setup EXE, detected by the `.mu-install` marker beside the executable) update with the release **MSI**. After the app exits, a hidden PowerShell helper waits for every Microphone Utilities process to stop, verifies the MSI checksum again, and runs `msiexec /i <update>.msi /passive /norestart INSTALLFOLDER=<install folder>`. The passive Windows Installer progress popup shows while it installs, the installed app files and the **Installed apps** version in Windows Settings are updated, and the app restarts when the timing asks for it. Portable copies (tray or lean ZIP) keep the lightweight update: the updater downloads the matching Windows x64 ZIP and `SHA256SUMS.txt` with `curl.exe`, verifies the SHA-256 hash, extracts `microphone-utilities.exe`, stages it under `updates/` beside `profile.toml` (`pending.json`), and a hidden PowerShell helper copies the new executable over the old one after the app exits.
+Installed copies (MSI or setup EXE, detected by the `.mu-install` marker beside the executable) update with the release **MSI**. After the app exits, a hidden PowerShell helper waits for every Microphone Utilities process to stop, verifies the MSI checksum again, trims a trailing backslash from the install folder (a drive root such as `D:\` keeps one so the quote stays intact), and runs `msiexec /i <update>.msi /passive /norestart INSTALLFOLDER=<install folder>`. The MSI upgrade keeps an existing Desktop shortcut choice and the Installed apps version is updated. The passive Windows Installer progress popup shows while it installs, the installed app files and the **Installed apps** version in Windows Settings are updated, and the app restarts when the timing asks for it. Portable copies (tray or lean ZIP) keep the lightweight update: the updater downloads the matching Windows x64 ZIP and `SHA256SUMS.txt` with `curl.exe`, verifies the SHA-256 hash, extracts `microphone-utilities.exe`, stages it under `updates/` beside `profile.toml` (`pending.json`), and a hidden PowerShell helper copies the new executable over the old one after the app exits.
 
 The **Updates** page also has an **Install update now** button for a staged update, and the GUI installs staged updates for `immediate`, `background`, and `on-exit` timing when its window closes normally (not when it only hides to the tray). Before installing, the GUI stops the live processor (requires the `ipc-control` feature); if the processor is still running, an error banner asks you to stop it first. A restart is scheduled at most once per process. Startup applies any staged newer version before audio or IPC starts. Set `MU_UPDATE_REPO=owner/repo` to point checks at a fork. Updates require Windows with `curl.exe`, PowerShell, and `msiexec.exe` available (included with supported Windows versions).
 
@@ -133,9 +133,9 @@ microphone-utilities --mode tray --output "CABLE Input"
 
 #### Install from the Windows MSI (recommended)
 
-Download `microphone-utilities-v1.1.1-windows-x64.msi` from [GitHub Releases](https://github.com/VarishVJ/Microphone-Utilities/releases) and double-click it. The MSI is **per-user**: it installs to `%LOCALAPPDATA%\Programs\Microphone Utilities` by default and needs no administrator rights. That is the right scope for this app: settings and profiles live in `%APPDATA%`, Start with Windows is a per-user HKCU entry, and the built-in updater replaces the EXE in the user's own folder. A per-machine `C:\Program Files` install would require elevation for updates and auto-start.
+Download `microphone-utilities-v1.1.2-windows-x64.msi` from [GitHub Releases](https://github.com/VarishVJ/Microphone-Utilities/releases) and double-click it. The MSI is **per-user**: it installs to `%LOCALAPPDATA%\Programs\Microphone Utilities` by default and needs no administrator rights. That is the right scope for this app: settings and profiles live in `%APPDATA%`, Start with Windows is a per-user HKCU entry, and the built-in updater replaces the EXE in the user's own folder. A per-machine `C:\Program Files` install would require elevation for updates and auto-start.
 
-The standard WiX v7 wizard shows Welcome, License (GPL-3.0), Destination Folder, Ready to Install, Progress, and Finish. On **Destination Folder**:
+The standard WiX v7 wizard shows Welcome, License (GPL-3.0), Destination Folder, Ready to Install, Progress, and Finish. The MSI installs the app icon for the **Installed apps** entry, keeps your **Create a Desktop shortcut** choice across MSI upgrades and repairs, and installs `README.md`, `LICENSE`, and `THIRD_PARTY.md` (third-party credits and license texts) beside the app. On **Destination Folder**:
 
 - click **Browse...** to open the modern Windows 11 File Explorer folder picker (Quick Access, the address bar, and **New folder** are available inside the picker) instead of the legacy folder-tree popup;
 - tick **Create a Desktop shortcut** if you want one (a Start Menu shortcut is always created);
@@ -146,25 +146,25 @@ The app is registered under **Settings → Apps → Installed apps** (Add or Rem
 Silent/scripted MSI examples:
 
 ```powershell
-msiexec /i .\microphone-utilities-v1.1.1-windows-x64.msi /qn /norestart
-msiexec /i .\microphone-utilities-v1.1.1-windows-x64.msi /qn /norestart INSTALLFOLDER="D:\Apps\Microphone Utilities" DESKTOP_SHORTCUT=1
-msiexec /x .\microphone-utilities-v1.1.1-windows-x64.msi /qn /norestart
+msiexec /i .\microphone-utilities-v1.1.2-windows-x64.msi /qn /norestart
+msiexec /i .\microphone-utilities-v1.1.2-windows-x64.msi /qn /norestart INSTALLFOLDER="D:\Apps\Microphone Utilities" DESKTOP_SHORTCUT=1
+msiexec /x .\microphone-utilities-v1.1.2-windows-x64.msi /qn /norestart
 ```
 
 #### Install from the setup EXE (still included)
 
-Download `microphone-utilities-v1.1.1-windows-x64-setup.exe` from [GitHub Releases](https://github.com/VarishVJ/Microphone-Utilities/releases). Double-click to install for the current user (no admin rights needed); setup is windowed, so no console appears. The setup window lets you choose the install folder: type a path, click **Browse...** to pick a folder in the Windows folder picker (the dialog also has **New Folder**), or click **New folder...** to create a folder inside the selected path and select it. Tick Start Menu/Desktop shortcuts, choose **Start with Windows** (Off, Core only, or Core with tray icon), then click **Install**. The app installs to `%LOCALAPPDATA%\Programs\Microphone Utilities` by default; upgrading an existing setup install reuses its folder. Setup creates shortcuts that open the native app window, and registers under **Settings → Apps → Installed apps** using the app's own uninstaller (or run `uninstall.cmd` in the install folder, or `microphone-utilities --uninstall`). Setup refuses a folder installed by the MSI installer; uninstall the MSI copy first or choose another folder. Uninstall in the setup's fallback mode removes only shortcuts that point inside its own install folder. Uninstalling always removes shortcuts, the auto-start entry, and registration, asks whether to remove the program folder (Yes removes, No keeps, Cancel aborts), and always keeps your voice profile, settings, and feature state. Scripted: `--uninstall --remove-files` or `--keep-files`, and `uninstall.cmd /S` or `/KEEP`.
+Download `microphone-utilities-v1.1.2-windows-x64-setup.exe` from [GitHub Releases](https://github.com/VarishVJ/Microphone-Utilities/releases). Double-click to install for the current user (no admin rights needed); setup is windowed, so no console appears. The setup window shows the app logo and version and lets you choose the install folder: type a path, click **Browse...** to pick a folder in the Windows folder picker (the dialog also has **New Folder**), or click **New folder...** to create a folder inside the selected path and select it. The folder is checked as you type; a problem (for example an MSI-owned folder or a non-empty folder) appears in red under the path box instead of in a popup. Upgrading an existing setup install shows an in-place update note. Tick Start Menu/Desktop shortcuts, choose **Start with Windows** (Off, Core only, or Core with tray icon), then click **Install**. After the files are installed, a **Setup complete** window shows where the app went, the shortcut and startup choices, and a **Launch Microphone Utilities now** checkbox. The app installs to `%LOCALAPPDATA%\Programs\Microphone Utilities` by default; upgrading an existing setup install reuses its folder. Setup installs `README.md`, `LICENSE`, and `THIRD_PARTY.md` beside the app, creates shortcuts that open the native app window, and registers under **Settings → Apps → Installed apps** using the app's own uninstaller (or run `uninstall.cmd` in the install folder, or `microphone-utilities --uninstall`). Setup refuses a folder installed by the MSI installer; uninstall the MSI copy first or choose another folder. Uninstall in the setup's fallback mode removes only shortcuts that point inside its own install folder. Uninstalling always removes shortcuts, the auto-start entry, and registration, asks whether to remove the program folder (Yes removes, No keeps, Cancel aborts), and always keeps your voice profile, settings, and feature state. Scripted: `--uninstall --remove-files` or `--keep-files`, and `uninstall.cmd /S` or `/KEEP`.
 
 Silent/scripted install examples:
 
 ```powershell
-.\microphone-utilities-v1.1.1-windows-x64-setup.exe /S
-.\microphone-utilities-v1.1.1-windows-x64-setup.exe /S /DIR="D:\Apps\Microphone Utilities" /STARTUP=core /DESKTOP /STARTMENU
-.\microphone-utilities-v1.1.1-windows-x64-setup.exe /S /DIR="D:\Apps\Microphone Utilities" /AUTOSTART_TRAY /DESKTOP /STARTMENU
-.\microphone-utilities-v1.1.1-windows-x64-setup.exe /S /NOADDREMOVE /NOSTARTMENU /NODESKTOP
+.\microphone-utilities-v1.1.2-windows-x64-setup.exe /S
+.\microphone-utilities-v1.1.2-windows-x64-setup.exe /S /DIR="D:\Apps\Microphone Utilities" /STARTUP=core /DESKTOP /STARTMENU
+.\microphone-utilities-v1.1.2-windows-x64-setup.exe /S /DIR="D:\Apps\Microphone Utilities" /AUTOSTART_TRAY /DESKTOP /STARTMENU
+.\microphone-utilities-v1.1.2-windows-x64-setup.exe /S /NOADDREMOVE /NOSTARTMENU /NODESKTOP
 ```
 
-Run the setup with `--help` for all options (`/S` or `--silent`, `/DIR=<path>` or `--dir <path>`, `/NOUI` or `--no-ui` for console prompts instead of the graphical wizard, `/STARTUP=off|core|tray` or `--startup <mode>`, `/AUTOSTART` (core only, no tray), `/AUTOSTART_TRAY` or `--autostart-tray` (core with tray icon), `/NOAUTOSTART`, `/DESKTOP`, `/NODESKTOP`, `/STARTMENU`, `/NOSTARTMENU`, `/NOADDREMOVE`). Silent install defaults to startup Off and no Desktop shortcut, with a Start Menu shortcut. You can change the startup mode later in the app's **Settings** tab. Prefer a portable copy? The release also includes `...-windows-x64-tray.zip` and `...-windows-x64-lean.zip` (no tray), plus `SHA256SUMS.txt` and per-asset `.sha256` files.
+Run the setup with `--help` for all options (`/S` or `--silent`, `/DIR=<path>` or `--dir <path>`, `/NOUI` or `--no-ui` for console prompts instead of the graphical wizard, `/STARTUP=off|core|tray` or `--startup <mode>`, `/AUTOSTART` (core only, no tray), `/AUTOSTART_TRAY` or `--autostart-tray` (core with tray icon), `/NOAUTOSTART`, `/DESKTOP`, `/NODESKTOP`, `/STARTMENU`, `/NOSTARTMENU`, `/NOADDREMOVE`). Silent install defaults to startup Off and no Desktop shortcut, with a Start Menu shortcut. You can change the startup mode later in the app's **Settings** tab. Prefer a portable copy? The release also includes `...-windows-x64-tray.zip` and `...-windows-x64-lean.zip` (no tray), plus `SHA256SUMS.txt`. The four packaged assets (MSI, setup EXE, tray ZIP, lean ZIP) each have a matching `.sha256` file; the winget and Scoop manifests are published only on GitHub Releases and do not have `.sha256` files.
 
 #### Build the Windows MSI locally (Windows 10/11 x64)
 
@@ -174,11 +174,11 @@ From a PowerShell prompt in the repository root:
 
 ```powershell
 cargo build --release --locked --features tray
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-wix-installer.ps1 -Version 1.1.1
-Get-FileHash .\target\wix\microphone-utilities-v1.1.1-windows-x64.msi -Algorithm SHA256
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-wix-installer.ps1 -Version 1.1.2
+Get-FileHash .\target\wix\microphone-utilities-v1.1.2-windows-x64.msi -Algorithm SHA256
 ```
 
-The script finds MSVC with `vswhere.exe`, compiles `installer\customaction\BrowseFolder.c` into `installer\customaction\BrowseFolder.dll`, and runs `dotnet build installer\MicrophoneUtilities.wixproj -c Release -p:Version=1.1.1 -p:AcceptEula=wix7`. The project sets `<AcceptEula>wix7</AcceptEula>` so automated builds accept the WiX v7 OSMF EULA and do not wait for input. If you call the WiX CLI directly, pass `-acceptEula wix7`; you can also run `wix eula accept wix7` once on the machine.
+The script finds MSVC with `vswhere.exe`, compiles `installer\customaction\BrowseFolder.c` into `installer\customaction\BrowseFolder.dll`, and runs `dotnet build installer\MicrophoneUtilities.wixproj -c Release -p:Version=1.1.2 -p:AcceptEula=wix7`. The project sets `<AcceptEula>wix7</AcceptEula>` so automated builds accept the WiX v7 OSMF EULA and do not wait for input. If you call the WiX CLI directly, pass `-acceptEula wix7`; you can also run `wix eula accept wix7` once on the machine.
 
 To run the same steps manually (no script), open **x64 Native Tools Command Prompt for VS 2022** for the C step:
 
@@ -191,8 +191,8 @@ Then in PowerShell:
 
 ```powershell
 cargo build --release --locked --features tray
-dotnet build .\installer\MicrophoneUtilities.wixproj -c Release -p:Version=1.1.1 -p:AcceptEula=wix7
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-installer.ps1 -Msi .\target\wix\microphone-utilities-v1.1.1-windows-x64.msi -Version 1.1.1
+dotnet build .\installer\MicrophoneUtilities.wixproj -c Release -p:Version=1.1.2 -p:AcceptEula=wix7
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-installer.ps1 -Msi .\target\wix\microphone-utilities-v1.1.2-windows-x64.msi -Version 1.1.2
 ```
 
 `scripts\test-installer.ps1` inspects the MSI tables (custom destination dialog, modern-picker custom action, no legacy `BrowseDlg`, per-user scope, Start Menu/Desktop shortcuts), silently installs to the default per-user folder, checks files, shortcuts, Installed apps registration and `--version`, uninstalls and verifies cleanup, then repeats with a custom install folder and `DESKTOP_SHORTCUT=1`. Click through the wizard once on a Windows 11 desktop to check the **Browse...** picker visually.
@@ -213,7 +213,7 @@ rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
 cargo +stable-x86_64-pc-windows-gnu build --release --features tray
 ```
 
-The binary is at `target\release\microphone-utilities.exe`. Omit `--features tray` if you only want the lean background process. Run `cargo test` for the unit test suite (117 main + 9 setup-stub tests run on Linux/macOS; Windows adds OS-only tests such as the mutex and app tests; `--features tray` also passes on Windows and runs the app tests). GitHub Actions runs the default suite on Windows, Linux, and macOS, the tray suite on Windows, and a Windows installer job that builds the WiX v7 MSI and runs the MSI install/uninstall checks. Pushing to `main` or pushing a `v*` tag runs `.github/workflows/release.yml`, which tests, builds the app and WiX v7 MSI, packages all assets, smoke-tests the MSI, the setup EXE, and the uninstallers, and publishes the versioned GitHub release when that version has no release yet. The release workflow rejects a pushed tag whose name does not equal `v<Cargo.toml version>`. After building, choose features with `microphone-utilities install` (all available), `install --only voice-isolation` (minimal), or `install --ui` (browser picker).
+The binary is at `target\release\microphone-utilities.exe`. Omit `--features tray` if you only want the lean background process. Run `cargo test` for the unit test suite (117 main + 11 setup-stub tests run on Linux/macOS; Windows adds OS-only tests such as the mutex and app tests; `--features tray` also passes on Windows and runs the app tests). GitHub Actions runs the default suite on Windows, Linux, and macOS, the tray suite on Windows, and a Windows installer job that builds the WiX v7 MSI and runs the MSI install/uninstall checks. Pushing to `main` or pushing a `v*` tag runs `.github/workflows/release.yml`, which tests, builds the app and WiX v7 MSI, packages all assets, smoke-tests the MSI, the setup EXE, and the uninstallers, and publishes the versioned GitHub release when that version has no release yet. The release workflow rejects a pushed tag whose name does not equal `v<Cargo.toml version>`. After building, choose features with `microphone-utilities install` (all available), `install --only voice-isolation` (minimal), or `install --ui` (browser picker).
 
 ### 2. Enroll your voice
 
@@ -497,6 +497,80 @@ The release workflow publishes the MSI, setup EXE, portable tray/lean zips, chec
 6. AGC drives post-gate RMS toward `--target-dbfs` while holding during silence, then applies `--gain-db`, a high-pass filter, and a 2–5 kHz presence shelf.
 7. Exact Hann COLA overlap-add (normalization recomputed for the active frame/hop) → soft-knee brickwall limiter with 4× Catmull-Rom true-peak inter-sample reduction → windowed-sinc resampler with PI drift correction against ring occupancy (~50 ms jitter buffer; ring capacity = 2 s at the actual output rate) → stereo ITD/ILD fractional-delay widener (ceiling-limited, scaled by voice probability) → preallocated ring buffer → `cpal` output stream. Bypass resets OLA/filter/resampler/widener state to switch click-free. An audio supervisor reopens streams with exponential backoff on stream errors/unplugs and applies live FFT/hop/device changes by reconfiguring the processor and swapping per-device noise profiles without restarting the process.
 
+## Credits
+
+Microphone Utilities is free software under the GNU GPL v3.0 or later (see [LICENSE](LICENSE)). It is built with open-source software and tools from many people and organizations. Thank you to all of them. The complete list of every Rust crate in the Windows release (versions, licenses, authors, and repositories) plus the full license texts and font notices is in [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md). That file is generated by `scripts/generate_credits.py` from `Cargo.lock`.
+
+### Author and project
+
+- **Microphone Utilities** — created and maintained by **VarishVJ** and contributors, licensed GPL-3.0-or-later. Source: <https://github.com/VarishVJ/Microphone-Utilities>.
+
+### Language and development tools
+
+- **Rust** and **Cargo** — Copyright (c) Rust Project Developers, licensed MIT OR Apache-2.0. Rust is a trademark of the Rust Foundation. <https://www.rust-lang.org/>
+- **Python** (standard library only) — used by `scripts/train_ai_models.py`, `scripts/generate_fixtures.py`, and `scripts/generate_credits.py`. Copyright (c) Python Software Foundation, PSF License Agreement. <https://www.python.org/>
+
+### Rust crates
+
+Direct dependencies (authors and full crate list in [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md)):
+
+| Crate | Author / copyright holder | License | Used for |
+| --- | --- | --- | --- |
+| `eframe`, `egui` | Emil Ernerfeldt and contributors | MIT OR Apache-2.0 | Native desktop app |
+| `winit` | The winit contributors, Pierre Krieger | Apache-2.0 | Native window event loop |
+| `tray-icon` | Tauri programme contributors | MIT OR Apache-2.0 | System tray icon and menu |
+| `image` | The image-rs Developers | MIT OR Apache-2.0 | Icon PNG decoding |
+| `windows-sys` | Microsoft | MIT OR Apache-2.0 | Windows API bindings |
+| `winresource` | Max Resch | MIT | EXE icon and version resource |
+| `cpal` | RustAudio contributors | Apache-2.0 | Audio capture and playback |
+| `realfft` | Henrik Enquist | MIT | Real FFT |
+| `rustfft` | Allen Welkie, Elliott Mahler and contributors | MIT OR Apache-2.0 | FFT |
+| `hound` | Ruud van Asseldonk | Apache-2.0 | WAV reading and writing |
+| `clap` | clap-rs contributors | MIT OR Apache-2.0 | Command-line interface |
+| `serde` | Erick Tryzelaar, David Tolnay | MIT OR Apache-2.0 | Serialization |
+| `toml` | Alex Crichton and contributors | MIT OR Apache-2.0 | TOML parsing and writing |
+| `directories` | Simon Ochsenreither | MIT OR Apache-2.0 | Per-user config folders |
+| `option-ext` | Simon Ochsenreither | MPL-2.0 | `directories` helper (source at <https://github.com/soc/option-ext>) |
+| `anyhow` | David Tolnay | MIT OR Apache-2.0 | Error handling |
+| `parking_lot` | Amanieu d'Antras and contributors | MIT OR Apache-2.0 | Locks and mutexes |
+| `crossbeam-channel` | The Crossbeam Project Developers | MIT OR Apache-2.0 | Worker channels |
+| `ctrlc` | ctrlc contributors | MIT OR Apache-2.0 | Ctrl+C handling |
+| `crossterm` | T. Post | MIT | Terminal calibration HUD |
+| `crc32fast` | Sam Rijs, Alex Crichton | MIT OR Apache-2.0 | Checksums |
+| `rand` | The Rand Project Developers, The Rust Project Developers | MIT OR Apache-2.0 | Random IPC token |
+
+Every transitive crate is listed in [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md) with its version, license, authors, and repository. When a crate offers a choice of licenses, Microphone Utilities uses it under the MIT option where available. The MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, 0BSD, Unlicense, Zlib, BSL-1.0, MPL-2.0, Unicode-3.0, and MS-RL (WiX Toolset) license texts are reproduced in full in [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md).
+
+### Bundled egui default fonts
+
+When Segoe UI is not installed, the app falls back to the fonts bundled with `egui`/`epaint_default_fonts`. Their notices travel with `docs/THIRD_PARTY.md`:
+
+- **Ubuntu Light** — Copyright 2011 Canonical Ltd., licensed under the Ubuntu Font Licence 1.0. <https://ubuntu.com/legal/font-licence>
+- **Hack** — Copyright 2018 Source Foundry Authors, MIT License; DejaVu changes are public domain; Bitstream Vera Sans Mono Copyright 2003 Bitstream Inc., Bitstream Vera License. <https://github.com/source-foundry/Hack>
+- **Noto Emoji** — Copyright 2013 Google Inc., licensed under the SIL Open Font License 1.1. <https://fonts.google.com/noto>
+- **emoji-icon-font** — Copyright (c) 2014 John Slegers, MIT License. <https://github.com/jslegers/emoji-icon-font>
+
+The app normally uses the **Segoe UI** font that is installed with Windows; it does not redistribute that font. Segoe is a Microsoft trademark.
+
+### Installer and build tools
+
+- **WiX Toolset v7** (`WixToolset.Sdk` 7.0.1 and `WixToolset.UI.wixext` 7.0.1) — Copyright (c) .NET Foundation and contributors. This software is released under the Microsoft Reciprocal License (MS-RL). <https://wixtoolset.org/>; source: <https://github.com/wixtoolset/wix>; license: <https://github.com/wixtoolset/wix/blob/main/LICENSE.TXT>. The full MS-RL license text is reproduced in [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md). The MSI package is built with the WiX Toolset. WiX is a trademark of the WiX Toolset project; this project is not endorsed by or affiliated with the WiX Toolset project or the .NET Foundation. Binary release use is subject to the WiX Open Source Maintenance Fee EULA: <https://github.com/wixtoolset/wix/blob/main/OSMFEULA.txt>.
+- **.NET SDK 8** and MSBuild — Copyright (c) .NET Foundation and contributors, MIT License. <https://dotnet.microsoft.com/>
+- **Microsoft Visual C++ Build Tools and Windows SDK** — used to compile `installer/customaction/BrowseFolder.c` into the small folder-picker helper DLL embedded in the MSI. Microsoft software license terms; the Windows SDK is not redistributed. <https://learn.microsoft.com/windows/win32/>
+- **MinGW-w64, GCC, and WinLibs** (optional GNU Windows toolchain for cross-builds) — MinGW-w64 project, GCC contributors, and WinLibs. See <https://www.mingw-w64.org/>, <https://gcc.gnu.org/>, and <https://winlibs.com/>. Not included in release assets.
+- **Windows PowerShell, .NET Framework Windows Forms and System.Drawing** — Microsoft. Used by the setup wizard and finish window, shortcut helpers, and update helper scripts. They are part of Windows and are not redistributed.
+- **Windows Installer (`msiexec.exe`), `curl.exe`, `reg.exe`, `wscript.exe`** — Microsoft Windows components used at runtime. Not redistributed.
+- **GitHub** (hosting, Actions, Releases) — GitHub, Inc. GitHub is a trademark of GitHub, Inc. The workflows use `actions/checkout@v4` and `actions/setup-dotnet@v4` (MIT License, GitHub, Inc.) and `dtolnay/rust-toolchain@stable` (MIT License, David Tolnay and contributors).
+
+### Models, fixtures, and referenced tools
+
+- The neural model files in `assets/models/` and the test audio in `fixtures/` are generated by this project's own scripts using only the Python standard library. No third-party datasets are included.
+- **VB-CABLE** by VB-Audio Software and **Voicemod** are third-party virtual audio tools. They are only named as routing examples; they are not bundled or affiliated with this project. Their names and trademarks belong to their owners.
+
+### Keeping these notices
+
+When you redistribute Microphone Utilities or a modified build, keep `LICENSE`, `README.md` (including this Credits section), and `THIRD_PARTY.md` with the binaries. Release assets already include them: the MSI and setup EXE install all three files beside the app, and the portable ZIPs contain all three files with an inner `SHA256SUMS.txt`.
+
 ## License
 
 GNU General Public License v3.0 (or any later version). See [LICENSE](LICENSE).
@@ -505,4 +579,4 @@ GNU General Public License v3.0 (or any later version). See [LICENSE](LICENSE).
 
 ## Development and release docs
 
-See [TODO.md](TODO.md) for the tracking board, [AGENTS.md](AGENTS.md) for architecture, invariants, and contributor notes, [docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md) for verified support boundaries, and [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md) for the release procedure. Release history lives in [RELEASE_NOTES.md](RELEASE_NOTES.md).
+See [TODO.md](TODO.md) for the tracking board, [AGENTS.md](AGENTS.md) for architecture, invariants, and contributor notes, [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md) for the full third-party crate list and license texts (regenerate with `python scripts/generate_credits.py` when dependencies change), [docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md) for verified support boundaries, and [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md) for the release procedure. Release history lives in [RELEASE_NOTES.md](RELEASE_NOTES.md).

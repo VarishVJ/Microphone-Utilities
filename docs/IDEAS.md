@@ -2,6 +2,9 @@
 
 These are brainstormed ideas for future releases. They are **not** part of the TODO board and are not promised for any release. See [TODO.md](../TODO.md) for completed work.
 
+- [ ] **Modern folder picker in the setup EXE:** replace the Windows tree folder dialog with the same Explorer `IFileOpenDialog` folder picker that the MSI uses.
+- [ ] **Localized installer UI:** Spanish and German setup wizard and MSI dialogs to match the app languages.
+- [ ] **MSI launch-on-finish option:** add a "Launch Microphone Utilities" checkbox to the MSI Exit dialog (with a safe silent default).
 - [ ] **Signed installers and updates:** Authenticode-sign the MSI/setup/EXE and verify signatures in the updater; add optional SHA-256 pinning for update checks.
 - [ ] **Delta/incremental updates:** download only changed blocks or compressed executables to cut update size, with rollback to the previous version.
 - [ ] **Stable/beta update channels:** let users pick a release channel and pin or skip a version.
