@@ -1,5 +1,5 @@
 /*
- * Test-only visual prototype for the native Microphone Utilities GUI (v0.9.4).
+ * Test-only visual prototype for the native Microphone Utilities GUI (v0.9.5).
  * This file is NOT shipped in the app or installers. It mirrors the native
  * layout, colors, typography, themes, icons, scrollbar, tooltips, Settings,
  * Updates, Features, and Recommendations behavior for browser tests.
@@ -42,6 +42,9 @@ const state = {
   tab: 'home',
   theme: 'light',
   themePref: 'system',
+  accent: '#4f46e5',
+  customBg: '#f5f6fa',
+  customCard: '#ffffff',
   running: false,
   bypass: false,
   autoLevel: true,
@@ -54,7 +57,7 @@ const state = {
   enroll: false,
   autoUpdate: true,
   updateMode: 'next-launch',
-  updateMessage: 'You are running v0.9.4, the latest release.',
+  updateMessage: 'You are running v0.9.5, the latest release.',
   recEnabled: true,
   recDays: 30,
   recNever: {},
@@ -69,15 +72,215 @@ if (params.get('theme')) {
   state.themePref = params.get('theme');
   state.theme = params.get('theme') === 'dark' ? 'dark' : 'light';
 }
+if (params.get('accent')) state.accent = normHex(params.get('accent')) || state.accent;
+if (params.get('bg')) state.customBg = normHex(params.get('bg')) || state.customBg;
+if (params.get('card')) state.customCard = normHex(params.get('card')) || state.customCard;
 if (params.get('running') === '1') state.running = true;
 if (params.get('startup')) state.startup = params.get('startup');
+
+const ACCENT_PRESETS = [
+  ['Indigo', '#4f46e5'],
+  ['Blue', '#2563eb'],
+  ['Teal', '#0d9488'],
+  ['Green', '#16a34a'],
+  ['Amber', '#d97706'],
+  ['Orange', '#ea580c'],
+  ['Rose', '#e11d48'],
+  ['Violet', '#7c3aed'],
+  ['Monochrome', '#64748b'],
+];
 
 function esc(text) {
   return String(text).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
+/* Color math mirrors the native palette: accents and selection backgrounds are
+   adjusted so text stays readable on any custom color. */
+function normHex(value) {
+  let t = String(value).trim().replace(/^#/, '');
+  if (/^[0-9a-f]{3}$/i.test(t)) t = t.split('').map((c) => c + c).join('');
+  if (!/^[0-9a-f]{6}$/i.test(t)) return null;
+  return '#' + t.toLowerCase();
+}
+
+function hexRgb(hex) {
+  const h = normHex(hex) || '#000000';
+  return [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)];
+}
+
+function rgbHex(r, g, b) {
+  return '#' + [r, g, b].map((v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('');
+}
+
+function mixHex(a, b, t) {
+  const ca = hexRgb(a);
+  const cb = hexRgb(b);
+  const k = Math.max(0, Math.min(1, t));
+  return rgbHex(ca[0] * (1 - k) + cb[0] * k, ca[1] * (1 - k) + cb[1] * k, ca[2] * (1 - k) + cb[2] * k);
+}
+
+function rgba(hex, alpha) {
+  const [r, g, b] = hexRgb(hex);
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+function relLum(hex) {
+  const [r, g, b] = hexRgb(hex).map((v) => {
+    const c = v / 255;
+    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function contrast(a, b) {
+  const la = relLum(a);
+  const lb = relLum(b);
+  const hi = Math.max(la, lb);
+  const lo = Math.min(la, lb);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+function ensureContrast(color, bg, minRatio) {
+  if (contrast(color, bg) >= minRatio) return color;
+  const target = relLum(bg) < 0.5 ? '#ffffff' : '#000000';
+  for (let i = 1; i <= 100; i += 1) {
+    const candidate = mixHex(color, target, i / 100);
+    if (contrast(candidate, bg) >= minRatio) return candidate;
+  }
+  return target;
+}
+
+function bestOn(color) {
+  return contrast('#ffffff', color) >= contrast('#000000', color) ? '#ffffff' : '#000000';
+}
+
+function accentVars(requested, bg, card, dark, panel) {
+  const accent = dark
+    ? ensureContrast(requested, bg, 4.5)
+    : ensureContrast(ensureContrast(requested, card, 4.5), bg, 4.5);
+  const onAccent = bestOn(accent);
+  const softBg = dark ? mixHex(panel, accent, 46 / 255) : mixHex(card, accent, 26 / 255);
+  const nav = dark
+    ? ensureContrast(mixHex(accent, '#ffffff', 0.55), softBg, 4.5)
+    : ensureContrast(accent, softBg, 4.5);
+  return {
+    '--accent': accent,
+    '--accent-hover': mixHex(accent, dark ? '#ffffff' : '#000000', 0.12),
+    '--accent-soft': rgba(accent, dark ? 0.18 : 0.10),
+    '--accent-softer': rgba(accent, dark ? 0.08 : 0.06),
+    '--on-accent': onAccent,
+    '--nav-active-fg': nav,
+    '--selection-bg': dark ? mixHex(bg, accent, 0.30) : mixHex(card, accent, 0.24),
+  };
+}
+
+function monochromeVars(dark) {
+  if (dark) {
+    return {
+      '--bg': '#0c0c0c',
+      '--panel': '#141414',
+      '--card': '#191919',
+      '--border': '#2e2e2e',
+      '--border-strong': '#464646',
+      '--titlebar': '#101010',
+      '--accent': '#d6d6d6',
+      '--accent-hover': '#e8e8e8',
+      '--accent-soft': 'rgba(214, 214, 214, 0.18)',
+      '--accent-softer': 'rgba(214, 214, 214, 0.08)',
+      '--on-accent': '#111111',
+      '--nav-active-fg': '#f2f2f2',
+      '--selection-bg': '#3d3d3d',
+      '--text': '#f1f1f1',
+      '--heading': '#d2d2d2',
+      '--muted': '#bcbcbc',
+      '--faint': '#8c8c8c',
+      '--input': '#212121',
+      '--hover': '#2b2b2b',
+      '--active': '#383838',
+      '--success': '#d6d6d6',
+      '--success-bg': 'rgba(214, 214, 214, 0.13)',
+      '--warning': '#e6e6e6',
+      '--error': '#e6e6e6',
+      '--error-bg': 'rgba(214, 214, 214, 0.13)',
+    };
+  }
+  return {
+    '--bg': '#f4f4f4',
+    '--panel': '#ffffff',
+    '--card': '#ffffff',
+    '--border': '#e2e2e2',
+    '--border-strong': '#c8c8c8',
+    '--titlebar': '#ffffff',
+    '--accent': '#3f3f3f',
+    '--accent-hover': '#272727',
+    '--accent-soft': 'rgba(63, 63, 63, 0.10)',
+    '--accent-softer': 'rgba(63, 63, 63, 0.06)',
+    '--on-accent': '#ffffff',
+    '--nav-active-fg': '#272727',
+    '--selection-bg': '#c6c6c6',
+    '--text': '#171717',
+    '--heading': '#2d2d2d',
+    '--muted': '#525252',
+    '--faint': '#717171',
+    '--input': '#f6f6f6',
+    '--hover': '#efefef',
+    '--active': '#e6e6e6',
+    '--success': '#3f3f3f',
+    '--success-bg': 'rgba(63, 63, 63, 0.10)',
+    '--warning': '#3f3f3f',
+    '--error': '#3f3f3f',
+    '--error-bg': 'rgba(63, 63, 63, 0.09)',
+  };
+}
+
 function applyTheme() {
-  document.documentElement.dataset.theme = state.theme;
+  const root = document.documentElement;
+  const systemDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+  if (state.themePref === 'dark') state.theme = 'dark';
+  else if (state.themePref === 'light') state.theme = 'light';
+  else if (state.themePref === 'custom') state.theme = relLum(state.customBg) < 0.45 ? 'dark' : 'light';
+  else state.theme = systemDark ? 'dark' : 'light';
+  root.dataset.theme = state.theme;
+  root.removeAttribute('style');
+  const dark = state.theme === 'dark';
+  let vars;
+  if (state.themePref === 'monochrome') {
+    vars = monochromeVars(dark);
+  } else if (state.themePref === 'custom') {
+    const bg = state.customBg;
+    let card = state.customCard;
+    if (dark && relLum(card) >= 0.45) card = mixHex(bg, '#ffffff', 0.12);
+    else if (!dark && relLum(card) < 0.45) card = mixHex(bg, '#ffffff', 0.7);
+    const text = dark ? '#f1f5f9' : '#0f172a';
+    vars = {
+      '--bg': bg,
+      '--panel': mixHex(bg, card, 0.55),
+      '--card': card,
+      '--border': mixHex(card, text, dark ? 0.14 : 0.12),
+      '--border-strong': mixHex(card, text, dark ? 0.26 : 0.22),
+      '--titlebar': mixHex(bg, card, 0.40),
+      '--text': text,
+      '--heading': mixHex(text, bg, 0.12),
+      '--muted': ensureContrast(mixHex(text, bg, 0.22), card, 4.5),
+      '--faint': mixHex(text, bg, 0.38),
+      '--input': mixHex(card, text, dark ? 0.06 : 0.035),
+      '--hover': mixHex(card, text, dark ? 0.11 : 0.07),
+      '--active': mixHex(card, text, dark ? 0.17 : 0.11),
+      '--success': dark ? '#4edba4' : '#12805c',
+      '--success-bg': dark ? 'rgba(78, 219, 164, 0.12)' : 'rgba(18, 128, 92, 0.10)',
+      '--warning': dark ? '#f2c36b' : '#9a6400',
+      '--error': dark ? '#ff7b72' : '#be3434',
+      '--error-bg': dark ? 'rgba(255, 123, 114, 0.12)' : 'rgba(190, 52, 52, 0.09)',
+      ...accentVars(state.accent, bg, card, dark, mixHex(bg, card, 0.55)),
+    };
+  } else {
+    const bg = dark ? '#0b0e15' : '#f5f6fa';
+    const card = dark ? '#151a26' : '#ffffff';
+    const panel = dark ? '#111520' : '#ffffff';
+    vars = accentVars(state.accent, bg, card, dark, panel);
+  }
+  Object.entries(vars).forEach(([key, value]) => root.style.setProperty(key, value));
+  state.theme = dark ? 'dark' : 'light';
 }
 
 function icon(name) {
@@ -270,12 +473,7 @@ function renderHome() {
     </div>`;
 }
 
-function themePreview(kind) {
-  const colors = {
-    light: { bg: '#f5f6fa', panel: '#ffffff', border: '#e2e6ef', accent: '#4f46e5', line: '#cbd5e1' },
-    dark: { bg: '#0b0e15', panel: '#151a26', border: '#283044', accent: '#8b93ff', line: '#3a455e' },
-  };
-  const c = colors[kind];
+function themePreview(c) {
   return `
     <div class="theme-preview" style="background:${c.bg}">
       <div class="tp-side" style="background:${c.panel}; border-color:${c.border}">
@@ -292,11 +490,43 @@ function themePreview(kind) {
     </div>`;
 }
 
+function colorRow(label, key, value, pickKey) {
+  return `
+    <div class="color-row">
+      <span class="color-label">${label}</span>
+      <input class="hex-input" type="text" maxlength="7" value="${esc(value)}" data-hex="${key}" aria-label="${label} hex color" />
+      <input class="color-pick" type="color" value="${esc(value)}" data-color="${key}" aria-label="${label} color picker" />
+      <button class="btn secondary small" type="button" data-pick="${pickKey}">Pick from screen</button>
+    </div>`;
+}
+
 function renderSettings() {
+  const darkAccent = ensureContrast(state.accent, '#0b0e15', 4.5);
+  const lightAccent = ensureContrast(ensureContrast(state.accent, '#ffffff', 4.5), '#f5f6fa', 4.5);
+  const darkPrev = { bg: '#0b0e15', panel: '#151a26', border: '#283044', accent: darkAccent, line: '#3a455e' };
+  const lightPrev = { bg: '#f5f6fa', panel: '#ffffff', border: '#e2e6ef', accent: lightAccent, line: '#cbd5e1' };
+  const monoDark = { bg: '#0c0c0c', panel: '#191919', border: '#2e2e2e', accent: '#d6d6d6', line: '#464646' };
+  const monoLight = { bg: '#f4f4f4', panel: '#ffffff', border: '#e2e2e2', accent: '#3f3f3f', line: '#c8c8c8' };
+  const customDark = relLum(state.customBg) < 0.45;
+  const customInk = customDark ? '#f1f5f9' : '#0f172a';
+  let customCard = state.customCard;
+  if (customDark && relLum(customCard) >= 0.45) customCard = mixHex(state.customBg, '#ffffff', 0.12);
+  else if (!customDark && relLum(customCard) < 0.45) customCard = mixHex(state.customBg, '#ffffff', 0.7);
+  const customPrev = {
+    bg: state.customBg,
+    panel: customCard,
+    border: mixHex(customCard, customInk, 0.2),
+    accent: state.accent,
+    line: mixHex(customCard, customInk, 0.3),
+  };
+  const systemPrev = state.theme === 'dark' ? darkPrev : lightPrev;
+  const monoPrev = state.theme === 'dark' ? monoDark : monoLight;
   const themes = [
-    ['system', 'System', 'Follow Windows', state.theme === 'dark' ? 'dark' : 'light'],
-    ['light', 'Light', 'Bright surfaces', 'light'],
-    ['dark', 'Dark', 'Low light', 'dark'],
+    ['system', 'System', 'Follow Windows', systemPrev],
+    ['light', 'Light', 'Bright surfaces', lightPrev],
+    ['dark', 'Dark', 'Low light', darkPrev],
+    ['monochrome', 'Monochrome', 'Grayscale only', monoPrev],
+    ['custom', 'Custom', 'Your own colors', customPrev],
   ];
   const startupOptions = [
     ['off', 'Off', 'Do not start anything at sign-in.'],
@@ -307,7 +537,7 @@ function renderSettings() {
     ${pageHead('Settings', 'Appearance, startup, and background behavior.')}
     <div class="card">
       <div class="card-title">Theme</div>
-      <div class="card-sub">Choose how the app looks. System follows your Windows app theme.</div>
+      <div class="card-sub">Choose how the app looks. System follows your Windows app theme. Monochrome removes all color.</div>
       <div class="theme-grid">
         ${themes
           .map(
@@ -326,6 +556,29 @@ function renderSettings() {
           .join('')}
       </div>
     </div>
+    <div class="card">
+      <div class="card-title">Accent color</div>
+      <div class="card-sub">Pick a highlight color for buttons, links, sliders, and selected items.</div>
+      <div class="accent-swatches">
+        ${ACCENT_PRESETS.map(
+          ([name, hex]) => `
+          <button class="swatch ${state.accent === hex ? 'selected' : ''}" type="button" data-accent="${hex}" title="${name}" aria-label="${name} accent" style="background:${hex}; color:${bestOn(hex)}">
+            ${state.accent === hex ? icon('check') : ''}
+          </button>`
+        ).join('')}
+      </div>
+      ${colorRow('Custom color', 'accent', state.accent, 'accent')}
+      <div class="tip" style="margin-top:10px">Pick from screen samples any pixel on your desktop. Left-click to pick a color; right-click or Esc cancels.</div>
+      ${state.themePref === 'monochrome' ? '<div class="mono-note">The Monochrome theme ignores the accent color and uses grays only.</div>' : ''}
+    </div>
+    ${state.themePref === 'custom'
+      ? `<div class="card">
+      <div class="card-title">Custom theme colors</div>
+      <div class="card-sub">Choose the window background and card color. Text, borders, and hover colors adjust automatically from the background.</div>
+      ${colorRow('Background', 'customBg', state.customBg, 'customBg')}
+      ${colorRow('Card and panel', 'customCard', state.customCard, 'customCard')}
+    </div>`
+      : ''}
     <div class="card">
       <div class="card-title">Window and tray</div>
       <div class="card-sub">Control what happens when you minimize or close the app window.</div>
@@ -357,7 +610,7 @@ function renderSettings() {
     </div>
     <div class="card">
       <div class="card-title">About</div>
-      <div class="card-sub">Microphone Utilities v0.9.4. Background voice isolation, auto-leveling, and stereo presence.</div>
+      <div class="card-sub">Microphone Utilities v0.9.5. Background voice isolation, auto-leveling, and stereo presence.</div>
       <div class="about-folder mono">Profile and settings folder: C:\\Users\\you\\AppData\\Roaming\\Microphone Utilities\\Microphone Utilities\\config</div>
     </div>
     <div class="footer-space"></div>`;
@@ -372,17 +625,20 @@ function renderFeatures() {
           f.core ? '<span class="badge">Core</span>' : '',
           f.installed ? '<span class="badge success">Installed</span>' : '',
           !f.installed ? '<span class="badge">Not installed</span>' : '',
-        ].join('');
+        ]
+          .filter(Boolean)
+          .join('');
         return `
         <div class="card feature-card">
           <div class="feature-head">
             <span class="feature-name">${f.name}</span>
             <span class="feature-id">(${f.id})</span>
-            ${badges}
           </div>
+          <div class="feature-badges">${badges}</div>
           <div class="feature-desc">${f.desc}</div>
+          <div class="feature-divider"></div>
           <div class="feature-foot">
-            <span class="feature-age">${f.installed ? `${f.age}.` : 'Not installed.'}</span>
+            <span class="feature-age">${f.installed ? `${f.age}.` : 'Not installed yet.'}</span>
             <button class="btn ${f.installed ? 'secondary' : 'primary'} small" type="button" data-feature="${f.id}">
               ${f.installed ? 'Uninstall' : 'Install'}
             </button>
@@ -559,7 +815,7 @@ function bindPage() {
         setToast('Settings saved and applied.');
         render();
       } else if (a === 'check') {
-        state.updateMessage = 'Update check complete. You are running v0.9.4, the latest release.';
+        state.updateMessage = 'Update check complete. You are running v0.9.5, the latest release.';
         render();
       } else if (a === 'rec-off') {
         state.recEnabled = false;
@@ -580,10 +836,59 @@ function bindPage() {
   document.querySelectorAll('[data-theme-pick]').forEach((el) => {
     el.addEventListener('click', () => {
       state.themePref = el.dataset.themePick;
-      if (state.themePref === 'dark') state.theme = 'dark';
-      else if (state.themePref === 'light') state.theme = 'light';
-      else state.theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
       render();
+    });
+  });
+
+  document.querySelectorAll('[data-accent]').forEach((el) => {
+    el.addEventListener('click', () => {
+      state.accent = el.dataset.accent;
+      render();
+    });
+  });
+
+  // Hex text fields save a valid color immediately; invalid text reverts on blur.
+  document.querySelectorAll('[data-hex]').forEach((el) => {
+    el.addEventListener('change', () => {
+      const key = el.dataset.hex;
+      const value = normHex(el.value);
+      if (value) state[key] = value;
+      render();
+    });
+  });
+
+  // Commit the native color box on change so re-rendering does not close the
+  // browser color dialog while the user is still picking.
+  document.querySelectorAll('[data-color]').forEach((el) => {
+    el.addEventListener('change', () => {
+      const key = el.dataset.color;
+      const value = normHex(el.value);
+      if (value) state[key] = value;
+      render();
+    });
+  });
+
+  // Eyedropper: uses the browser EyeDropper API when available (Chromium).
+  document.querySelectorAll('[data-pick]').forEach((el) => {
+    el.addEventListener('click', async () => {
+      const key = el.dataset.pick;
+      if (window.EyeDropper) {
+        try {
+          const result = await new window.EyeDropper().open();
+          const picked = result && normHex(result.sRGBHex);
+          if (picked) {
+            state[key] = picked;
+            render();
+          }
+        } catch (_) {
+          /* User cancelled the eyedropper. */
+        }
+      } else {
+        setToast(
+          'Screen color picking works in Chromium browsers in this preview. Use the color box to choose a custom color.'
+        );
+        render();
+      }
     });
   });
 

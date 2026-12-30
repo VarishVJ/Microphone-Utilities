@@ -15,6 +15,9 @@
   --accent-softer: rgba(79, 70, 229, 0.06);
   --on-accent: #ffffff;
   --text: #0f172a;
+  --heading: #1b263a;
+  --nav-active-fg: #4f46e5;
+  --selection-bg: #d1cff8;
   --muted: #475569;
   --faint: #64748b;
   --input: #f7f8fc;
@@ -47,6 +50,9 @@ html[data-theme='dark'] {
   --accent-softer: rgba(139, 147, 255, 0.08);
   --on-accent: #0b0f1c;
   --text: #f1f5f9;
+  --heading: #d3dceb;
+  --nav-active-fg: #e7e9ff;
+  --selection-bg: #31365b;
   --muted: #b8c2d6;
   --faint: #8b97ad;
   --input: #1b2130;
@@ -65,6 +71,9 @@ html[data-theme='dark'] {
 }
 
 * { box-sizing: border-box; transition: none !important; animation: none !important; }
+
+/* Selection uses a readable tint so muted text keeps its contrast. */
+::selection { background: var(--selection-bg); }
 
 html, body {
   margin: 0;
@@ -190,8 +199,8 @@ body {
 }
 .nav-item svg { width: 18px; height: 18px; flex: 0 0 18px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; color: var(--muted); }
 .nav-item:hover { background: var(--hover); }
-.nav-item.active { background: var(--accent-soft); color: var(--accent); }
-.nav-item.active svg { color: var(--accent); }
+.nav-item.active { background: var(--accent-soft); color: var(--nav-active-fg); }
+.nav-item.active svg { color: var(--nav-active-fg); }
 .nav-item.active::before {
   content: '';
   position: absolute;
@@ -308,10 +317,11 @@ body {
 .page-head h1 {
   margin: 0;
   font-family: 'Segoe UI Variable Display', 'Segoe UI', 'Aptos', 'Helvetica Neue', Arial, sans-serif;
-  font-size: 28px;
-  line-height: 35px;
-  font-weight: 800;
-  letter-spacing: -0.012em;
+  font-size: 27px;
+  line-height: 34px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--heading);
 }
 .page-head p {
   margin: 6px 0 0;
@@ -333,18 +343,20 @@ body {
 .card-title {
   font-family: 'Segoe UI Variable Display', 'Segoe UI', 'Aptos', 'Helvetica Neue', Arial, sans-serif;
   font-size: 17px;
-  font-weight: 800;
+  font-weight: 700;
   letter-spacing: -0.005em;
   line-height: 23px;
+  color: var(--heading);
 }
 .card-sub { margin-top: 5px; font-size: 14px; line-height: 21px; color: var(--muted); }
 .section-title {
   margin: 26px 0 12px;
   font-family: 'Segoe UI Variable Display', 'Segoe UI', 'Aptos', 'Helvetica Neue', Arial, sans-serif;
   font-size: 17px;
-  font-weight: 800;
+  font-weight: 700;
   letter-spacing: -0.005em;
   line-height: 23px;
+  color: var(--heading);
 }
 .section-title:first-child { margin-top: 0; }
 
@@ -354,8 +366,9 @@ body {
 .hero-title {
   font-family: 'Segoe UI Variable Display', 'Segoe UI', 'Aptos', 'Helvetica Neue', Arial, sans-serif;
   font-size: 18px;
-  font-weight: 800;
+  font-weight: 700;
   line-height: 24px;
+  color: var(--heading);
 }
 .hero-sub { margin-top: 4px; font-size: 14px; color: var(--muted); line-height: 20px; }
 .hero-actions { display: flex; gap: 10px; flex: 0 0 auto; }
@@ -434,8 +447,9 @@ body {
   margin-top: 3px;
   font-family: 'Segoe UI Variable Display', 'Segoe UI', 'Aptos', 'Helvetica Neue', Arial, sans-serif;
   font-size: 19px;
-  font-weight: 800;
+  font-weight: 700;
   letter-spacing: -0.012em;
+  color: var(--heading);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   overflow: hidden;
@@ -646,12 +660,55 @@ body {
 
 /* Features & updates */
 .feature-card { display: flex; flex-direction: column; }
-.feature-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-.feature-name { font-family: 'Segoe UI Variable Display', 'Segoe UI', 'Aptos', 'Helvetica Neue', Arial, sans-serif; font-size: 16px; font-weight: 800; }
-.feature-id { font-size: 12px; color: var(--faint); margin-left: 2px; }
-.feature-desc { margin-top: 8px; font-size: 14px; line-height: 21px; color: var(--muted); }
-.feature-foot { margin-top: 14px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.feature-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 10px; }
+.feature-name { font-family: 'Segoe UI Variable Display', 'Segoe UI', 'Aptos', 'Helvetica Neue', Arial, sans-serif; font-size: 17px; font-weight: 700; color: var(--heading); line-height: 24px; }
+.feature-id { font-size: 12px; color: var(--faint); }
+.feature-badges { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.feature-desc { margin-top: 14px; font-size: 14px; line-height: 21px; color: var(--muted); }
+.feature-divider { height: 1px; background: var(--border); margin-top: 18px; }
+.feature-foot { margin-top: 16px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .feature-age { font-size: 13px; color: var(--muted); }
+
+/* Accent and custom color controls */
+.accent-swatches { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
+.swatch {
+  width: 38px;
+  height: 38px;
+  border-radius: 11px;
+  border: 1px solid var(--border-strong);
+  cursor: pointer;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  background-clip: padding-box;
+}
+.swatch.selected { outline: 2px solid var(--text); outline-offset: 2px; }
+.swatch svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 2.4; }
+.color-row { display: flex; align-items: center; gap: 10px; margin-top: 14px; flex-wrap: wrap; }
+.color-label { width: 156px; flex: 0 0 156px; font-size: 14px; font-weight: 600; color: var(--text); }
+.hex-input {
+  width: 88px;
+  height: 34px;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background: var(--input);
+  color: var(--text);
+  font: 13px ui-monospace, 'Cascadia Mono', Consolas, monospace;
+  padding: 0 8px;
+  text-align: center;
+  outline: none;
+}
+.hex-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.color-pick {
+  width: 36px;
+  height: 34px;
+  padding: 2px;
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  background: var(--input);
+  cursor: pointer;
+}
+.mono-note { margin-top: 10px; font-size: 13px; color: var(--warning); }
 
 .notice { border-radius: 13px; padding: 14px 16px; font-size: 14px; line-height: 20px; border: 1px solid var(--border); background: var(--input); color: var(--text); margin-bottom: 18px; }
 .notice.info { background: var(--accent-soft); border-color: transparent; }

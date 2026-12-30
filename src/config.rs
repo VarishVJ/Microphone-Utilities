@@ -50,8 +50,15 @@ pub struct Config {
     pub input: Option<String>,
     /// Optional persistent output device substring.
     pub output: Option<String>,
-    /// Native app theme: "system" follows the Windows app theme, "light", or "dark".
+    /// Native app theme: "system" follows the Windows app theme, "light", "dark",
+    /// "monochrome", or "custom".
     pub theme: String,
+    /// Accent color ("#rrggbb") for the native app theme.
+    pub accent: String,
+    /// Background color ("#rrggbb") for the custom theme.
+    pub custom_bg: String,
+    /// Card and panel color ("#rrggbb") for the custom theme.
+    pub custom_card: String,
     /// Minimize the native app window to the system tray instead of exiting it.
     pub close_to_tray: bool,
 }
@@ -81,6 +88,9 @@ impl Default for Config {
             input: None,
             output: None,
             theme: "system".to_string(),
+            accent: "#4f46e5".to_string(),
+            custom_bg: "#f5f6fa".to_string(),
+            custom_card: "#ffffff".to_string(),
             close_to_tray: true,
         }
     }
@@ -124,9 +134,13 @@ impl Config {
         };
         let theme = self.theme.trim().to_ascii_lowercase();
         self.theme = match theme.as_str() {
-            "system" | "light" | "dark" => theme,
+            "system" | "light" | "dark" | "monochrome" | "custom" => theme,
             _ => defaults.theme,
         };
+        self.accent = normalize_hex_color(&self.accent).unwrap_or(defaults.accent);
+        self.custom_bg = normalize_hex_color(&self.custom_bg).unwrap_or(defaults.custom_bg);
+        self.custom_card =
+            normalize_hex_color(&self.custom_card).unwrap_or(defaults.custom_card);
         const VALID_FFT: [usize; 5] = [256, 512, 1024, 2048, 4096];
         if !VALID_FFT.contains(&self.fft_len) {
             self.fft_len = defaults.fft_len;
@@ -255,6 +269,24 @@ impl Config {
     }
 }
 
+/// Normalize a user color to lower-case `#rrggbb`. Accepts `#rgb` and `#rrggbb`
+/// with or without the leading `#`. Returns `None` for anything else.
+pub fn normalize_hex_color(input: &str) -> Option<String> {
+    let text = input.trim().trim_start_matches('#');
+    let expanded: String = match text.len() {
+        3 => text
+            .chars()
+            .flat_map(|c| [c, c])
+            .collect::<String>(),
+        6 => text.to_string(),
+        _ => return None,
+    };
+    if !expanded.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(format!("#{}", expanded.to_ascii_lowercase()))
+}
+
 /// Write via a unique sibling temp file + rename so a crash or concurrent
 /// reader never sees a half-written file. If rename is transiently blocked
 /// (e.g. a scanner/other writer), retry briefly before failing atomically
@@ -362,6 +394,9 @@ mod tests {
             adaptive_noise_attack: 0.0,
             update_mode: "bogus".into(),
             theme: "BOGUS".into(),
+            accent: "not-a-color".into(),
+            custom_bg: "#ABC".into(),
+            custom_card: "".into(),
             input: Some("   ".into()),
             output: Some("CABLE Input".into()),
             ..Config::default()
@@ -381,6 +416,9 @@ mod tests {
         assert_eq!(cfg.adaptive_noise_attack, 0.001);
         assert_eq!(cfg.update_mode, "next-launch");
         assert_eq!(cfg.theme, "system");
+        assert_eq!(cfg.accent, "#4f46e5");
+        assert_eq!(cfg.custom_bg, "#aabbcc");
+        assert_eq!(cfg.custom_card, "#ffffff");
         assert!(cfg.close_to_tray);
         assert!(cfg.auto_update);
         assert_eq!(cfg.input, None);
@@ -409,11 +447,15 @@ mod tests {
 
     #[test]
     fn sanitize_accepts_only_known_themes() {
-        for theme in ["light", "dark", "system"] {
+        for theme in ["light", "dark", "system", "monochrome", "custom"] {
             let mut cfg = Config { theme: theme.to_uppercase(), ..Config::default() };
             cfg.sanitize();
             assert_eq!(cfg.theme, theme);
         }
+        assert_eq!(normalize_hex_color("#4F46E5").as_deref(), Some("#4f46e5"));
+        assert_eq!(normalize_hex_color("abc").as_deref(), Some("#aabbcc"));
+        assert_eq!(normalize_hex_color("#12345"), None);
+        assert_eq!(normalize_hex_color("#gggggg"), None);
         // Older settings files without the new fields keep safe defaults.
         let old: Config = toml::from_str("gain_db = 1.5\n").unwrap();
         assert_eq!(old.theme, "system");

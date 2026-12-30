@@ -55,6 +55,18 @@ const SCROLLBAR_EXPANDED_WIDTH: f32 = 9.0;
 const LINE_SCROLL_SPEED: f32 = 52.0;
 const WINDOW_CORNER_RADIUS: f32 = 12.0;
 const DEVICE_TIP: &str = "Pick a virtual audio cable input (for example VB-CABLE) as the output so apps can use the cleaned microphone.";
+const DEFAULT_ACCENT_HEX: &str = "#4f46e5";
+const ACCENT_PRESETS: [(&str, &str); 9] = [
+    ("Indigo", "#4f46e5"),
+    ("Blue", "#2563eb"),
+    ("Teal", "#0d9488"),
+    ("Green", "#16a34a"),
+    ("Amber", "#d97706"),
+    ("Orange", "#ea580c"),
+    ("Rose", "#e11d48"),
+    ("Violet", "#7c3aed"),
+    ("Monochrome", "#64748b"),
+];
 
 /// Apply rounded corners to the borderless window with a Win32 window region.
 /// Maximized windows use square corners. The system owns the region after
@@ -144,7 +156,7 @@ fn heading_font(size: f32) -> egui::FontId {
     egui::FontId::new(size, heading_family())
 }
 
-/// Bold heading font for page titles, card titles, and section headings.
+/// Heading font for page titles, card titles, and section headings.
 fn title_text(text: &str, size: f32, color: egui::Color32) -> egui::RichText {
     egui::RichText::new(text)
         .font(heading_font(size))
@@ -165,7 +177,8 @@ fn read_font(fonts_dir: &Path, names: &[&str]) -> Option<Vec<u8>> {
 
 /// Load Windows' Segoe UI when present (sharp native text); otherwise keep
 /// the built-in fonts as a safe fallback. Creates a semibold display family
-/// for buttons/navigation and a bold heading family for titles.
+/// for buttons/navigation and a Segoe UI Bold heading family for titles. Segoe
+/// UI Black was too heavy and harsh on large titles, so headings use Bold now.
 fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let windir = std::env::var_os("WINDIR")
@@ -175,7 +188,7 @@ fn install_fonts(ctx: &egui::Context) {
     let regular = read_font(&fonts_dir, &["segoeui.ttf", "seguisb.ttf", "segoeuib.ttf"]);
     let display = read_font(&fonts_dir, &["seguisb.ttf", "segoeuib.ttf"])
         .or_else(|| regular.clone());
-    let heading = read_font(&fonts_dir, &["seguibl.ttf", "segoeuib.ttf", "seguisb.ttf"])
+    let heading = read_font(&fonts_dir, &["segoeuib.ttf", "seguisb.ttf", "segoeui.ttf"])
         .or_else(|| display.clone())
         .or_else(|| regular.clone());
 
@@ -231,6 +244,12 @@ struct Palette {
     accent_soft: egui::Color32,
     on_accent: egui::Color32,
     text: egui::Color32,
+    /// Slightly softer title color so large headings are easier on the eyes.
+    heading: egui::Color32,
+    /// High-contrast text for the selected sidebar item.
+    nav_active_fg: egui::Color32,
+    /// Opaque text-selection background that keeps text readable.
+    selection_bg: egui::Color32,
     muted: egui::Color32,
     faint: egui::Color32,
     input: egui::Color32,
@@ -247,19 +266,37 @@ struct Palette {
 
 impl Palette {
     fn dark() -> Self {
+        Self::dark_with_accent(egui::Color32::from_rgb(79, 70, 229))
+    }
+
+    fn light() -> Self {
+        Self::light_with_accent(egui::Color32::from_rgb(79, 70, 229))
+    }
+
+    fn dark_with_accent(requested: egui::Color32) -> Self {
+        let bg = egui::Color32::from_rgb(11, 14, 21);
+        let panel = egui::Color32::from_rgb(17, 21, 32);
+        let card = egui::Color32::from_rgb(21, 26, 38);
+        let accent = ensure_contrast(requested, bg, 4.5);
+        let on_accent = best_on_color(accent);
+        let accent_soft = alpha(accent, 46);
+        let soft_bg = mix(panel, accent, 46.0 / 255.0);
         Self {
             dark: true,
-            bg: egui::Color32::from_rgb(11, 14, 21),
-            panel: egui::Color32::from_rgb(17, 21, 32),
-            card: egui::Color32::from_rgb(21, 26, 38),
+            bg,
+            panel,
+            card,
             border: egui::Color32::from_rgb(40, 48, 68),
             border_strong: egui::Color32::from_rgb(58, 69, 94),
             titlebar: egui::Color32::from_rgb(13, 17, 26),
-            accent: egui::Color32::from_rgb(139, 147, 255),
-            accent_hover: egui::Color32::from_rgb(159, 166, 255),
-            accent_soft: egui::Color32::from_rgba_unmultiplied(139, 147, 255, 40),
-            on_accent: egui::Color32::from_rgb(11, 15, 28),
+            accent,
+            accent_hover: mix(accent, egui::Color32::WHITE, 0.12),
+            accent_soft,
+            on_accent,
             text: egui::Color32::from_rgb(241, 245, 249),
+            heading: egui::Color32::from_rgb(211, 220, 235),
+            nav_active_fg: ensure_contrast(mix(accent, egui::Color32::WHITE, 0.55), soft_bg, 4.5),
+            selection_bg: mix(bg, accent, 0.30),
             muted: egui::Color32::from_rgb(184, 194, 214),
             faint: egui::Color32::from_rgb(139, 151, 173),
             input: egui::Color32::from_rgb(27, 33, 48),
@@ -275,20 +312,28 @@ impl Palette {
         }
     }
 
-    fn light() -> Self {
+    fn light_with_accent(requested: egui::Color32) -> Self {
+        let bg = egui::Color32::from_rgb(245, 246, 250);
+        let card = egui::Color32::WHITE;
+        let accent = ensure_contrast(ensure_contrast(requested, card, 4.5), bg, 4.5);
+        let on_accent = best_on_color(accent);
+        let accent_soft = alpha(accent, 26);
         Self {
             dark: false,
-            bg: egui::Color32::from_rgb(245, 246, 250),
-            panel: egui::Color32::from_rgb(255, 255, 255),
-            card: egui::Color32::from_rgb(255, 255, 255),
+            bg,
+            panel: card,
+            card,
             border: egui::Color32::from_rgb(226, 230, 239),
             border_strong: egui::Color32::from_rgb(203, 213, 225),
-            titlebar: egui::Color32::from_rgb(255, 255, 255),
-            accent: egui::Color32::from_rgb(79, 70, 229),
-            accent_hover: egui::Color32::from_rgb(67, 56, 202),
-            accent_soft: egui::Color32::from_rgba_unmultiplied(79, 70, 229, 26),
-            on_accent: egui::Color32::WHITE,
+            titlebar: card,
+            accent,
+            accent_hover: mix(accent, egui::Color32::BLACK, 0.12),
+            accent_soft,
+            on_accent,
             text: egui::Color32::from_rgb(15, 23, 42),
+            heading: egui::Color32::from_rgb(27, 38, 58),
+            nav_active_fg: ensure_contrast(accent, mix(card, accent, 26.0 / 255.0), 4.5),
+            selection_bg: mix(card, accent, 0.24),
             muted: egui::Color32::from_rgb(71, 85, 105),
             faint: egui::Color32::from_rgb(100, 116, 139),
             input: egui::Color32::from_rgb(247, 248, 252),
@@ -301,6 +346,177 @@ impl Palette {
             error_bg: egui::Color32::from_rgba_unmultiplied(190, 52, 52, 23),
             close_hover: egui::Color32::from_rgb(229, 72, 77),
             close_hover_fg: egui::Color32::WHITE,
+        }
+    }
+
+    /// Full grayscale theme. Dark/light is chosen by the system theme when the
+    /// user picked Monochrome, so it still follows Windows light/dark mode.
+    fn monochrome(dark: bool) -> Self {
+        if dark {
+            let bg = egui::Color32::from_rgb(12, 12, 14);
+            let accent = egui::Color32::from_rgb(214, 214, 214);
+            Self {
+                dark: true,
+                bg,
+                panel: egui::Color32::from_rgb(20, 20, 23),
+                card: egui::Color32::from_rgb(25, 25, 29),
+                border: egui::Color32::from_rgb(46, 46, 53),
+                border_strong: egui::Color32::from_rgb(70, 70, 79),
+                titlebar: egui::Color32::from_rgb(16, 16, 19),
+                accent,
+                accent_hover: egui::Color32::from_rgb(232, 232, 232),
+                accent_soft: alpha(accent, 44),
+                on_accent: egui::Color32::from_rgb(17, 17, 17),
+                text: egui::Color32::from_rgb(241, 241, 241),
+                heading: egui::Color32::from_rgb(210, 210, 210),
+                nav_active_fg: egui::Color32::from_rgb(242, 242, 242),
+                selection_bg: mix(bg, accent, 0.26),
+                muted: egui::Color32::from_rgb(188, 188, 188),
+                faint: egui::Color32::from_rgb(140, 140, 140),
+                input: egui::Color32::from_rgb(33, 33, 33),
+                hover: egui::Color32::from_rgb(43, 43, 43),
+                active: egui::Color32::from_rgb(56, 56, 56),
+                success: accent,
+                success_bg: alpha(accent, 34),
+                warning: egui::Color32::from_rgb(230, 230, 230),
+                error: egui::Color32::from_rgb(230, 230, 230),
+                error_bg: alpha(accent, 34),
+                close_hover: egui::Color32::from_rgb(63, 63, 63),
+                close_hover_fg: egui::Color32::WHITE,
+            }
+        } else {
+            let accent = egui::Color32::from_rgb(63, 63, 63);
+            Self {
+                dark: false,
+                bg: egui::Color32::from_rgb(244, 244, 244),
+                panel: egui::Color32::WHITE,
+                card: egui::Color32::WHITE,
+                border: egui::Color32::from_rgb(226, 226, 226),
+                border_strong: egui::Color32::from_rgb(200, 200, 200),
+                titlebar: egui::Color32::WHITE,
+                accent,
+                accent_hover: egui::Color32::from_rgb(39, 39, 39),
+                accent_soft: alpha(accent, 24),
+                on_accent: egui::Color32::WHITE,
+                text: egui::Color32::from_rgb(23, 23, 23),
+                heading: egui::Color32::from_rgb(45, 45, 45),
+                nav_active_fg: egui::Color32::from_rgb(39, 39, 39),
+                selection_bg: mix(egui::Color32::WHITE, accent, 0.22),
+                muted: egui::Color32::from_rgb(82, 82, 82),
+                faint: egui::Color32::from_rgb(113, 113, 113),
+                input: egui::Color32::from_rgb(246, 246, 246),
+                hover: egui::Color32::from_rgb(239, 239, 239),
+                active: egui::Color32::from_rgb(230, 230, 230),
+                success: accent,
+                success_bg: alpha(accent, 24),
+                warning: accent,
+                error: accent,
+                error_bg: alpha(accent, 22),
+                close_hover: accent,
+                close_hover_fg: egui::Color32::WHITE,
+            }
+        }
+    }
+
+    /// Custom theme built from a background, a card/panel color, and an accent.
+    /// Text, borders, and hover surfaces are derived from the background.
+    fn custom(bg: egui::Color32, card: egui::Color32, requested: egui::Color32) -> Self {
+        let dark = relative_luminance(bg) < 0.45;
+        // Keep the card on the same light/dark side as the background so one
+        // text color stays readable on every surface.
+        let card = if dark && relative_luminance(card) >= 0.45 {
+            mix(bg, egui::Color32::WHITE, 0.12)
+        } else if !dark && relative_luminance(card) < 0.45 {
+            mix(bg, egui::Color32::WHITE, 0.7)
+        } else {
+            card
+        };
+        let text = if dark {
+            egui::Color32::from_rgb(241, 245, 249)
+        } else {
+            egui::Color32::from_rgb(15, 23, 42)
+        };
+        let accent = ensure_contrast(requested, card, 4.5);
+        let on_accent = best_on_color(accent);
+        let accent_soft = alpha(accent, if dark { 44 } else { 26 });
+        let soft_bg = mix(card, accent, if dark { 0.17 } else { 0.10 });
+        let (success, success_bg, warning, error, error_bg) = if dark {
+            (
+                egui::Color32::from_rgb(78, 219, 164),
+                egui::Color32::from_rgba_unmultiplied(78, 219, 164, 31),
+                egui::Color32::from_rgb(242, 195, 107),
+                egui::Color32::from_rgb(255, 123, 114),
+                egui::Color32::from_rgba_unmultiplied(255, 123, 114, 31),
+            )
+        } else {
+            (
+                egui::Color32::from_rgb(18, 128, 92),
+                egui::Color32::from_rgba_unmultiplied(18, 128, 92, 26),
+                egui::Color32::from_rgb(154, 100, 0),
+                egui::Color32::from_rgb(190, 52, 52),
+                egui::Color32::from_rgba_unmultiplied(190, 52, 52, 23),
+            )
+        };
+        Self {
+            dark,
+            bg,
+            panel: mix(bg, card, 0.55),
+            card,
+            border: mix(card, text, if dark { 0.14 } else { 0.12 }),
+            border_strong: mix(card, text, if dark { 0.26 } else { 0.22 }),
+            titlebar: mix(bg, card, 0.40),
+            accent,
+            accent_hover: mix(accent, if dark { egui::Color32::WHITE } else { egui::Color32::BLACK }, 0.12),
+            accent_soft,
+            on_accent,
+            text,
+            heading: mix(text, bg, 0.12),
+            nav_active_fg: if dark {
+                ensure_contrast(mix(accent, egui::Color32::WHITE, 0.55), soft_bg, 4.5)
+            } else {
+                accent
+            },
+            selection_bg: if dark {
+                mix(bg, accent, 0.30)
+            } else {
+                mix(card, accent, 0.24)
+            },
+            muted: ensure_contrast(mix(text, bg, 0.22), card, 4.5),
+            faint: mix(text, bg, 0.38),
+            input: mix(card, text, if dark { 0.06 } else { 0.035 }),
+            hover: mix(card, text, if dark { 0.11 } else { 0.07 }),
+            active: mix(card, text, if dark { 0.17 } else { 0.11 }),
+            success,
+            success_bg,
+            warning,
+            error,
+            error_bg,
+            close_hover: egui::Color32::from_rgb(229, 72, 77),
+            close_hover_fg: egui::Color32::WHITE,
+        }
+    }
+
+    /// Build the active palette from settings. `system_theme` is the resolved
+    /// Windows app theme for System/Monochrome preferences.
+    fn from_config(cfg: &Config, system_theme: egui::Theme) -> Self {
+        let accent = parse_hex_color(&cfg.accent).unwrap_or_else(default_accent);
+        let system_dark = system_theme == egui::Theme::Dark;
+        match cfg.theme.as_str() {
+            "monochrome" => Self::monochrome(system_dark),
+            "custom" => Self::custom(
+                parse_hex_color(&cfg.custom_bg).unwrap_or(egui::Color32::from_rgb(245, 246, 250)),
+                parse_hex_color(&cfg.custom_card).unwrap_or(egui::Color32::WHITE),
+                accent,
+            ),
+            "light" => Self::light_with_accent(accent),
+            "dark" => Self::dark_with_accent(accent),
+            _ => {
+                if system_dark {
+                    Self::dark_with_accent(accent)
+                } else {
+                    Self::light_with_accent(accent)
+                }
+            }
         }
     }
 
@@ -333,6 +549,79 @@ fn alpha(color: egui::Color32, a: u8) -> egui::Color32 {
     egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), a)
 }
 
+fn default_accent() -> egui::Color32 {
+    parse_hex_color(DEFAULT_ACCENT_HEX).unwrap_or(egui::Color32::from_rgb(79, 70, 229))
+}
+
+fn parse_hex_color(input: &str) -> Option<egui::Color32> {
+    let normalized = config::normalize_hex_color(input)?;
+    let bytes = normalized.as_bytes();
+    let r = u8::from_str_radix(std::str::from_utf8(&bytes[1..3]).ok()?, 16).ok()?;
+    let g = u8::from_str_radix(std::str::from_utf8(&bytes[3..5]).ok()?, 16).ok()?;
+    let b = u8::from_str_radix(std::str::from_utf8(&bytes[5..7]).ok()?, 16).ok()?;
+    Some(egui::Color32::from_rgb(r, g, b))
+}
+
+fn color_to_hex(color: egui::Color32) -> String {
+    format!("#{:02x}{:02x}{:02x}", color.r(), color.g(), color.b())
+}
+
+/// Opaque blend of two colors (`t` = 0 gives `a`, `t` = 1 gives `b`).
+fn mix(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let c = |x: u8, y: u8| -> u8 { (x as f32 * (1.0 - t) + y as f32 * t).round() as u8 };
+    egui::Color32::from_rgb(c(a.r(), b.r()), c(a.g(), b.g()), c(a.b(), b.b()))
+}
+
+fn relative_luminance(color: egui::Color32) -> f32 {
+    let channel = |v: u8| -> f32 {
+        let c = v as f32 / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
+}
+
+fn contrast_ratio(a: egui::Color32, b: egui::Color32) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn best_on_color(background: egui::Color32) -> egui::Color32 {
+    let white = egui::Color32::WHITE;
+    let ink = egui::Color32::BLACK;
+    if contrast_ratio(white, background) >= contrast_ratio(ink, background) {
+        white
+    } else {
+        ink
+    }
+}
+
+/// Shift `color` toward white (dark background) or black (light background)
+/// until it reaches `min_ratio` contrast against `background`.
+fn ensure_contrast(color: egui::Color32, background: egui::Color32, min_ratio: f32) -> egui::Color32 {
+    if contrast_ratio(color, background) >= min_ratio {
+        return color;
+    }
+    let target = if relative_luminance(background) < 0.5 {
+        egui::Color32::WHITE
+    } else {
+        egui::Color32::BLACK
+    };
+    for step in 1..=100 {
+        let candidate = mix(color, target, step as f32 / 100.0);
+        if contrast_ratio(candidate, background) >= min_ratio {
+            return candidate;
+        }
+    }
+    target
+}
+
 fn visuals_for(p: &Palette) -> egui::Visuals {
     let mut v = if p.dark {
         egui::Visuals::dark()
@@ -352,8 +641,11 @@ fn visuals_for(p: &Palette) -> egui::Visuals {
     v.hyperlink_color = p.accent;
     v.warn_fg_color = p.warning;
     v.error_fg_color = p.error;
-    v.selection.bg_fill = p.accent;
-    v.selection.stroke = egui::Stroke::new(1.0_f32, p.on_accent);
+    // Text selection keeps a readable opaque tint instead of solid accent, so
+    // both body and muted text stay high-contrast when highlighted. The stroke
+    // color remains the accent for focused text-field borders.
+    v.selection.bg_fill = p.selection_bg;
+    v.selection.stroke = egui::Stroke::new(1.0_f32, p.accent);
     v.button_frame = true;
     v.striped = false;
     v.slider_trailing_fill = true;
@@ -397,55 +689,59 @@ fn visuals_for(p: &Palette) -> egui::Visuals {
     v
 }
 
+fn apply_style_spacing(style: &mut egui::Style) {
+    style.text_styles.insert(
+        egui::TextStyle::Heading,
+        egui::FontId::new(27.0, heading_family()),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Body,
+        egui::FontId::new(15.0, egui::FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Button,
+        egui::FontId::new(15.0, egui::FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Small,
+        egui::FontId::new(13.0, egui::FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Monospace,
+        egui::FontId::new(13.0, egui::FontFamily::Monospace),
+    );
+    style.spacing.item_spacing = egui::vec2(12.0, 10.0);
+    style.spacing.button_padding = egui::vec2(16.0, 8.0);
+    style.spacing.interact_size = egui::vec2(42.0, 34.0);
+    style.spacing.combo_width = 320.0;
+    style.spacing.slider_width = 200.0;
+    style.spacing.indent = 20.0;
+    // Always-visible minimal scrollbar strip on the right edge. It widens
+    // from 3 px to 9 px on hover and stays draggable.
+    style.spacing.scroll.floating = true;
+    style.spacing.scroll.bar_width = SCROLLBAR_EXPANDED_WIDTH;
+    style.spacing.scroll.floating_width = SCROLLBAR_COLLAPSED_WIDTH;
+    style.spacing.scroll.floating_allocated_width = 12.0;
+    style.spacing.scroll.foreground_color = true;
+    style.spacing.scroll.bar_inner_margin = 2.0;
+    style.spacing.scroll.bar_outer_margin = 1.0;
+    style.spacing.scroll.dormant_handle_opacity = 0.55;
+    style.spacing.scroll.active_handle_opacity = 0.72;
+    style.spacing.scroll.interact_handle_opacity = 0.96;
+    style.spacing.scroll.dormant_background_opacity = 0.0;
+    style.spacing.scroll.active_background_opacity = 0.08;
+    style.spacing.scroll.interact_background_opacity = 0.14;
+    style.spacing.window_margin = egui::Margin::same(14);
+    style.spacing.menu_margin = egui::Margin::same(8);
+}
+
 fn configure_egui(ctx: &egui::Context) {
     install_fonts(ctx);
     for theme in [egui::Theme::Dark, egui::Theme::Light] {
         let palette = Palette::for_theme(theme);
         ctx.style_mut_of(theme, |style| {
             style.visuals = visuals_for(&palette);
-            style.text_styles.insert(
-                egui::TextStyle::Heading,
-                egui::FontId::new(28.0, heading_family()),
-            );
-            style.text_styles.insert(
-                egui::TextStyle::Body,
-                egui::FontId::new(15.0, egui::FontFamily::Proportional),
-            );
-            style.text_styles.insert(
-                egui::TextStyle::Button,
-                egui::FontId::new(15.0, egui::FontFamily::Proportional),
-            );
-            style.text_styles.insert(
-                egui::TextStyle::Small,
-                egui::FontId::new(13.0, egui::FontFamily::Proportional),
-            );
-            style.text_styles.insert(
-                egui::TextStyle::Monospace,
-                egui::FontId::new(13.0, egui::FontFamily::Monospace),
-            );
-            style.spacing.item_spacing = egui::vec2(12.0, 10.0);
-            style.spacing.button_padding = egui::vec2(16.0, 8.0);
-            style.spacing.interact_size = egui::vec2(42.0, 34.0);
-            style.spacing.combo_width = 320.0;
-            style.spacing.slider_width = 200.0;
-            style.spacing.indent = 20.0;
-            // Always-visible minimal scrollbar strip on the right edge. It
-            // widens from 3 px to 9 px on hover and stays draggable.
-            style.spacing.scroll.floating = true;
-            style.spacing.scroll.bar_width = SCROLLBAR_EXPANDED_WIDTH;
-            style.spacing.scroll.floating_width = SCROLLBAR_COLLAPSED_WIDTH;
-            style.spacing.scroll.floating_allocated_width = 12.0;
-            style.spacing.scroll.foreground_color = true;
-            style.spacing.scroll.bar_inner_margin = 2.0;
-            style.spacing.scroll.bar_outer_margin = 1.0;
-            style.spacing.scroll.dormant_handle_opacity = 0.55;
-            style.spacing.scroll.active_handle_opacity = 0.72;
-            style.spacing.scroll.interact_handle_opacity = 0.96;
-            style.spacing.scroll.dormant_background_opacity = 0.0;
-            style.spacing.scroll.active_background_opacity = 0.08;
-            style.spacing.scroll.interact_background_opacity = 0.14;
-            style.spacing.window_margin = egui::Margin::same(14);
-            style.spacing.menu_margin = egui::Margin::same(8);
+            apply_style_spacing(style);
         });
     }
     // Keep glyphs on whole physical pixels so text stays crisp, and scroll a
@@ -456,13 +752,41 @@ fn configure_egui(ctx: &egui::Context) {
     });
 }
 
-fn apply_theme_pref(ctx: &egui::Context, theme: &str) {
-    let pref = match theme {
+/// Re-apply widget visuals for both base themes whenever the theme, accent, or
+/// custom colors change. Everything else in the style stays as configured.
+fn apply_config_style(ctx: &egui::Context, cfg: &Config) {
+    for base in [egui::Theme::Light, egui::Theme::Dark] {
+        let palette = Palette::from_config(cfg, base);
+        let theme = if palette.dark {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        };
+        ctx.style_mut_of(theme, |style| {
+            style.visuals = visuals_for(&palette);
+        });
+    }
+}
+
+fn theme_preference(cfg: &Config) -> egui::ThemePreference {
+    match cfg.theme.as_str() {
         "light" => egui::ThemePreference::Light,
         "dark" => egui::ThemePreference::Dark,
+        "custom" => {
+            let bg = parse_hex_color(&cfg.custom_bg)
+                .unwrap_or(egui::Color32::from_rgb(245, 246, 250));
+            if relative_luminance(bg) < 0.45 {
+                egui::ThemePreference::Dark
+            } else {
+                egui::ThemePreference::Light
+            }
+        }
         _ => egui::ThemePreference::System,
-    };
-    ctx.set_theme(pref);
+    }
+}
+
+fn apply_theme_pref(ctx: &egui::Context, cfg: &Config) {
+    ctx.set_theme(theme_preference(cfg));
 }
 
 // ---------------------------------------------------------------------------
@@ -499,6 +823,9 @@ enum Action {
     },
     DisableRecommendations,
     SetTheme(String),
+    SetAccent(String),
+    SetCustomBg(String),
+    SetCustomCard(String),
     SetCloseToTray(bool),
     SetStartupMode(String),
 }
@@ -515,10 +842,20 @@ impl Action {
                 | Action::AutoSaveRecommendations { .. }
                 | Action::DisableRecommendations
                 | Action::SetTheme(_)
+                | Action::SetAccent(_)
+                | Action::SetCustomBg(_)
+                | Action::SetCustomCard(_)
                 | Action::SetCloseToTray(_)
                 | Action::SetStartupMode(_)
         )
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PickTarget {
+    Accent,
+    Bg,
+    Card,
 }
 
 struct EnrollJob {
@@ -565,6 +902,12 @@ struct GuiApp {
     #[cfg(windows)]
     window_hwnd: usize,
     rec_days_dirty: bool,
+    accent_hex: String,
+    custom_bg_hex: String,
+    custom_card_hex: String,
+    pick_target: Option<PickTarget>,
+    pick_wait_release: bool,
+    pick_color: Option<egui::Color32>,
 }
 
 impl GuiApp {
@@ -618,6 +961,12 @@ impl GuiApp {
             #[cfg(windows)]
             window_hwnd: 0,
             rec_days_dirty: false,
+            accent_hex: String::new(),
+            custom_bg_hex: String::new(),
+            custom_card_hex: String::new(),
+            pick_target: None,
+            pick_wait_release: false,
+            pick_color: None,
         };
         app.refresh_devices();
         app.refresh(true);
@@ -630,12 +979,42 @@ impl GuiApp {
         self.status_time = Instant::now();
     }
 
+    fn appearance_key(&self) -> String {
+        format!(
+            "{}|{}|{}|{}",
+            self.cfg.theme, self.cfg.accent, self.cfg.custom_bg, self.cfg.custom_card
+        )
+    }
+
     fn sync_theme(&mut self, ctx: &egui::Context) {
-        if self.applied_theme != self.cfg.theme {
-            apply_theme_pref(ctx, &self.cfg.theme);
-            self.applied_theme = self.cfg.theme.clone();
+        let key = self.appearance_key();
+        if self.applied_theme != key {
+            apply_theme_pref(ctx, &self.cfg);
+            apply_config_style(ctx, &self.cfg);
+            self.applied_theme = key;
             ctx.request_repaint();
         }
+    }
+
+    fn sync_appearance_form(&mut self) {
+        self.accent_hex = self.cfg.accent.clone();
+        self.custom_bg_hex = self.cfg.custom_bg.clone();
+        self.custom_card_hex = self.cfg.custom_card.clone();
+    }
+
+    fn save_color_setting(&mut self, which: PickTarget, value: &str) -> Result<()> {
+        let normalized = config::normalize_hex_color(value)
+            .ok_or_else(|| anyhow!("invalid color '{}' - use #rrggbb", value))?;
+        let mut cfg = self.cfg.clone();
+        match which {
+            PickTarget::Accent => cfg.accent = normalized,
+            PickTarget::Bg => cfg.custom_bg = normalized,
+            PickTarget::Card => cfg.custom_card = normalized,
+        }
+        cfg.sanitize();
+        cfg.save(&self.settings_path)?;
+        self.cfg = cfg;
+        Ok(())
     }
 
     fn refresh_devices(&mut self) {
@@ -653,7 +1032,10 @@ impl GuiApp {
 
     fn reload_cfg(&mut self) {
         match Config::load(&self.settings_path) {
-            Ok(cfg) => self.cfg = cfg,
+            Ok(cfg) => {
+                self.cfg = cfg;
+                self.sync_appearance_form();
+            }
             Err(e) => {
                 self.error = Some(format!("Could not read settings: {:#}", e));
                 self.status = None;
@@ -1148,7 +1530,10 @@ impl GuiApp {
             ),
             Action::SetTheme(theme) => (|| {
                 let normalized = theme.trim().to_ascii_lowercase();
-                if !matches!(normalized.as_str(), "system" | "light" | "dark") {
+                if !matches!(
+                    normalized.as_str(),
+                    "system" | "light" | "dark" | "monochrome" | "custom"
+                ) {
                     return Err(anyhow!("unknown theme '{}'", theme));
                 }
                 let mut cfg = self.cfg.clone();
@@ -1158,6 +1543,15 @@ impl GuiApp {
                 self.cfg = cfg;
                 Ok(String::new())
             })(),
+            Action::SetAccent(hex) => self
+                .save_color_setting(PickTarget::Accent, &hex)
+                .map(|_| String::new()),
+            Action::SetCustomBg(hex) => self
+                .save_color_setting(PickTarget::Bg, &hex)
+                .map(|_| String::new()),
+            Action::SetCustomCard(hex) => self
+                .save_color_setting(PickTarget::Card, &hex)
+                .map(|_| String::new()),
             Action::SetCloseToTray(enabled) => (|| {
                 if enabled && !self.tray_available() {
                     return Err(anyhow!(
@@ -1212,11 +1606,114 @@ impl GuiApp {
             Err(e) => {
                 self.error = Some(format!("{:#}", e));
                 self.status = None;
-                // Realign the recommendation form with persisted settings so
-                // an auto-save failure cannot leave the UI out of sync.
+                // Realign editable forms with persisted settings so a failed
+                // save cannot leave the UI out of sync.
                 self.sync_recommendation_form();
+                self.sync_appearance_form();
                 self.refresh_live();
             }
+        }
+    }
+
+    fn cancel_picker(&mut self) {
+        if self.pick_target.is_some() {
+            self.set_window_topmost(false);
+        }
+        self.pick_target = None;
+        self.pick_wait_release = false;
+        self.pick_color = None;
+    }
+
+    /// Keep the app visible over other windows while the eyedropper is active
+    /// so its live color preview banner can be seen while sampling the screen.
+    #[cfg(windows)]
+    fn set_window_topmost(&self, topmost: bool) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE,
+            SWP_NOMOVE, SWP_NOSIZE,
+        };
+        let title: Vec<u16> = "Microphone Utilities"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+            if hwnd.is_null() {
+                return;
+            }
+            let insert_after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+            SetWindowPos(
+                hwnd,
+                insert_after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn set_window_topmost(&self, _topmost: bool) {}
+
+    /// Poll the desktop while the eyedropper is active. After the Start click
+    /// is released, the next left click on any screen pixel picks that color;
+    /// right-click or Esc cancels.
+    fn poll_screen_picker(&mut self, ctx: &egui::Context) -> Option<Action> {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::POINT;
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
+            };
+            use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+            let mut pt = POINT { x: 0, y: 0 };
+            unsafe {
+                GetCursorPos(&mut pt);
+            }
+            let is_down = |vk: u16| -> bool {
+                unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
+            };
+            let lmb = is_down(VK_LBUTTON);
+            let cancel = is_down(VK_RBUTTON) || is_down(VK_ESCAPE);
+            if self.pick_wait_release {
+                self.set_window_topmost(true);
+                if lmb {
+                    ctx.request_repaint_after(Duration::from_millis(30));
+                    return None;
+                }
+                self.pick_wait_release = false;
+            }
+            if cancel {
+                self.cancel_picker();
+                ctx.request_repaint();
+                return None;
+            }
+            if !lmb {
+                if let Some(color) = screen_pixel_color(pt.x, pt.y) {
+                    self.pick_color = Some(color);
+                }
+                ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                ctx.request_repaint_after(Duration::from_millis(30));
+                return None;
+            }
+            let color = screen_pixel_color(pt.x, pt.y).or(self.pick_color)?;
+            let hex = color_to_hex(color);
+            let target = self.pick_target?;
+            self.cancel_picker();
+            ctx.request_repaint();
+            Some(match target {
+                PickTarget::Accent => Action::SetAccent(hex),
+                PickTarget::Bg => Action::SetCustomBg(hex),
+                PickTarget::Card => Action::SetCustomCard(hex),
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = ctx;
+            self.cancel_picker();
+            None
         }
     }
 
@@ -1332,6 +1829,7 @@ impl GuiApp {
         let icon_id = self.icon_tex.id();
         egui::TopBottomPanel::top("mu_titlebar")
             .exact_height(50.0)
+            .show_separator_line(false)
             .frame(
                 egui::Frame::new()
                     .fill(p.titlebar)
@@ -1339,6 +1837,12 @@ impl GuiApp {
             )
             .show(ctx, |ui| {
                 let full = ui.max_rect();
+                let border_rect = egui::Rect::from_min_max(
+                    egui::pos2(full.min.x, full.max.y - 1.0),
+                    full.max,
+                );
+                ui.painter()
+                    .rect_filled(border_rect, egui::CornerRadius::ZERO, p.border);
                 let controls_w = 3.0 * 46.0;
                 let drag_rect = egui::Rect::from_min_max(
                     full.min,
@@ -1410,57 +1914,61 @@ impl GuiApp {
                     },
                 );
 
-                let ctrl_rect = egui::Rect::from_min_max(
-                    egui::pos2(full.max.x - controls_w, full.min.y),
-                    full.max,
-                );
-                ui.scope_builder(egui::UiBuilder::new().max_rect(ctrl_rect), |ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if caption_button(
-                            ui,
-                            p,
-                            CaptionIcon::Close,
-                            p.close_hover,
-                            p.close_hover_fg,
-                        )
-                        .on_hover_text("Close")
-                        .clicked()
-                        {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                        let maximized = self.maximized_rect.is_some();
-                        let (icon, tip) = if maximized {
-                            (CaptionIcon::Restore, "Restore")
-                        } else {
-                            (CaptionIcon::Maximize, "Maximize")
-                        };
-                        if caption_button(ui, p, icon, p.hover, p.text)
-                            .on_hover_text(tip)
-                            .clicked()
-                        {
-                            self.toggle_maximize();
-                        }
-                        let min_tip = if self.cfg.close_to_tray && self.tray_available() {
-                            "Minimize to tray"
-                        } else {
-                            "Minimize"
-                        };
-                        if caption_button(ui, p, CaptionIcon::Minimize, p.hover, p.text)
-                            .on_hover_text(min_tip)
-                            .clicked()
-                        {
-                            self.minimize_window(ctx);
-                        }
-                    });
-                });
+                // Caption buttons are placed from the exact titlebar rect so
+                // they touch the top/right window edges and the hover fill
+                // covers the whole button. No layout centering can push them
+                // outside the window or leave a gap above the icon.
+                let btn_w = 46.0;
+                let btn_h = full.height();
+                let button_rect = |index: f32| {
+                    egui::Rect::from_min_size(
+                        egui::pos2(
+                            full.max.x - btn_w * index,
+                            full.min.y,
+                        ),
+                        egui::vec2(btn_w, btn_h),
+                    )
+                };
+                let close_rect = button_rect(1.0);
+                if caption_button(
+                    ui,
+                    p,
+                    CaptionIcon::Close,
+                    close_rect,
+                    p.close_hover,
+                    p.close_hover_fg,
+                )
+                .on_hover_text("Close")
+                .clicked()
+                {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                let maximized = self.maximized_rect.is_some();
+                let (icon, tip) = if maximized {
+                    (CaptionIcon::Restore, "Restore")
+                } else {
+                    (CaptionIcon::Maximize, "Maximize")
+                };
+                let max_rect = button_rect(2.0);
+                if caption_button(ui, p, icon, max_rect, p.hover, p.text)
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    self.toggle_maximize();
+                }
+                let min_tip = if self.cfg.close_to_tray && self.tray_available() {
+                    "Minimize to tray"
+                } else {
+                    "Minimize"
+                };
+                let min_rect = button_rect(3.0);
+                if caption_button(ui, p, CaptionIcon::Minimize, min_rect, p.hover, p.text)
+                    .on_hover_text(min_tip)
+                    .clicked()
+                {
+                    self.minimize_window(ctx);
+                }
 
-                let border_rect = egui::Rect::from_min_max(
-                    egui::pos2(full.min.x, full.max.y - 1.0),
-                    full.max,
-                );
-                ui.painter()
-                    .rect_filled(border_rect, egui::CornerRadius::ZERO, p.border);
             });
     }
 
@@ -1594,7 +2102,7 @@ impl GuiApp {
                             "Processor is stopped"
                         },
                         18.0,
-                        p.text,
+                        p.heading,
                     ));
                     ui.label(
                         egui::RichText::new(if self.live_running {
@@ -1934,7 +2442,7 @@ impl GuiApp {
                     ui.label(title_text(
                         "Recording your voice... keep talking normally.",
                         16.0,
-                        p.text,
+                        p.heading,
                     ));
                     ui.add_space(12.0);
                     ui.add(
@@ -2065,13 +2573,22 @@ impl GuiApp {
         for f in features::catalog() {
             let installed = self.state.is_installed(f.id);
             card(ui, p, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(title_text(f.name, 17.0, p.text));
+                // Title and identifier on their own line, badges on a separate
+                // row, then description and footer. This keeps the Features
+                // section open and readable instead of cramming everything
+                // onto one crowded line.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.label(title_text(f.name, 17.0, p.heading));
                     ui.label(
                         egui::RichText::new(format!("({})", f.id))
-                            .size(12.0)
-                            .color(p.muted),
+                            .size(12.5)
+                            .color(p.faint),
                     );
+                });
+                ui.add_space(12.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                     if f.core {
                         badge(ui, p, "Core", p.input, p.muted);
                     }
@@ -2088,13 +2605,15 @@ impl GuiApp {
                         badge(ui, p, "Unused", p.input, p.warning);
                     }
                 });
-                ui.add_space(6.0);
+                ui.add_space(14.0);
                 ui.label(
                     egui::RichText::new(f.description)
                         .size(14.0)
                         .color(p.muted),
                 );
-                ui.add_space(12.0);
+                ui.add_space(18.0);
+                ui.separator();
+                ui.add_space(16.0);
                 ui.horizontal(|ui| {
                     if installed {
                         let last = self
@@ -2120,6 +2639,11 @@ impl GuiApp {
                             },
                         );
                     } else if f.available {
+                        ui.label(
+                            egui::RichText::new("Not installed yet.")
+                                .size(13.0)
+                                .color(p.muted),
+                        );
                         ui.with_layout(
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
@@ -2128,10 +2652,16 @@ impl GuiApp {
                                 }
                             },
                         );
+                    } else {
+                        ui.label(
+                            egui::RichText::new("Not available in this build.")
+                                .size(13.0)
+                                .color(p.muted),
+                        );
                     }
                 });
             });
-            ui.add_space(18.0);
+            ui.add_space(16.0);
         }
     }
 
@@ -2150,7 +2680,7 @@ impl GuiApp {
         );
         card(ui, p, |ui| {
             ui.horizontal(|ui| {
-                ui.label(title_text("Update status", 17.0, p.text));
+                ui.label(title_text("Update status", 17.0, p.heading));
                 if let Some(v) = &self.update.latest_version {
                     ui.label(
                         egui::RichText::new(format!("Latest release: v{}", v))
@@ -2301,7 +2831,7 @@ impl GuiApp {
                     ui.label(title_text(
                         &format!("Uninstall unused feature: {}?", r.name),
                         17.0,
-                        p.text,
+                        p.heading,
                     ));
                     ui.add_space(4.0);
                     ui.label(
@@ -2318,7 +2848,7 @@ impl GuiApp {
             }
         }
         card(ui, p, |ui| {
-            ui.label(title_text("Recommendation settings", 17.0, p.text));
+            ui.label(title_text("Recommendation settings", 17.0, p.heading));
             ui.add_space(5.0);
             ui.label(
                 egui::RichText::new(
@@ -2429,11 +2959,11 @@ impl GuiApp {
         );
 
         card(ui, p, |ui| {
-            ui.label(title_text("Theme", 17.0, p.text));
+            ui.label(title_text("Theme", 17.0, p.heading));
             ui.add_space(5.0);
             ui.label(
                 egui::RichText::new(
-                    "Choose how the app looks. System follows your Windows app theme.",
+                    "Choose how the app looks. System follows your Windows app theme. Monochrome removes all color.",
                 )
                 .size(14.0)
                 .color(p.muted),
@@ -2441,29 +2971,158 @@ impl GuiApp {
             ui.add_space(14.0);
             let current = self.cfg.theme.clone();
             let theme_w = ((ui.available_width() - 24.0) / 3.0).max(140.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
-                let system_preview = if p.dark {
-                    ThemePreview::Dark
-                } else {
-                    ThemePreview::Light
-                };
-                for (id, title, desc, preview) in [
-                    ("system", "System", "Follow Windows", system_preview),
-                    ("light", "Light", "Bright surfaces", ThemePreview::Light),
-                    ("dark", "Dark", "Low light", ThemePreview::Dark),
-                ] {
-                    let selected = current == id;
-                    if theme_choice(ui, p, theme_w, selected, title, desc, preview).clicked() {
-                        actions.push(Action::SetTheme(id.to_string()));
+            let accent = parse_hex_color(&self.cfg.accent).unwrap_or_else(default_accent);
+            let light_p = Palette::light_with_accent(accent);
+            let dark_p = Palette::dark_with_accent(accent);
+            let mono_p = Palette::monochrome(p.dark);
+            let custom_p = Palette::custom(
+                parse_hex_color(&self.cfg.custom_bg).unwrap_or(light_p.bg),
+                parse_hex_color(&self.cfg.custom_card).unwrap_or(light_p.card),
+                accent,
+            );
+            let preview_of = |pal: &Palette| ThemePreview {
+                bg: pal.bg,
+                panel: pal.card,
+                border: pal.border,
+                accent: pal.accent,
+                line: pal.border_strong,
+            };
+            let system_theme = ui
+                .ctx()
+                .input(|i| i.raw.system_theme)
+                .unwrap_or(if p.dark { egui::Theme::Dark } else { egui::Theme::Light });
+            let system_p = Palette::from_config(
+                &Config {
+                    theme: "system".to_string(),
+                    ..self.cfg.clone()
+                },
+                system_theme,
+            );
+            let cards: [(&str, &str, &str, ThemePreview); 5] = [
+                ("system", "System", "Follow Windows", preview_of(&system_p)),
+                ("light", "Light", "Bright surfaces", preview_of(&light_p)),
+                ("dark", "Dark", "Low light", preview_of(&dark_p)),
+                ("monochrome", "Monochrome", "Grayscale only", preview_of(&mono_p)),
+                ("custom", "Custom", "Your own colors", preview_of(&custom_p)),
+            ];
+            for row in cards.chunks(3) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    for (id, title, desc, preview) in row {
+                        let selected = current == *id;
+                        if theme_choice(ui, p, theme_w, selected, title, desc, *preview).clicked() {
+                            actions.push(Action::SetTheme(id.to_string()));
+                        }
                     }
-                }
-            });
+                });
+                ui.add_space(8.0);
+            }
         });
 
         ui.add_space(18.0);
         card(ui, p, |ui| {
-            ui.label(title_text("Window and tray", 17.0, p.text));
+            ui.label(title_text("Accent color", 17.0, p.heading));
+            ui.add_space(5.0);
+            ui.label(
+                egui::RichText::new(
+                    "Pick a highlight color for buttons, links, sliders, and selected items.",
+                )
+                .size(14.0)
+                .color(p.muted),
+            );
+            ui.add_space(14.0);
+            let current_accent = self.cfg.accent.clone();
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+                for (name, hex) in ACCENT_PRESETS {
+                    let color = parse_hex_color(hex)
+                        .unwrap_or_else(|| egui::Color32::from_rgb(79, 70, 229));
+                    let selected = current_accent.eq_ignore_ascii_case(hex);
+                    if accent_swatch(ui, p, color, selected)
+                        .on_hover_text(name)
+                        .clicked()
+                        {
+                            actions.push(Action::SetAccent(hex.to_string()));
+                        }
+                }
+            });
+            ui.add_space(16.0);
+            color_setting_row(
+                ui,
+                p,
+                "Custom color",
+                &mut self.accent_hex,
+                &self.cfg.accent,
+                PickTarget::Accent,
+                &mut self.pick_target,
+                &mut self.pick_wait_release,
+                &mut self.pick_color,
+                actions,
+            );
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(
+                    "Pick from screen samples any pixel on your desktop. Left-click to pick a color; right-click or Esc cancels.",
+                )
+                .size(13.0)
+                .color(p.muted),
+            );
+            if self.cfg.theme == "monochrome" {
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(
+                        "The Monochrome theme ignores the accent color and uses grays only.",
+                    )
+                    .size(13.0)
+                    .color(p.warning),
+                );
+            }
+        });
+
+        if self.cfg.theme == "custom" {
+            ui.add_space(18.0);
+            card(ui, p, |ui| {
+                ui.label(title_text("Custom theme colors", 17.0, p.heading));
+                ui.add_space(5.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Choose the window background and card color. Text, borders, and hover colors adjust automatically from the background.",
+                    )
+                    .size(14.0)
+                    .color(p.muted),
+                );
+                ui.add_space(16.0);
+                color_setting_row(
+                    ui,
+                    p,
+                    "Background",
+                    &mut self.custom_bg_hex,
+                    &self.cfg.custom_bg,
+                    PickTarget::Bg,
+                    &mut self.pick_target,
+                    &mut self.pick_wait_release,
+                    &mut self.pick_color,
+                    actions,
+                );
+                ui.add_space(12.0);
+                color_setting_row(
+                    ui,
+                    p,
+                    "Card and panel",
+                    &mut self.custom_card_hex,
+                    &self.cfg.custom_card,
+                    PickTarget::Card,
+                    &mut self.pick_target,
+                    &mut self.pick_wait_release,
+                    &mut self.pick_color,
+                    actions,
+                );
+            });
+        }
+
+        ui.add_space(18.0);
+        card(ui, p, |ui| {
+            ui.label(title_text("Window and tray", 17.0, p.heading));
             ui.add_space(5.0);
             ui.label(
                 egui::RichText::new("Control what happens when you minimize or close the app window.")
@@ -2495,7 +3154,7 @@ impl GuiApp {
 
         ui.add_space(18.0);
         card(ui, p, |ui| {
-            ui.label(title_text("Start with Windows", 17.0, p.text));
+            ui.label(title_text("Start with Windows", 17.0, p.heading));
             ui.add_space(5.0);
             ui.label(
                 egui::RichText::new("Choose what runs when you sign in. No app window opens at sign-in.")
@@ -2545,7 +3204,7 @@ impl GuiApp {
 
         ui.add_space(18.0);
         card(ui, p, |ui| {
-            ui.label(title_text("About", 17.0, p.text));
+            ui.label(title_text("About", 17.0, p.heading));
             ui.add_space(5.0);
             ui.label(
                 egui::RichText::new(format!(
@@ -2594,7 +3253,7 @@ fn stat_tile(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str) {
                 .truncate(),
             );
             ui.add_space(3.0);
-            ui.add(egui::Label::new(title_text(value, 19.0, p.text)).truncate());
+            ui.add(egui::Label::new(title_text(value, 19.0, p.heading)).truncate());
         });
 }
 
@@ -2658,7 +3317,7 @@ fn card<R>(ui: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::Ui) -> R)
 }
 
 fn page_heading(ui: &mut egui::Ui, p: &Palette, title: &str, subtitle: &str) {
-    ui.label(title_text(title, 28.0, p.text));
+    ui.label(title_text(title, 27.0, p.heading));
     ui.add_space(5.0);
     ui.label(
         egui::RichText::new(subtitle)
@@ -2670,7 +3329,7 @@ fn page_heading(ui: &mut egui::Ui, p: &Palette, title: &str, subtitle: &str) {
 
 fn section_heading(ui: &mut egui::Ui, p: &Palette, title: &str) {
     ui.add_space(26.0);
-    ui.label(title_text(title, 17.0, p.text));
+    ui.label(title_text(title, 17.0, p.heading));
     ui.add_space(12.0);
 }
 
@@ -2679,10 +3338,124 @@ fn badge(ui: &mut egui::Ui, p: &Palette, text: &str, fill: egui::Color32, fg: eg
     egui::Frame::new()
         .fill(fill)
         .corner_radius(egui::CornerRadius::same(11))
-        .inner_margin(egui::Margin::symmetric(8, 3))
+        .inner_margin(egui::Margin::symmetric(10, 4))
         .show(ui, |ui| {
             ui.label(egui::RichText::new(text).size(12.0).color(fg));
         });
+}
+
+fn color_preview(ui: &mut egui::Ui, p: &Palette, color: egui::Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
+    ui.painter().rect(
+        rect.shrink(1.0),
+        egui::CornerRadius::same(9),
+        color,
+        egui::Stroke::new(1.0_f32, p.border_strong),
+        egui::StrokeKind::Inside,
+    );
+}
+
+fn accent_swatch(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    color: egui::Color32,
+    selected: bool,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::click());
+    let painter = ui.painter();
+    let fill_rect = rect.shrink(if selected { 5.0 } else { 2.0 });
+    painter.rect(
+        fill_rect,
+        egui::CornerRadius::same(9),
+        color,
+        egui::Stroke::new(1.0_f32, p.border_strong),
+        egui::StrokeKind::Inside,
+    );
+    if selected {
+        painter.rect_stroke(
+            rect.shrink(1.0),
+            egui::CornerRadius::same(11),
+            egui::Stroke::new(2.0_f32, p.text),
+            egui::StrokeKind::Inside,
+        );
+        let ink = best_on_color(color);
+        let c = fill_rect.center();
+        painter.line_segment(
+            [c + egui::vec2(-5.0, 0.4), c + egui::vec2(-1.6, 3.8)],
+            egui::Stroke::new(2.0_f32, ink),
+        );
+        painter.line_segment(
+            [c + egui::vec2(-1.6, 3.8), c + egui::vec2(5.2, -3.6)],
+            egui::Stroke::new(2.0_f32, ink),
+        );
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+#[allow(clippy::too_many_arguments)]
+fn color_setting_row(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    label: &str,
+    hex: &mut String,
+    saved_hex: &str,
+    target: PickTarget,
+    pick_target: &mut Option<PickTarget>,
+    pick_wait_release: &mut bool,
+    pick_color: &mut Option<egui::Color32>,
+    actions: &mut Vec<Action>,
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.allocate_ui_with_layout(
+            egui::vec2(156.0, 34.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.label(egui::RichText::new(label).size(14.0).color(p.text));
+            },
+        );
+        let resp = ui.add(
+            egui::TextEdit::singleline(hex)
+                .desired_width(84.0)
+                .char_limit(7)
+                .font(egui::FontId::monospace(13.0)),
+        );
+        // Commit only when editing ends (Enter, Tab, or click away) so typing
+        // a 6-digit value does not get rewritten after the 3rd digit by the
+        // form refresh that follows a save.
+        if resp.lost_focus() {
+            match config::normalize_hex_color(hex) {
+                Some(normalized) => {
+                    *hex = normalized.clone();
+                    if normalized != saved_hex {
+                        match target {
+                            PickTarget::Accent => actions.push(Action::SetAccent(normalized)),
+                            PickTarget::Bg => actions.push(Action::SetCustomBg(normalized)),
+                            PickTarget::Card => actions.push(Action::SetCustomCard(normalized)),
+                        }
+                    }
+                }
+                None => {
+                    *hex = saved_hex.to_string();
+                }
+            }
+        }
+        let preview = parse_hex_color(hex)
+            .or_else(|| parse_hex_color(saved_hex))
+            .unwrap_or(p.accent);
+        color_preview(ui, p, preview);
+        if secondary_button(ui, p, "Pick from screen", true)
+            .on_hover_text("Use an eyedropper to pick any color you can see on your desktop.")
+            .clicked()
+        {
+            *pick_target = Some(target);
+            *pick_wait_release = true;
+            *pick_color = None;
+        }
+    });
 }
 
 fn primary_button(
@@ -2785,18 +3558,6 @@ fn styled_button_sized(
         egui::Stroke::new(1.0_f32, stroke_color),
         egui::StrokeKind::Inside,
     );
-    if primary && enabled {
-        // Subtle top highlight gives primary buttons a polished, raised look.
-        let hi = egui::Rect::from_min_max(
-            egui::pos2(rect.min.x + 1.0, rect.min.y + 1.0),
-            egui::pos2(rect.max.x - 1.0, rect.min.y + 1.5),
-        );
-        painter.rect_filled(
-            hi,
-            egui::CornerRadius::same(1),
-            egui::Color32::from_white_alpha(42),
-        );
-    }
     painter.text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
@@ -2950,8 +3711,8 @@ fn nav_item(
     } else if hovered {
         painter.rect_filled(rect, egui::CornerRadius::same(11), p.hover);
     }
-    let color = if selected { p.accent } else { p.text };
-    let icon_color = if selected { p.accent } else { p.muted };
+    let color = if selected { p.nav_active_fg } else { p.text };
+    let icon_color = if selected { p.nav_active_fg } else { p.muted };
     let icon_center = egui::pos2(rect.min.x + 22.0, rect.center().y);
     draw_nav_icon(painter, icon, icon_center, icon_color);
     // Keep the exact same semibold font in both states. Changing the font on
@@ -2977,18 +3738,34 @@ enum CaptionIcon {
     Close,
 }
 
+impl CaptionIcon {
+    fn id_key(self) -> &'static str {
+        match self {
+            CaptionIcon::Minimize => "minimize",
+            CaptionIcon::Maximize => "maximize",
+            CaptionIcon::Restore => "restore",
+            CaptionIcon::Close => "close",
+        }
+    }
+}
+
 fn caption_button(
     ui: &mut egui::Ui,
     p: &Palette,
     icon: CaptionIcon,
+    rect: egui::Rect,
     hover_fill: egui::Color32,
     hover_fg: egui::Color32,
 ) -> egui::Response {
-    let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(46.0, 50.0), egui::Sense::click());
+    let resp = ui.interact(
+        rect,
+        ui.id().with(("mu_caption", icon.id_key())),
+        egui::Sense::click(),
+    );
     let hovered = resp.hovered();
     let fg = if hovered { hover_fg } else { p.muted };
     let painter = ui.painter();
+    let idle_bg = p.titlebar;
     if hovered {
         painter.rect_filled(rect, egui::CornerRadius::ZERO, hover_fill);
     }
@@ -3013,47 +3790,32 @@ fn caption_button(
             );
         }
         CaptionIcon::Restore => {
-            let front = egui::Rect::from_min_size(
-                egui::pos2(c.x - 5.0, c.y - 3.0),
-                egui::vec2(8.0, 8.0),
-            );
+            // Two clearly layered windows: the back window sits up-right, the
+            // front window sits down-left and is filled with the titlebar/hover
+            // color so it hides the back window's overlapping lines.
+            let gap = 1.75_f32;
+            let size = 7.5_f32;
             let back = egui::Rect::from_min_size(
-                egui::pos2(c.x - 3.0, c.y - 5.0),
-                egui::vec2(8.0, 8.0),
+                egui::pos2(c.x - size * 0.5 + gap, c.y - size * 0.5 - gap),
+                egui::vec2(size, size),
             );
-            painter.rect_stroke(
+            let front = egui::Rect::from_min_size(
+                egui::pos2(c.x - size * 0.5 - gap, c.y - size * 0.5 + gap),
+                egui::vec2(size, size),
+            );
+            painter.rect(
                 back,
                 egui::CornerRadius::same(1),
+                if hovered { hover_fill } else { idle_bg },
                 stroke,
                 egui::StrokeKind::Inside,
             );
-            painter.line_segment(
-                [
-                    egui::pos2(front.min.x, front.min.y),
-                    egui::pos2(front.max.x, front.min.y),
-                ],
+            painter.rect(
+                front,
+                egui::CornerRadius::same(1),
+                if hovered { hover_fill } else { idle_bg },
                 stroke,
-            );
-            painter.line_segment(
-                [
-                    egui::pos2(front.min.x, front.min.y),
-                    egui::pos2(front.min.x, front.max.y),
-                ],
-                stroke,
-            );
-            painter.line_segment(
-                [
-                    egui::pos2(front.max.x, front.min.y),
-                    egui::pos2(front.max.x, front.max.y),
-                ],
-                stroke,
-            );
-            painter.line_segment(
-                [
-                    egui::pos2(front.min.x, front.max.y),
-                    egui::pos2(front.max.x, front.max.y),
-                ],
-                stroke,
+                egui::StrokeKind::Inside,
             );
         }
         CaptionIcon::Close => {
@@ -3080,9 +3842,12 @@ fn caption_button(
 }
 
 #[derive(Clone, Copy)]
-enum ThemePreview {
-    Light,
-    Dark,
+struct ThemePreview {
+    bg: egui::Color32,
+    panel: egui::Color32,
+    border: egui::Color32,
+    accent: egui::Color32,
+    line: egui::Color32,
 }
 
 fn theme_choice(
@@ -3117,22 +3882,13 @@ fn theme_choice(
         stroke,
         egui::StrokeKind::Inside,
     );
-    let (prev_bg, prev_panel, prev_border, prev_accent, prev_line) = match preview {
-        ThemePreview::Light => (
-            egui::Color32::from_rgb(245, 246, 250),
-            egui::Color32::WHITE,
-            egui::Color32::from_rgb(229, 232, 240),
-            egui::Color32::from_rgb(79, 70, 229),
-            egui::Color32::from_rgb(211, 217, 230),
-        ),
-        ThemePreview::Dark => (
-            egui::Color32::from_rgb(11, 14, 21),
-            egui::Color32::from_rgb(21, 26, 38),
-            egui::Color32::from_rgb(35, 42, 58),
-            egui::Color32::from_rgb(124, 131, 255),
-            egui::Color32::from_rgb(49, 58, 79),
-        ),
-    };
+    let ThemePreview {
+        bg: prev_bg,
+        panel: prev_panel,
+        border: prev_border,
+        accent: prev_accent,
+        line: prev_line,
+    } = preview;
     let preview_rect = egui::Rect::from_min_size(
         rect.min + egui::vec2(10.0, 10.0),
         egui::vec2(rect.width() - 20.0, 54.0),
@@ -3430,6 +4186,75 @@ fn draw_banner(ui: &mut egui::Ui, p: &Palette, text: &str, error: bool) {
         });
 }
 
+#[cfg(windows)]
+fn screen_pixel_color(x: i32, y: i32) -> Option<egui::Color32> {
+    use windows_sys::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
+    unsafe {
+        let hdc = GetDC(std::ptr::null_mut());
+        if hdc.is_null() {
+            return None;
+        }
+        let pixel = GetPixel(hdc, x, y);
+        ReleaseDC(std::ptr::null_mut(), hdc);
+        if pixel == u32::MAX {
+            return None;
+        }
+        let r = (pixel & 0xff) as u8;
+        let g = ((pixel >> 8) & 0xff) as u8;
+        let b = ((pixel >> 16) & 0xff) as u8;
+        Some(egui::Color32::from_rgb(r, g, b))
+    }
+}
+
+fn draw_eyedropper_overlay(
+    ctx: &egui::Context,
+    p: &Palette,
+    target: PickTarget,
+    preview: Option<egui::Color32>,
+) {
+    let label = match target {
+        PickTarget::Accent => "accent color",
+        PickTarget::Bg => "background color",
+        PickTarget::Card => "card color",
+    };
+    egui::Area::new(egui::Id::new("mu_eyedropper"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 64.0))
+        .interactable(false)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(p.card)
+                .stroke(egui::Stroke::new(1.0_f32, p.border_strong))
+                .corner_radius(egui::CornerRadius::same(12))
+                .inner_margin(egui::Margin::symmetric(14, 10))
+                .shadow(p.card_shadow())
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(22.0, 22.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().rect(
+                            rect,
+                            egui::CornerRadius::same(6),
+                            preview.unwrap_or(p.input),
+                            egui::Stroke::new(1.0_f32, p.border_strong),
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Eyedropper: click to pick the {} color. Right-click or Esc to cancel.",
+                                label
+                            ))
+                            .size(13.0)
+                            .color(p.text),
+                        );
+                    });
+                });
+        });
+}
+
 fn read_log_tail(path: &Path) -> String {
     let Ok(text) = std::fs::read_to_string(path) else {
         return String::new();
@@ -3475,17 +4300,23 @@ impl eframe::App for GuiApp {
             self.refresh(false);
         }
         self.sync_theme(ctx);
-        let p = Palette::for_theme(ctx.theme());
+        let p = Palette::from_config(&self.cfg, ctx.theme());
         let now = features::now_unix();
         let recs = self.state.recommendations(now);
         let rec_ids: Vec<String> = recs.iter().map(|r| r.id.clone()).collect();
         let mut actions: Vec<Action> = Vec::new();
+        if self.pick_target.is_some() {
+            if let Some(action) = self.poll_screen_picker(ctx) {
+                actions.push(action);
+            }
+        }
 
         self.draw_titlebar(ctx, &p);
 
         let tab_before = self.tab;
         self.draw_sidebar(ctx, &p);
         if self.tab != tab_before {
+            self.cancel_picker();
             if self.tab == Tab::Settings {
                 self.startup_mode = autostart::current_mode();
                 self.last_startup_refresh = Instant::now();
@@ -3562,13 +4393,20 @@ impl eframe::App for GuiApp {
             egui::StrokeKind::Inside,
         );
 
+        if let Some(target) = self.pick_target {
+            draw_eyedropper_overlay(ctx, &p, target, self.pick_color);
+        }
+
         for action in actions {
             self.handle(action);
         }
-        if self.applied_theme != self.cfg.theme {
+        if self.applied_theme != self.appearance_key() {
             self.sync_theme(ctx);
         }
-        let busy = self.live_running || self.enroll.is_some() || self.update.busy();
+        let busy = self.live_running
+            || self.enroll.is_some()
+            || self.update.busy()
+            || self.pick_target.is_some();
         ctx.request_repaint_after(Duration::from_millis(if busy { 500 } else { 1000 }));
     }
 }
@@ -3659,5 +4497,124 @@ mod tests {
         // Accent differs from text on both themes so active items stay readable.
         assert_ne!(dark.accent, dark.text);
         assert_ne!(light.accent, light.text);
+
+        for p in [
+            dark,
+            light,
+            Palette::monochrome(false),
+            Palette::monochrome(true),
+        ] {
+            assert!(contrast_ratio(p.text, p.bg) >= 7.0);
+            assert!(contrast_ratio(p.heading, p.bg) >= 7.0);
+            assert!(contrast_ratio(p.muted, p.bg) >= 4.5);
+            assert!(contrast_ratio(p.selection_bg, p.text) >= 4.5);
+            assert!(
+                contrast_ratio(p.selection_bg, p.muted) >= 4.5,
+                "selected muted text must stay readable"
+            );
+            assert!(contrast_ratio(p.on_accent, p.accent) >= 4.5);
+            let soft_bg = mix(
+                p.panel,
+                p.accent,
+                if p.dark { 46.0 / 255.0 } else { 26.0 / 255.0 },
+            );
+            assert!(
+                contrast_ratio(p.nav_active_fg, soft_bg) >= 4.5,
+                "selected sidebar text must stay readable"
+            );
+        }
+
+        // Every preset accent keeps readable buttons, selected rows, and
+        // selections in both light and dark mode.
+        for (name, hex) in ACCENT_PRESETS {
+            let accent = parse_hex_color(hex).unwrap();
+            for p in [
+                Palette::light_with_accent(accent),
+                Palette::dark_with_accent(accent),
+            ] {
+                assert!(
+                    contrast_ratio(p.on_accent, p.accent) >= 4.5,
+                    "button text contrast for {name}"
+                );
+                assert!(
+                    contrast_ratio(p.accent, p.bg) >= 4.5,
+                    "accent text contrast for {name}"
+                );
+                let soft_bg = mix(
+                    p.panel,
+                    p.accent,
+                    if p.dark { 46.0 / 255.0 } else { 26.0 / 255.0 },
+                );
+                assert!(
+                    contrast_ratio(p.nav_active_fg, soft_bg) >= 4.5,
+                    "nav contrast for {name}"
+                );
+                assert!(
+                    contrast_ratio(p.selection_bg, p.muted) >= 4.5,
+                    "selection contrast for {name}"
+                );
+            }
+        }
+
+        // Monochrome theme keeps every key color strictly grayscale.
+        for p in [Palette::monochrome(false), Palette::monochrome(true)] {
+            for color in [
+                p.bg,
+                p.panel,
+                p.card,
+                p.titlebar,
+                p.border,
+                p.border_strong,
+                p.accent,
+                p.accent_hover,
+                p.text,
+                p.heading,
+                p.muted,
+                p.faint,
+                p.input,
+                p.hover,
+                p.active,
+                p.success,
+                p.warning,
+                p.error,
+                p.close_hover,
+                p.selection_bg,
+                p.nav_active_fg,
+            ] {
+                assert!(
+                    color.r() == color.g() && color.g() == color.b(),
+                    "monochrome color is not gray: {color:?}"
+                );
+            }
+        }
+
+        // Custom themes derive readable surfaces from arbitrary user colors.
+        let custom_dark = Palette::custom(
+            egui::Color32::from_rgb(10, 10, 20),
+            egui::Color32::from_rgb(20, 20, 35),
+            egui::Color32::from_rgb(255, 235, 59),
+        );
+        assert!(custom_dark.dark);
+        assert!(contrast_ratio(custom_dark.on_accent, custom_dark.accent) >= 4.5);
+        assert!(contrast_ratio(custom_dark.muted, custom_dark.card) >= 4.5);
+        assert!(contrast_ratio(custom_dark.selection_bg, custom_dark.muted) >= 4.5);
+        let custom_light = Palette::custom(
+            egui::Color32::from_rgb(250, 245, 235),
+            egui::Color32::from_rgb(255, 255, 250),
+            egui::Color32::from_rgb(255, 235, 59),
+        );
+        assert!(!custom_light.dark);
+        assert!(contrast_ratio(custom_light.on_accent, custom_light.accent) >= 4.5);
+        assert!(contrast_ratio(custom_light.accent, custom_light.card) >= 4.5);
+        assert!(contrast_ratio(custom_light.muted, custom_light.card) >= 4.5);
+        assert!(contrast_ratio(custom_light.selection_bg, custom_light.muted) >= 4.5);
+
+        // Config selection maps to the right palette families.
+        let mut cfg = Config::default();
+        cfg.theme = "monochrome".into();
+        assert!(Palette::from_config(&cfg, egui::Theme::Light).dark == false);
+        cfg.theme = "custom".into();
+        cfg.custom_bg = "#0a0a14".into();
+        assert!(Palette::from_config(&cfg, egui::Theme::Light).dark);
     }
 }
