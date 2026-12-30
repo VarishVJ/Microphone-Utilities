@@ -960,7 +960,7 @@ fn uninstall_ps1_script(install_dir: &Path) -> String {
            $exeArgs = @('--uninstall')\r\n\
            if ($mode -eq 'remove') {{ $exeArgs = @('--uninstall', '--remove-files') }}\r\n\
            elseif ($mode -eq 'keep') {{ $exeArgs = @('--uninstall', '--keep-files') }}\r\n\
-           $p = Start-Process -FilePath $exe -ArgumentList $exeArgs -Wait -PassThru\r\n\
+           $p = Start-Process -FilePath $exe -ArgumentList $exeArgs -PassThru; if ($p) {{ $p.WaitForExit() }}\r\n\
            if ($p -and $p.ExitCode -eq 0) {{ exit 0 }}\r\n\
          }}\r\n\
          Write-Host 'The app executable could not run uninstall; removing startup, registration, and shortcuts directly.'\r\n\
@@ -1530,6 +1530,9 @@ mod tests {
         assert!(script.contains("@('--uninstall', '--remove-files')"));
         assert!(script.contains("@('--uninstall', '--keep-files')"));
         assert!(script.contains("ParentProcessId"));
+        // Wait only for the uninstaller, not its detached cleanup helper.
+        assert!(script.contains("$p.WaitForExit()"));
+        assert!(!script.contains("-Wait -PassThru"));
         assert!(script.contains("MessageBox"));
         assert!(script.contains("Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'"));
         assert!(script.contains("autostart-hidden.vbs"));
