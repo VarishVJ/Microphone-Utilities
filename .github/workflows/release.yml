@@ -46,13 +46,7 @@ jobs:
         run: |
           $found = $false
           gh release view "v$env:VERSION" --json tagName 2>$null | Out-Null
-          if ($LASTEXITCODE -eq 0) {
-            $found = $true
-            Write-Host "Replacing existing release v$env:VERSION with this build."
-            gh release delete "v$env:VERSION" --yes --cleanup-tag
-            if ($LASTEXITCODE -ne 0) { throw "gh release delete failed" }
-            $found = $false
-          }
+          if ($LASTEXITCODE -eq 0) { $found = $true }
           Add-Content -Path $env:GITHUB_OUTPUT -Value "exists=$($found.ToString().ToLower())"
           Write-Host "Release v$env:VERSION already exists: $found"
           # `gh release view` sets LASTEXITCODE=1 when the release is absent;
