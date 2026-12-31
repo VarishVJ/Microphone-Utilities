@@ -2,6 +2,148 @@
 
 Tracking board for **Microphone Utilities**. See [README.md](README.md) for usage and [AGENTS.md](AGENTS.md) for agent notes, architecture, invariants, and verification recipes.
 
+## v1.2.0 isolation rewrite, diagnostics, and web self-tests (complete)
+
+v1.2.0 rebuilds the core voice-isolation engine so enrolled isolation actually separates the user's voice from other voices and noise, adds diagnostic commands (`doctor`, `profile score`, `settings --json/--check`), exposes isolation telemetry over IPC, and replaces the browser preview with a v1.2.0 build that includes an Isolation Lab, Diagnostics view, and an in-page self-test suite.
+
+### Isolation engine and voice profile
+- [x] **Feature floor:** log-band features are floored 40 dB below the loudest band of the same frame instead of at an absolute `1e-12`; sounds are no longer near-identical one-hot vectors.
+- [x] **Active-envelope normalization:** z-score statistics are computed only over bands within 25 dB of the frame peak; quiet bands collapse to a fixed low value, so noise in the floor bands does not change the speaker's feature shape.
+- [x] **Band power averaging:** each of the 64 log-spaced bands holds mean power (not sum) so band width does not skew the vector.
+- [x] **Per-band variance model:** the profile records running `me_var` and `not_me_var` for every band while training and labeling.
+- [x] **Variance prior and sigma:** distance normalization uses `sqrt(mean(var) + prior)` with a variance floor so a single under-sampled band cannot dominate.
+- [x] **Schema v3:** profiles now save per-band variances; `PROFILE_VERSION = 3`.
+- [x] **v3 checksum:** the embedded CRC32 now covers the variance arrays and all pitch metadata.
+- [x] **v2 checksum verification:** a v2 file's old checksum is verified before migrating, so tampered v2 files are still rejected.
+- [x] **Automatic migration:** v0/v1 files migrate as before and v2 files migrate to v3 with variance defaults; newer versions are still refused.
+- [x] **Save preparation:** `prepared_for_save` fills or repairs finite variances and writes canonical v3 TOML.
+- [x] **Training thresholds:** `is_trained()` needs 50 me frames and `match_ready()` needs 20, matching the live gate behavior.
+- [x] **Calibrated distance score (me only):** own-voice frames score through a sigmoid around one sigma from the enrolled centroid, with a sharp falloff for other voices and noise.
+- [x] **Standardized not-me comparison:** when not-me data exists, the two standardized distances are compared with a bias against ambiguous frames.
+- [x] **Calibration report:** `summary()` and `calibration_report()` report variance and self-match quality.
+- [x] **Pitch gate:** in-range pitch scores 1.0, out-of-range pitch falls off exponentially from 0.06, and missing pitch stays permissive (0.80) for unvoiced consonants.
+- [x] **Pitch hold:** the live path bridges up to 120 ms of unvoiced gaps with the last reliable pitch.
+- [x] **Unbiased autocorrelation:** pitch detection uses energy-normalized autocorrelation with O(1) incremental segment energies.
+- [x] **Octave fix:** the smallest local peak within 90% of the strongest peak is chosen, avoiding octave-down (subharmonic) errors.
+- [x] **Parabolic interpolation:** pitch lag is refined to sub-sample accuracy before conversion to Hz.
+- [x] **Lower pitch threshold:** the confidence threshold dropped to 0.35 so noisy voiced frames still produce a pitch; noise-only files still produce none.
+- [x] **Per-band likeness mask:** `band_likeness()` scores each of the 64 bands from its distance to the me/not-me distributions.
+- [x] **Untrained score:** an untrained/partial profile returns a neutral 0.5 score instead of a meaningless cosine value.
+- [x] **WAV reader validation:** rejects zero/oversized sample rates, zero or >32 channels, non-32-bit float samples, and unsupported integer bit depths.
+- [x] **WAV writer hardening:** validates the sample rate, replaces non-finite samples with zero, creates parent folders, and writes atomically with a unique temp file and rename retries.
+- [x] **Calibration advice:** the profile calibration report recommends labeling lookalike voices/TV as not-me when only me data exists.
+- [x] **Quiet-frame gate in scoring:** `profile score` skips frames that fail the shared enrollment loudness gate and reports how many were skipped.
+
+### Isolation DSP
+- [x] **64-band profile mask:** profile gain is applied per FFT bin through a log-band map matching feature extraction.
+- [x] **Smoothed mask:** the mask is smoothed at 0.30 per frame to avoid zipper artifacts.
+- [x] **Match-scaled mask boost:** the mask backs off when the frame is a confident match so phoneme variation is preserved.
+- [x] **Untrained pass-through:** with no trained profile the frame isolation gate is disabled (the adaptive noise floor still runs), ending speech pumping.
+- [x] **Minimum-statistics noise floor:** a 1.5 s window of recent frame RMS values estimates the background from its quietest frames; speech can never raise the floor.
+- [x] **Floor bias compensation:** the window minimum is multiplied by 1.15 to approximate average noise RMS.
+- [x] **Filled-slot tracking:** the window only reads slots that hold real frames, fixing noise learning on short streams and right after reset.
+- [x] **Voice-evidence guard:** the noise floor is never learned from a frame with an explicit in-range pitched voice at speaking level.
+- [x] **Near-floor band learning:** per-band noise powers are learned only from frames within 1.6x the floor, so noisy speech cannot train the band gates to suppress the speaker.
+- [x] **Slower band learning:** per-band learning uses half the broadband rate, clamped to 0.0005..0.1.
+- [x] **dB-SNR VAD:** noise at the learned floor scores 0, and 2 dB above it is fully open; the old linear curve collapsed in moderate noise.
+- [x] **Tonal continuous-speech fallback:** a loud, low-flatness, pitched frame counts as voiced even when the window contains only that sound (continuous speech or a sustained vowel).
+- [x] **Soft smoothstep gate:** voiced probability maps through a smoothstep (0.15..0.42) so confident voice passes at full level, non-voice is attenuated, and the transition is smooth.
+- [x] **Single smoothing stage:** the frame gate uses the per-frame probability and relies on the gain smoother; the old double smoothing that pumped syllables was removed.
+- [x] **Gain attack/release:** attack is 0.50 and release 0.12, so the first syllable after a pause is not swallowed and noise tails close quickly.
+- [x] **Telemetry split:** `last_voice_prob` reports the smoothed probability while the gain path uses the raw gate.
+- [x] **Band-gate backoff:** on a confident own-voice match the per-band noise gates drop to nearly unity; non-matching frames keep full attenuation.
+- [x] **Frame noise-gate floor:** the frame noise gate is `0.6 + 0.4 * noise_gate`, keeping voice levels stable.
+- [x] **Flatness penalty tuning:** the flatness penalty is reduced for confident voice matches (noise mixed into speech no longer penalizes it fully).
+- [x] **Band gate knee:** per-band pass curve retuned to `(band_snr - 1.2) / 1.6` so speech formants stay open.
+- [x] **Pitch-continuity guard:** when a competing sound (TV) wins the detector with an out-of-range pitch right after the user spoke, scoring keeps the last explicit in-range pitch for up to 120 ms (`pitch_user_hold`); a voice that never produces in-range pitch is still rejected. Raised `speech-b-tv` STOI-style from 0.669 to 0.683+ and beats the untrained path on all metrics.
+- [x] **Unity own-voice pass-through:** broadband gain target changed to `1 - isolation * (1 - gate)^2`, so a confident match passes at unity instead of being shaved by a noise-gate multiplier, while clear non-voice is still ducked.
+- [x] **Post-audit gain smoothing:** instant attack (1.0) preserves word starts, slow release (0.06) preserves word tails, and the band gates/profile mask open fast (0.80) on voice while closing quickly (0.55/0.50) on non-voice. Own-voice gain improved from -2.7 dB to -1.8/-2.1 dB (passthrough baseline is -1.6 dB).
+- [x] **Mask strength retune:** profile mask boost is `1 - gate_p` (full mask on non-voice, zero on confident match).
+- [x] **Noise reset completeness:** `reset_noise_floor()` and `reset()` also clear the minimum-statistics window.
+- [x] **New telemetry fields:** `last_vad`, `last_noise_dbfs`, `last_noise_gate`, `last_profile_score`, `last_profile_spectral`, `last_isolation_gain`, `last_profile_gain`, and `last_output_gain`.
+
+### Benchmark and tests
+- [x] **Dual-mode benchmark:** `bench` runs both the generic untrained path and an enrolled profile trained on the matching clean fixture.
+- [x] **Profile training helper:** `train_profile_from_clean` shares the live learning-frame path.
+- [x] **Pipeline helper:** `run_pipeline_with_profile` runs the real `Processor` with an optional profile.
+- [x] **Benchmark JSON:** rows add `mode` and `trained_frames`.
+- [x] **Isolation contrast test:** `enrolled_profile_separates_own_voice_from_others` asserts own voice > -6 dB and other voice/room noise at least 8 dB below own voice.
+- [x] **Fixture quality test:** `enrolled_profile_improves_quality_on_speech_fixtures` asserts positive enrolled SNR improvement on all three fixtures and that enrolled beats the untrained path on dSI-SDR, dSNR, and STOI for `speech-b-tv`.
+- [x] **Own-voice level test:** `enrolled_pipeline_preserves_own_voice_level` asserts enrolled gain stays within 1 dB of the isolation=0 passthrough baseline on clean speech.
+- [x] **Contrast test threshold:** `enrolled_profile_separates_own_voice_from_others` now requires own gain above -3 dB (with an explanatory comment about the -1.6 dB high-pass baseline) while keeping the 8 dB separation assertions.
+- [x] **Trace diagnostics:** ignored tests `debug_pipeline_trace_on_fixture`, `debug_isolation_contrast`, and `debug_enrolled_scores_on_fixtures` print component-by-component traces for tuning.
+- [x] **Bench help fix:** fixture naming hint uses the real `-clean.wav` / `-noisy.wav` hyphen format.
+- [x] **Bench table header:** the results table adds a Mode column and the summary counts fixtures x modes.
+- [x] **Bench header docs:** the module doc comment describes both modes and the JSON fields.
+- [x] **DSP unit suite:** all existing AGC, noise-floor, limiter, reconfiguration, and profile tests pass with the new engine (122 main + 11 setup tests).
+
+### CLI, IPC, config, and polish
+- [x] **`doctor` command:** 11 PASS/WARN/FAIL checks (version/features, profile, settings, feature state, noise profiles, models, audio input, IPC token, install kind, updates, debug capture).
+- [x] **`doctor --json`:** machine-readable check list with counts.
+- [x] **Doctor exit status:** exits 1 when any check fails.
+- [x] **Doctor noise-profile check:** reports how many per-device noise floors are saved (or that none are saved yet).
+- [x] **Doctor model check:** reports active/inactive speaker and VAD models, honoring custom model paths from settings.
+- [x] **Doctor install check:** reads the `.mu-install` marker to tell an installed copy (msi/setup) from a portable/development copy.
+- [x] **Agent notes addendum:** `AGENTS.md` records the new scoring, DSP, CLI, and IPC contracts.
+- [x] **`profile score FILE`:** prints score distribution (p10/median/p90/mean), spectral-only median, pitch counts, frame shares, and a verdict.
+- [x] **`profile score --json`:** machine-readable score report with file, profile, trained flag, sample rate, score percentiles, pitch counts, frame shares, and verdict.
+- [x] **IPC compatibility:** older status lines without the new keys still parse (fields default to zero).
+- [x] **Score verdicts:** own voice, other voice, mixed/noisy, untrained profile, silent file, and no-pitched-voice cases.
+- [x] **`settings --json`:** effective settings as pretty JSON with escaped strings.
+- [x] **`settings --check`:** validates `settings.toml`, listing clamped/normalized values and unknown keys; exits 1 on parse errors.
+- [x] **Unknown-key report:** preserved settings keys are listed as warnings instead of being silently ignored.
+- [x] **Normalized-value report:** values changed by sanitization are listed by key.
+- [x] **IPC `status` score fields:** `score` and `spectral` added to the status line.
+- [x] **IPC `status` VAD/noise fields:** `vad`, `noise_dbfs`, and `noise_gate` added.
+- [x] **IPC `status` gain fields:** `iso_gain`, `profile_gain`, and `out_gain` added.
+- [x] **IPC `spectral` parsed:** `LiveStatus.spectral` and the parser arm added; the status test asserts it so no printed field is dropped.
+- [x] **`LiveStatus` parser:** new fields parsed with defaults for older servers; test updated.
+- [x] **Profile name sanitization:** control characters stripped, length capped at 64, blank names fall back to `default`.
+- [x] **`settings --check` ordering fix:** the checker now runs before `resolve_config`, so a parse error prints `[FAIL] settings: parse error ...` and `settings check: ... 1 failed` and exits 1 instead of a bare load error.
+- [x] **`settings --json --check` combo:** prints the check lines first and then the effective JSON when the check passes.
+- [x] **Dead-code cleanup:** removed the unused legacy `cosine_similarity` helper; annotated test-only `VoiceProfile::score`, `BenchOutcome.output` so the bin build no longer adds new warnings.
+- [x] **Config tests:** profile-name cleanup and settings JSON escaping/key-uniqueness tests added.
+- [x] **CLI parse tests:** `doctor`, `settings --json/--check`, and `profile score --json` covered.
+- [x] **Version bump:** 1.2.0 in `Cargo.toml`, `Cargo.lock` (root package), `installer/MicrophoneUtilities.wixproj`, and the issue template.
+
+### Browser preview, Isolation Lab, Tests, and Diagnostics
+- [x] **Preview version:** `web-test/` shows v1.2.0 and profile schema v3.
+- [x] **Preview About/credits:** About card and credits text show v1.2.0.
+- [x] **Preview layout fit:** sidebar items are 40 px with 3 px gaps so all eight tabs fit the 560 px minimum window.
+- [x] **Self-test autorun and report:** `tests.html?autorun=1` runs on load and the page provides a copyable report.
+- [x] **Isolation Lab page:** new lab view visualizing the v1.2.0 isolation path with an explicit simulation disclaimer.
+- [x] **Feature-extractor simulation:** JavaScript port of the relative 40 dB floor, active 25 dB z-score, band variance, distance score, pitch gate, VAD, and soft gate.
+- [x] **Lab enrollment:** enroll synthetic Voice A or Voice B frames in the browser.
+- [x] **Lab scenarios:** own voice, other voice, room noise, TV noise, own + room, own + TV.
+- [x] **Lab meters:** profile score, VAD, soft gate, isolation gain, noise floor, and pitch state.
+- [x] **Lab visuals:** 64-band bars, score sparkline, and a six-scenario comparison table.
+- [x] **Diagnostics view:** mock `doctor` checklist with Run checks action and PASS/WARN/FAIL summary.
+- [x] **Self-test page:** `web-test/tests.html` loads the real preview and runs `selftest.js` against the DOM and exported pure functions.
+- [x] **Self-test coverage:** 297 tests / 445 assertions in 15 groups covering tabs, controls, themes, profiles, enrollment, features, updates, settings, language, lab scoring, diagnostics, query parameters, About, and shortcuts.
+- [x] **New query parameters:** `lab`, `profile`, `enroll` documented in `web-test/README.md`.
+- [x] **Keyboard shortcuts:** Ctrl+1..8 switch the eight preview pages.
+- [x] **Preview README:** rewritten for v1.2.0 pages, lab, diagnostics, query parameters, and test instructions.
+- [x] **Preview syntax and self-tests:** `node --check` passes on all preview JS; jsdom run reports 297/297 passed.
+- [x] **Preview visual check:** opened the preview and `tests.html?autorun=1` in the hosted cloud browser; screenshots confirmed the Home window and Isolation Lab (A/B enrollment, schema v3 badge, six scenario rows), console had 0 errors, and the self-test page first exposed one false failure from a proxy-injected analytics script.
+- [x] **Proxy-safe remote-resource test:** the no-remote-resources self-test now ignores the Cloudflare beacon injected by the hosted preview proxy; after the fix the real browser reports 297/297 tests, 445 assertions, 0 failed.
+
+### Docs, review, and release
+- [x] **README features:** updated isolation description (within/falloff, min-statistics floor, schema v3) and new commands.
+- [x] **README isolation bullet:** the "Your-voice isolation" feature bullet now explains relative-band features, calibrated distance scoring, the pitch gate, pitch hold, the band mask, and the minimum-statistics floor.
+- [x] **README profile bullet:** the profile backup bullet now describes schema v3, variance fields, v2 checksum verification before migration, and the re-enroll hint.
+- [x] **README stale schema fixes:** remaining schema v2 mentions in the migrate example, profile paragraph, and CLI table updated to v3.
+- [x] **README status example:** the IPC `status` sample line now includes `score`, `spectral`, `vad`, `noise_dbfs`, `noise_gate`, `iso_gain`, `profile_gain`, and `out_gain` with an explanation.
+- [x] **README commands:** `doctor`, `profile score`, `settings --json/--check` documented.
+- [x] **Release notes:** `RELEASE_NOTES.md` rewritten for v1.2.0 with root causes, changes, tables, assets, and caveats.
+- [x] **Audio quality evidence:** `docs/AUDIO_QUALITY.md` refreshed with dual-mode bench results, isolation contrast table, `profile score` examples, and honest TV-babble caveat.
+- [x] **Known limitations:** v1.2.0 section added (TV babble, migrated profile variances, synthetic fixtures, unverified Windows runtime).
+- [x] **Agent notes:** `AGENTS.md` addendum records the v1.2.0 profile/DSP/CLI contract changes.
+- [x] **Ideas backlog:** implemented ideas removed and new isolation ideas added.
+- [x] **Release checklist:** `docs/RELEASE_CHECKLIST.md` updated to v1.2.0 with new checks (`doctor`, `profile score`, preview self-tests).
+- [x] **Auditor review:** one full review pass completed; findings fixed: isolation quality regression (gain target, smoothing, pitch-continuity hold, new non-inferiority tests), stale README schema v2 lines, IPC `spectral` drop, `settings --check` parse ordering, dead legacy cosine helper, documentation honesty about enrolled vs generic and TV STOI.
+- [x] **Final checks:** Linux tests pass (122 main + 11 setup), Windows cross-target check passes, preview self-tests pass 297/297 in jsdom and in the hosted cloud browser, and `node --check` passes on all preview JS.
+- [ ] **Publish:** commit, push `main`, release workflow publishes v1.2.0 with setup EXE, MSI, ZIPs, checksums, and manifests.
+
 ## v1.1.2 credits, installer polish, and web preview release (complete)
 
 v1.1.2 adds full third-party credits and license notices to the README and installed files, polishes the setup EXE and MSI installers, and brings the browser UI preview up to date with the native app.

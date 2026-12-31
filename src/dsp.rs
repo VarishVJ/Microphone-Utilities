@@ -13,6 +13,14 @@ pub const NOISE_BANDS: usize = 24;
 /// Preallocated scratch for the allocation-free autocorrelation pitch detector.
 /// Covers frames up to 4096 samples and sample rates up to 192 kHz.
 const PITCH_SCRATCH: usize = 8192;
+/// Capacity of the minimum-statistics RMS window (~1.5 s at 48 kHz / hop 256).
+const RMS_WINDOW_CAP: usize = 1500;
+
+/// Hermite smoothstep between two edges (0 below `e0`, 1 above `e1`).
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
 
 /// Telemetry snapshot for the learned adaptive noise floor.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -85,6 +93,34 @@ pub struct Processor {
     pub last_ml_prob: f32,
     pub last_neural_vad: f32,
 
+    // Profile (v3) per-band spectral isolation mask (preallocated, 64 bands)
+    profile_bin_band: Vec<u8>,
+    profile_gain: [f32; FEATURE_BINS],
+    band_likeness: [f32; FEATURE_BINS],
+    pub last_profile_score: f32,
+    /// Spectral component of the last profile score (before the pitch gate).
+    pub last_profile_spectral: f32,
+    pub last_isolation_gain: f32,
+    pub last_profile_gain: f32,
+    /// VAD (0..1), effective noise estimate (dBFS) and frame noise gate (0..1).
+    pub last_vad: f32,
+    pub last_noise_dbfs: f32,
+    pub last_noise_gate: f32,
+    /// Last detected pitch and frames held through short unvoiced gaps.
+    pitch_hold: Option<f32>,
+    pitch_hold_frames: u32,
+    /// Last pitch that was inside the enrolled range. Held briefly so a
+    /// competing voice (TV) that wins the pitch detector for a few frames
+    /// does not make the user's own speech look out of range.
+    pitch_user_hold: Option<f32>,
+    pitch_user_hold_frames: u32,
+    /// Minimum-statistics window of recent frame RMS values (~1.5 s). The
+    /// quietest frames in the window estimate the background level, so pauses
+    /// set the floor and loud speech never drags it upward.
+    rms_window: Vec<f32>,
+    rms_cursor: usize,
+    rms_filled: usize,
+
     // Recent frame capture for live labeling
     last_frame_features: Vec<f32>,
     last_frame_pitch: Option<f32>,
@@ -123,6 +159,7 @@ impl Processor {
         let cola_norm = cola_sum / fft_len as f32;
         let mags = vec![0.0f32; spectrum.len()];
         let bin_band = vec![0u8; spectrum.len()];
+        let profile_bin_band = vec![0u8; spectrum.len()];
         let spectrum_len = spectrum.len();
         let mut proc = Self {
             config,
@@ -166,6 +203,23 @@ impl Processor {
             ml_band_gain: [1.0; NOISE_BANDS],
             last_ml_prob: 0.0,
             last_neural_vad: 0.0,
+            profile_bin_band,
+            profile_gain: [1.0; FEATURE_BINS],
+            band_likeness: [1.0; FEATURE_BINS],
+            last_profile_score: 0.0,
+            last_profile_spectral: 0.0,
+            last_isolation_gain: 1.0,
+            last_profile_gain: 1.0,
+            last_vad: 0.0,
+            last_noise_dbfs: -60.0,
+            last_noise_gate: 1.0,
+            pitch_hold: None,
+            pitch_hold_frames: 0,
+            pitch_user_hold: None,
+            pitch_user_hold_frames: 0,
+            rms_window: vec![0.0f32; RMS_WINDOW_CAP],
+            rms_cursor: 0,
+            rms_filled: 0,
             last_frame_features: vec![0.0f32; FEATURE_BINS],
             last_frame_pitch: None,
             last_frame_voiced: false,
@@ -291,6 +345,7 @@ impl Processor {
         self.prev_mags = vec![0.0f32; self.mags.len()];
         self.limiter_req = vec![1.0f32; hop.max(1)];
         self.bin_band = bin_band;
+        self.profile_bin_band = vec![0u8; self.mags.len()];
         self.band_rate = 0;
         let (bands, noise_ema_dbfs) = self.export_noise_state();
         self.reset();
@@ -317,6 +372,22 @@ impl Processor {
         self.transient_gain = 1.0;
         self.last_spectral_flux = 0.0;
         self.last_transient_gain = 1.0;
+        self.profile_gain.fill(1.0);
+        self.band_likeness.fill(1.0);
+        self.last_profile_score = 0.0;
+        self.last_profile_spectral = 0.0;
+        self.last_isolation_gain = 1.0;
+        self.last_profile_gain = 1.0;
+        self.last_vad = 0.0;
+        self.last_noise_dbfs = -60.0;
+        self.last_noise_gate = 1.0;
+        self.pitch_hold = None;
+        self.pitch_hold_frames = 0;
+        self.pitch_user_hold = None;
+        self.pitch_user_hold_frames = 0;
+        self.rms_window.fill(0.0);
+        self.rms_cursor = 0;
+        self.rms_filled = 0;
         self.limiter_req.fill(1.0);
         self.true_peak_gain = 1.0;
         self.limiter_prev1 = 0.0;
@@ -336,6 +407,9 @@ impl Processor {
         self.noise_bands.fill(0.0);
         self.band_gate.fill(1.0);
         self.noise_ema = db_to_linear(-60.0);
+        self.rms_window.fill(0.0);
+        self.rms_cursor = 0;
+        self.rms_filled = 0;
     }
 
     /// Current adaptive noise floor state for IPC `noise-status` and debugging.
@@ -460,7 +534,7 @@ impl Processor {
         };
         self.last_pitch = pitch;
 
-        // Refresh the bin -> log-band map when the stream sample rate changes.
+        // Refresh the bin -> log-band maps when the stream sample rate changes.
         if self.band_rate != sample_rate {
             let nbins = self.mags.len();
             let nyquist = sample_rate as f32 / 2.0;
@@ -476,11 +550,84 @@ impl Processor {
                 };
                 *band = ((t * NOISE_BANDS as f32) as usize).min(NOISE_BANDS - 1) as u8;
             }
+            // 64-band profile mask map (60 Hz..min(8 kHz, nyquist)), matching
+            // the feature layout used by `compute_features_from_spectrum`.
+            let pmin = 60.0f32;
+            let pmax = nyquist.min(8000.0).max(pmin * 1.01);
+            let pspan = (pmax / pmin).ln();
+            for (i, band) in self.profile_bin_band.iter_mut().enumerate() {
+                let hz = i as f32 * nyquist / (nbins.saturating_sub(1).max(1) as f32);
+                let t = if hz <= pmin {
+                    0.0
+                } else {
+                    ((hz / pmin).ln() / pspan).clamp(0.0, 0.9999)
+                };
+                *band = ((t * FEATURE_BINS as f32) as usize).min(FEATURE_BINS - 1) as u8;
+            }
             self.band_rate = sample_rate;
         }
 
-        // Voice probability from profile
-        let mut raw_prob = self.profile.score(&self.features, pitch);
+        // Bridge short unvoiced gaps (fricatives, stop closures) with the last
+        // reliable pitch so the pitch gate does not drop the user's own
+        // consonants, while noise (which never produced a pitch) stays low.
+        let pitch_for_score = match pitch {
+            Some(p) => {
+                self.pitch_hold = Some(p);
+                self.pitch_hold_frames = 0;
+                Some(p)
+            }
+            None => {
+                let limit = ((sample_rate as f32 * 0.12) / self.hop.max(1) as f32)
+                    .ceil()
+                    .clamp(2.0, 64.0) as u32;
+                match self.pitch_hold {
+                    Some(p) if self.pitch_hold_frames < limit => {
+                        self.pitch_hold_frames += 1;
+                        Some(p)
+                    }
+                    _ => {
+                        self.pitch_hold = None;
+                        None
+                    }
+                }
+            }
+        };
+
+        // Pitch-continuity guard: if the detector locks onto a competing sound
+        // (for example a TV voice) with an out-of-range pitch right after the
+        // user was speaking, keep scoring with the user's last in-range pitch
+        // for up to 120 ms. A voice that never produces an in-range pitch
+        // (another person, noise) has no hold and is still rejected.
+        let (pitch_lo, pitch_hi) = self.profile.pitch_range();
+        let explicit_pitch = match pitch {
+            Some(p) if p.is_finite() && p >= pitch_lo && p <= pitch_hi => true,
+            _ => false,
+        };
+        let hold_limit = ((sample_rate as f32 * 0.12) / self.hop.max(1) as f32)
+            .ceil()
+            .clamp(2.0, 64.0) as u32;
+        let score_pitch = if explicit_pitch {
+            self.pitch_user_hold = pitch;
+            self.pitch_user_hold_frames = 0;
+            pitch_for_score
+        } else if let Some(p) = self.pitch_user_hold {
+            if self.pitch_user_hold_frames < hold_limit {
+                self.pitch_user_hold_frames += 1;
+                Some(p)
+            } else {
+                self.pitch_user_hold = None;
+                pitch_for_score
+            }
+        } else {
+            pitch_for_score
+        };
+
+        // Voice probability from the calibrated profile score.
+        let breakdown = self.profile.score_breakdown(&self.features, score_pitch);
+        let mut raw_prob = breakdown.score;
+        self.last_profile_score = raw_prob;
+        self.last_profile_spectral = breakdown.spectral;
+        let profile_trained = self.profile.is_trained();
 
         // Spectral flatness (Wiener entropy): broadband noise/music tends to be flatter than speech.
         // Conservative penalty only kicks in above 0.45 so normal speech is unaffected.
@@ -518,49 +665,136 @@ impl Processor {
                 raw_prob = (raw_prob * (1.0 - s) + self.last_ml_prob * s).clamp(0.0, 1.0);
             }
         }
-        let untrained = self.profile.me_count <= 20 && self.profile.not_me_count <= 20;
-        let noise_like = (raw_prob < 0.35
-            || flatness > 0.55
-            // Untrained: learn steady, low-flux, non-pitched noise (e.g. hum/fan)
-            // without classifying a steady quiet pitched tone as noise.
-            || (untrained
-                && pitch.is_none()
-                && flux < 0.12
-                && rms > 1e-5
-                && rms < 0.05))
-            && !transient_active;
-        // Noise floor tracking (only when not very voice-like; flat steady noise is
-        // tracked even with an untrained profile so hum/fan bands can be identified).
         let noise_floor_lin = db_to_linear(self.config.noise_floor_dbfs);
-        if noise_like {
+        // Minimum statistics: push this frame's RMS into a 1.5 s window and use
+        // the quietest frame as the background estimate (with a bias factor).
+        // Pauses therefore set the floor; speech can never raise it.
+        let win_len = ((sample_rate as f32 * 1.5) / self.hop.max(1) as f32)
+            .ceil()
+            .clamp(16.0, RMS_WINDOW_CAP as f32) as usize;
+        if self.rms_cursor >= win_len {
+            self.rms_cursor = 0;
+        }
+        self.rms_window[self.rms_cursor] = rms.max(1e-7);
+        self.rms_cursor += 1;
+        if self.rms_filled < RMS_WINDOW_CAP {
+            self.rms_filled += 1;
+        }
+        // Only look at slots that hold real frames, so a short stream or the
+        // first second after reset does not see phantom zero RMS values.
+        let span = win_len.min(self.rms_filled).max(1);
+        let mut window_min = f32::MAX;
+        for &v in &self.rms_window[..span] {
+            if v < window_min {
+                window_min = v;
+            }
+        }
+        let window_min = window_min.max(1e-7);
+        // Small bias compensation: the minimum of the frame RMS over ~1.5 s sits
+        // about 1 dB below the average background RMS. A large factor here would
+        // lift the floor above the noise and collapse the VAD in speech.
+        let stat_noise = (window_min * 1.15).max(noise_floor_lin * 0.1).max(1e-7);
+        let effective_noise_pre = self.noise_ema.max(stat_noise);
+        let pre_snr_db = linear_to_db(rms.max(1e-7) / effective_noise_pre);
+        // Never learn the noise floor from a frame that has clear voice
+        // evidence (an explicit in-range pitch at speaking level). Use the
+        // real pitch detector result here, not the held pitch used for scoring:
+        // otherwise a trained profile keeps the noise floor frozen because every
+        // noise frame inherits the last held pitch.
+        let voice_evidence = explicit_pitch && rms > 0.012;
+        // Steady, non-pitched, quiet frames (fan, hum, room tone).
+        let steady_nonpitched = pitch.is_none() && flux < 0.15 && rms < 0.09;
+        if !voice_evidence {
             let alpha = self.config.adaptive_noise_attack.clamp(0.001, 0.25);
-            self.noise_ema = self.noise_ema * (1.0 - alpha) + rms.max(1e-7) * alpha;
-            if rms > 1e-5 {
+            self.noise_ema += alpha * (stat_noise - self.noise_ema);
+            // Learn per-band noise only from frames near the background floor,
+            // so speech that is louder than the pause level never trains it.
+            let near_floor = rms < 1.6 * stat_noise;
+            let noise_like = !transient_active
+                && near_floor
+                && (pre_snr_db < 3.0 || flatness > 0.55 || steady_nonpitched);
+            if noise_like && rms > 1e-5 {
+                let band_alpha = (alpha * 0.5).clamp(0.0005, 0.1);
                 for (learned, &power) in self.noise_bands.iter_mut().zip(self.band_energy.iter()) {
                     if *learned <= 0.0 {
                         *learned = power.max(1e-12);
                     } else {
-                        *learned = *learned * (1.0 - alpha) + power * alpha;
+                        *learned = *learned * (1.0 - band_alpha) + power * band_alpha;
                     }
                 }
             }
         }
-        let effective_noise = self.noise_ema.max(noise_floor_lin * 0.1);
+        let effective_noise = self.noise_ema.max(stat_noise).max(noise_floor_lin * 0.1);
 
         let isolation = self.config.isolation.clamp(0.0, 1.0);
         let gate_strength = self.config.adaptive_noise_strength.clamp(0.0, 1.0);
-        let denoise_strength = if self.config.adaptive_noise_floor { isolation * gate_strength } else { 0.0 };
+        // Flatness penalty: broadband noise is flat, but a confident voice
+        // match should not be penalized for background noise mixed into it.
+        let noise_penalty = ((flatness - 0.45) / 0.35).clamp(0.0, 1.0) * 0.35 * (1.0 - 0.7 * raw_prob);
+
+        // VAD in the dB-SNR domain: noise at the learned floor scores near 0 and
+        // 2 dB above the floor is already fully open, so speech in moderate noise
+        // keeps its level. The old linear curve needed >6 dB before speech
+        // registered at all.
+        let snr = rms / effective_noise.max(1e-7);
+        let snr_db = linear_to_db(snr);
+        let mut vad = ((snr_db + 1.0) / 3.0).clamp(0.0, 1.0);
+        // A loud, tonal (low-flatness), pitched frame is voiced even when the
+        // minimum-statistics window contains only that sound (continuous speech
+        // or a sustained vowel with no pauses). Broadband noise is not affected.
+        if rms > db_to_linear(-45.0) && flatness < 0.45 && pitch.is_some() {
+            vad = vad.max(0.9);
+        }
+        if self.neural_vad.is_some() {
+            vad = (vad * 0.45 + self.last_neural_vad * 0.55).clamp(0.0, 1.0);
+        }
+        self.last_vad = vad;
+        self.last_noise_dbfs = linear_to_db(effective_noise);
+        // Keep a small VAD floor so quiet tails do not chop abruptly, but let
+        // noise-only frames (vad near 0) fall to a low voice probability.
+        let vad_soft = 0.10 + 0.90 * vad;
+        let voiced_prob = (raw_prob * vad_soft * (1.0 - noise_penalty)).clamp(0.0, 1.0);
+        // Soft gate: confident voice (>= 0.45) passes at full level, clearly
+        // non-voice audio (<= 0.12) is fully attenuated, and the transition in
+        // between is smooth. This keeps the user's own speech unmodulated even
+        // when background noise lowers the match score a little.
+        let gate_p = smoothstep(0.15, 0.42, voiced_prob);
+
+        // Smoothed probability for AGC and telemetry. The gain path uses the
+        // raw per-frame probability and relies on `smoothed_gain` for attack and
+        // release; smoothing twice made the gate lag behind pauses and chopped
+        // the user's own speech in noisy rooms.
+        let smooth_a = if voiced_prob > self.voice_prob_smooth { 0.18 } else { 0.10 };
+        self.voice_prob_smooth += smooth_a * (voiced_prob - self.voice_prob_smooth);
+        let p = gate_p;
+        self.last_voice_prob = self.voice_prob_smooth;
+
+        // Per-band noise gates are strongest on non-matching frames (pauses,
+        // other people). On a confident match the frame gate already passes the
+        // voice; backing the band gates off keeps formants and consonants
+        // intact instead of hollowing out the spectrum in speech-like noise.
+        let band_denoise = if self.config.adaptive_noise_floor {
+            isolation * gate_strength * (1.0 - p)
+        } else {
+            0.0
+        };
         for b in 0..NOISE_BANDS {
-            let target = if denoise_strength <= 0.0 || self.noise_bands[b] <= 1e-12 {
+            let target = if band_denoise <= 0.0 || self.noise_bands[b] <= 1e-12 {
                 1.0
             } else {
                 let band_snr = self.band_energy[b] / self.noise_bands[b];
-                let pass = ((band_snr - 1.25) / 2.25).clamp(0.0, 1.0);
+                // Speech formants sit well above the noise band power; noise-only
+                // bands sit near ratio 1. A generous knee keeps voice bands open
+                // while still ducking noise-dominated bands.
+                let pass = ((band_snr - 1.2) / 1.6).clamp(0.0, 1.0);
                 // At most ~20 dB of attenuation per noise-only band (strength 0.9 -> ~19 dB).
-                1.0 - denoise_strength * (1.0 - pass)
+                1.0 - band_denoise * (1.0 - pass)
             };
-            // Smooth band gates to avoid musical noise / zipper artifacts.
-            self.band_gate[b] += 0.35 * (target - self.band_gate[b]);
+            // Smooth band gates to avoid musical noise / zipper artifacts, but
+            // open fast when a confident voice frame needs the band again so
+            // the first consonant after a pause is not swallowed.
+            let gate_a = if target > self.band_gate[b] { 0.80 } else { 0.55 };
+            self.band_gate[b] += gate_a * (target - self.band_gate[b]);
             // Neural mask: blends the predicted per-band speech gain into the
             // same smoothed gain stage (never bypasses the limiter).
             let ml_target = if self.ml.is_some() {
@@ -571,22 +805,6 @@ impl Processor {
             };
             self.ml_band_gain[b] += 0.35 * (ml_target - self.ml_band_gain[b]);
         }
-
-        let noise_penalty = ((flatness - 0.45) / 0.35).clamp(0.0, 1.0) * 0.35;
-
-        // VAD: combine RMS gate, profile score, and flatness penalty
-        let snr = rms / effective_noise.max(1e-7);
-        let mut vad = ((snr - 1.5) / 2.5).clamp(0.0, 1.0); // 0 when near noise floor
-        if self.neural_vad.is_some() {
-            vad = (vad * 0.45 + self.last_neural_vad * 0.55).clamp(0.0, 1.0);
-        }
-        let voiced_prob = (raw_prob * vad * (1.0 - noise_penalty)).clamp(0.0, 1.0);
-
-        // Smooth probability to avoid musical noise / pumping
-        let smooth_a = if voiced_prob > self.voice_prob_smooth { 0.12 } else { 0.06 };
-        self.voice_prob_smooth += smooth_a * (voiced_prob - self.voice_prob_smooth);
-        let p = self.voice_prob_smooth;
-        self.last_voice_prob = p;
 
         // Store the most recent voiced frame for live labeling. Clear the flag on
         // unvoiced frames so repeated `me`/`not-me` commands cannot relabel stale audio.
@@ -600,16 +818,56 @@ impl Processor {
         }
 
         // Compute attenuation/gain mask.
-        // isolation=1.0 => hard gate on non-me. isolation=0.0 => pass through.
-        // target gain: 1.0 when me, (1-isolation) when not me, scaled by vad
-        let target_gain = (1.0 - isolation) + isolation * p;
-        // Also apply a noise gate when well below noise floor
-        let noise_gate = ((snr - 0.8) / 1.2).clamp(0.0, 1.0);
-        let target_gain = target_gain * (0.05 + 0.95 * noise_gate);
+        // isolation=1.0 => gate on non-me. isolation=0.0 => pass through.
+        // An untrained profile cannot know "me", so the frame gate stays fully
+        // open (the adaptive noise floor still works) instead of pumping speech.
+        let isolation_active = profile_trained && isolation > 0.0;
+        let noise_gate = ((snr_db + 6.0) / 12.0).clamp(0.0, 1.0);
+        self.last_noise_gate = noise_gate;
+        // A confident own-voice match passes at full unity gain: the VAD is
+        // already part of `p`, so an extra noise-gate multiplier only shaved
+        // level off the user's own syllables in moderate noise.
+        // Broadband target gain: a confident match stays at unity, clear
+        // non-voice is ducked fully, and uncertain frames keep most of their
+        // level because the band gates and profile mask already reject the
+        // mismatching spectrum. Squaring the rejection term avoids pumping the
+        // user's own syllables when the score dips briefly in noise.
+        let target_gain = if isolation_active {
+            1.0 - isolation * (1.0 - p) * (1.0 - p)
+        } else {
+            1.0
+        };
 
-        // Smooth gain
-        let ga = if target_gain > self.smoothed_gain { 0.15 } else { 0.08 };
+        // Smooth gain: fast attack so the first syllable after a pause is not
+        // swallowed, slow release so word tails stay intact and syllables are
+        // not chopped. Clearly non-matching frames (other voice, noise) are
+        // rejected by the band gates and profile mask, which close faster.
+        let ga = if target_gain > self.smoothed_gain { 1.0 } else { 0.06 };
         self.smoothed_gain += ga * (target_gain - self.smoothed_gain);
+        self.last_isolation_gain = self.smoothed_gain;
+
+        // Per-band profile mask: bands whose shape is far from the enrolled
+        // voice (or closer to the learned not-me sound) are ducked even when
+        // part of the frame matches. When the frame clearly matches, the mask
+        // backs off so natural phoneme variation is preserved.
+        if isolation_active {
+            self.profile.band_likeness(&self.features, &mut self.band_likeness);
+            // Boost is zero at p=1 so a confident match keeps its exact
+            // spectrum; uncertain frames get the full per-band mask.
+            let boost = 1.0 - p;
+            for b in 0..FEATURE_BINS {
+                let target = 1.0 - isolation * boost * (1.0 - self.band_likeness[b]);
+                let mask_a = if target > self.profile_gain[b] { 0.80 } else { 0.50 };
+                self.profile_gain[b] += mask_a * (target - self.profile_gain[b]);
+            }
+        } else {
+            for g in self.profile_gain.iter_mut() {
+                let mask_a = if *g < 1.0 { 0.80 } else { 0.50 };
+                *g += mask_a * (1.0 - *g);
+            }
+        }
+        self.last_profile_gain =
+            self.profile_gain.iter().sum::<f32>() / FEATURE_BINS as f32;
 
         // Auto-level (AGC): only update when voice is present; hold otherwise to avoid
         // lifting the noise floor during pauses. When AGC is disabled, reset its
@@ -650,7 +908,8 @@ impl Processor {
                 1.0
             };
             let band = self.bin_band[i] as usize;
-            let denoise = self.band_gate[band] * self.ml_band_gain[band];
+            let pband = self.profile_bin_band[i] as usize;
+            let denoise = self.band_gate[band] * self.ml_band_gain[band] * self.profile_gain[pband];
             let g = final_gain * hp * presence * denoise * self.transient_gain;
             c.re *= g;
             c.im *= g;

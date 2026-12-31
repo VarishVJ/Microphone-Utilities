@@ -1,9 +1,14 @@
 /*
- * Test-only visual prototype for the native Microphone Utilities GUI (v1.1.2).
+ * Test-only visual prototype for the native Microphone Utilities GUI (v1.2.0).
  * This file is NOT shipped in the app or installers. It mirrors the native
  * layout, colors, typography, themes, icons, scrollbar, tooltips, Settings,
  * Updates, Features, Recommendations, Calibration, Windows accent, profiles,
  * language, AI toggles, and middle-click autoscroll for browser tests.
+ *
+ * v1.2.0 adds the Isolation Lab (an honest in-browser simulation of the new
+ * 64-band profile scoring, pitch gate and VAD/gain path) and Diagnostics
+ * (mirrors the `doctor` command). Pure helpers and the simulation are exposed
+ * on `window.MUPreview` (and `module.exports` under Node) for selftest.js.
  */
 
 const ICONS = {
@@ -12,6 +17,8 @@ const ICONS = {
   updates: '<svg viewBox="0 0 24 24"><g transform="translate(-1 -0.5) scale(0.95)"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></g></svg>',
   recommendations: '<svg viewBox="0 0 24 24"><path d="m12 3.6 2.4 5.1 5.6.8-4 3.9.9 5.5-4.9-2.6-4.9 2.6.9-5.5-4-3.9 5.6-.8L12 3.6Z"/></svg>',
   calibration: '<svg viewBox="0 0 24 24"><path d="M4 9v6M8 5v14M12 8v8M16 4v16M20 9v6"/></svg>',
+  isolation: '<svg viewBox="0 0 24 24"><path d="M3 17c2-6 3.5-9 5-9s2 7 3.5 7S14 5 16 5s2.5 8 5 12"/><path d="M3 20.5h18"/></svg>',
+  diagnostics: '<svg viewBox="0 0 24 24"><path d="M3 12h4l2.5-6 4 12L16 10l2 2h3"/></svg>',
   settings: '<svg viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>',
   check: '<svg viewBox="0 0 12 12"><path d="m2 6.2 2.6 2.6L10 3.4"/></svg>',
   chevron: '<svg viewBox="0 0 14 14"><path d="m3.5 5.2 3.5 3.6 3.5-3.6"/></svg>',
@@ -20,8 +27,8 @@ const ICONS = {
 const TIP_TEXT =
   'Pick a virtual audio cable input (for example VB-CABLE) as the output so apps can use the cleaned microphone.';
 
-const APP_VERSION = '1.1.2';
-const NEXT_VERSION = '1.1.3';
+const APP_VERSION = '1.2.0';
+const NEXT_VERSION = '1.2.1';
 
 const TABS = [
   { id: 'home', label: 'Home', icon: 'home', group: 'workspace' },
@@ -30,16 +37,18 @@ const TABS = [
   { id: 'updates', label: 'Updates', icon: 'updates', group: 'workspace' },
   { id: 'recommendations', label: 'Recommendations', icon: 'recommendations', group: 'workspace' },
   { id: 'settings', label: 'Settings', icon: 'settings', group: 'system' },
+  { id: 'isolation', label: 'Isolation Lab', icon: 'isolation', group: 'workspace' },
+  { id: 'diagnostics', label: 'Diagnostics', icon: 'diagnostics', group: 'system' },
 ];
 
 const NAV_LABELS = {
   en: {},
-  es: { home: 'Inicio', calibration: 'Calibración', features: 'Funciones', updates: 'Actualizaciones', recommendations: 'Recomendaciones', settings: 'Configuración' },
-  de: { home: 'Start', calibration: 'Kalibrierung', features: 'Funktionen', updates: 'Updates', recommendations: 'Empfehlungen', settings: 'Einstellungen' },
+  es: { home: 'Inicio', calibration: 'Calibración', features: 'Funciones', updates: 'Actualizaciones', recommendations: 'Recomendaciones', settings: 'Configuración', isolation: 'Laboratorio de aislamiento', diagnostics: 'Diagnóstico' },
+  de: { home: 'Start', calibration: 'Kalibrierung', features: 'Funktionen', updates: 'Updates', recommendations: 'Empfehlungen', settings: 'Einstellungen', isolation: 'Isolationslabor', diagnostics: 'Diagnose' },
 };
 
 const FEATURES = [
-  { id: 'voice-isolation', name: 'Voice isolation', desc: 'Learned voice profile, adaptive noise gate, and transient protection for cleaner speech.', installed: true, core: true, age: 'used 2 minutes ago', unusedDays: 0 },
+  { id: 'voice-isolation', name: 'Voice isolation', desc: 'Schema v3 voice profile (64 relative log bands, pitch range, variance), calibrated match score, soft isolation gate, and adaptive 24-band noise floor.', installed: true, core: true, age: 'used 2 minutes ago', unusedDays: 0 },
   { id: 'auto-level', name: 'Auto-level', desc: 'Keeps your speaking volume steady with a smooth automatic gain control.', installed: true, core: false, age: 'used 2 hours ago', unusedDays: 0 },
   { id: 'stereo-presence', name: 'Stereo presence', desc: 'Adds gentle width and clarity so the cleaned mic sounds natural, not flat.', installed: true, core: false, age: 'used yesterday', unusedDays: 1 },
   { id: 'calibration', name: 'Guided calibration', desc: 'Walks through microphone placement, gain, and a short voice check.', installed: true, core: false, age: 'used 61 days ago', unusedDays: 61 },
@@ -55,7 +64,8 @@ const FEATURES = [
   { id: 'debug-capture', name: 'Debug capture', desc: 'Opt-in, privacy-bounded raw/processed WAV snippets for troubleshooting.', installed: true, core: false, age: 'used 20 days ago', unusedDays: 20 },
 ];
 
-const state = {
+function createInitialState() {
+  return {
   tab: 'home',
   theme: 'light',
   themePref: 'system',
@@ -70,6 +80,7 @@ const state = {
   profileNameDraft: '',
   activeProfile: 'default',
   profiles: [
+    { name: 'default', me: 42, notMe: 18 },
     { name: 'office', me: 42, notMe: 18 },
     { name: 'home-desk', me: 36, notMe: 25 },
   ],
@@ -100,35 +111,61 @@ const state = {
   recSaved: false,
   toast: '',
   features: FEATURES.map((f) => ({ ...f })),
-};
+  // v1.2.0: Isolation Lab and Diagnostics state.
+  labProfile: 'A',
+  labTrained: false,
+  labScenario: 'own',
+  labRunCount: 0,
+  diagnosticsRun: false,
+  diagnosticsRunning: false,
+  diagnosticsRanAt: '',
+  diagnosticsResult: null,
+  };
+}
+
+const state = createInitialState();
 
 let enrollTimer = null;
 let updateTimer = null;
+let diagTimer = null;
 
-const params = new URLSearchParams(location.search);
-if (params.get('tab')) state.tab = params.get('tab');
-if (params.get('theme')) {
-  state.themePref = params.get('theme');
-  state.theme = params.get('theme') === 'dark' ? 'dark' : 'light';
+function otherVoiceKey(key) {
+  return key === 'B' ? 'A' : 'B';
 }
-if (params.get('accent') === 'windows') state.accent = 'windows';
-else if (params.get('accent')) state.accent = normHex(params.get('accent')) || state.accent;
-const iconParam = params.get('icon');
-if (iconParam === 'app' || iconParam === 'windows' || iconParam === 'monochrome') state.iconAccent = iconParam;
-else if (iconParam) state.iconAccent = normHex(iconParam) || state.iconAccent;
-if (params.get('lang')) state.language = params.get('lang');
-if (params.get('bg')) state.customBg = normHex(params.get('bg')) || state.customBg;
-if (params.get('card')) state.customCard = normHex(params.get('card')) || state.customCard;
-if (params.get('running') === '1') state.running = true;
-if (params.get('startup')) state.startup = params.get('startup');
-if (params.get('testerror') === '1') {
-  state.testMode = false;
-  state.testError = true;
+
+/** Apply preview query parameters (shared by page load and selftests). */
+function applyParams(search) {
+  const params = new URLSearchParams(search || '');
+  if (params.get('tab')) state.tab = params.get('tab');
+  if (params.get('theme')) {
+    state.themePref = params.get('theme');
+    state.theme = params.get('theme') === 'dark' ? 'dark' : 'light';
+  }
+  if (params.get('accent') === 'windows') state.accent = 'windows';
+  else if (params.get('accent')) state.accent = normHex(params.get('accent')) || state.accent;
+  const iconParam = params.get('icon');
+  if (iconParam === 'app' || iconParam === 'windows' || iconParam === 'monochrome') state.iconAccent = iconParam;
+  else if (iconParam) state.iconAccent = normHex(iconParam) || state.iconAccent;
+  if (params.get('lang')) state.language = params.get('lang');
+  if (params.get('bg')) state.customBg = normHex(params.get('bg')) || state.customBg;
+  if (params.get('card')) state.customCard = normHex(params.get('card')) || state.customCard;
+  if (params.get('running') === '1') state.running = true;
+  if (params.get('startup')) state.startup = params.get('startup');
+  if (params.get('testerror') === '1') {
+    state.testMode = false;
+    state.testError = true;
+  }
+  if (params.get('update') === 'ready') {
+    state.updateState = 'ready';
+    state.updateMessage = `Update v${NEXT_VERSION} is available and staged for install.`;
+  }
+  if (params.get('lab')) state.labScenario = params.get('lab');
+  if (params.get('profile')) state.labProfile = params.get('profile') === 'B' ? 'B' : 'A';
+  if (params.get('enroll') === '1') state.labTrained = true;
+  return params;
 }
-if (params.get('update') === 'ready') {
-  state.updateState = 'ready';
-  state.updateMessage = `Update v${NEXT_VERSION} is available and staged for install.`;
-}
+
+applyParams(typeof location !== 'undefined' ? location.search : '');
 
 const ACCENT_PRESETS = [
   ['Indigo', '#4f46e5'],
@@ -466,13 +503,13 @@ function statusCard() {
       <div class="stats-grid">
         ${[
           ['Voice probability', '86%'],
+          ['Profile score', '0.91'],
+          ['VAD', '92%'],
+          ['Isolation gain', '-6.3 dB'],
           ['Input level', '-18.4 dBFS'],
           ['Output gain', '+4.2 dB'],
           ['Latency', '11 ms'],
-          ['DSP time', '38.6 us'],
           ['Buffer', '1920/96000'],
-          ['Peak buffer', '2400'],
-          ['Underruns', '0'],
         ]
           .map(
             ([label, value]) => `
@@ -492,6 +529,9 @@ function statusCard() {
         <span class="chip on">Neural VAD ON</span>
         <span class="chip">AEC off</span>
         <span class="chip accent">Pitch 142 Hz</span>
+        <span class="chip accent">Profile 0.91</span>
+        <span class="chip accent">VAD 92%</span>
+        <span class="chip accent">Isolation -6.3 dB</span>
       </div>
       <div class="live-toggles">
         <button class="btn secondary small" type="button" data-toggle="bypass">Bypass: ${state.bypass ? 'ON' : 'off'}</button>
@@ -617,7 +657,7 @@ function renderHome() {
       <div>
         <span class="pill-note ${state.enroll ? 'info' : 'ok'}">${state.enroll ? 'Listening...' : 'Voice profile is trained.'}</span>
       </div>
-      <div class="tip mono" style="margin-top: 10px">Schema v2 · 64 bands · checksum valid · pitch 118–236 Hz<br />Voice profile: profile.toml</div>
+      <div class="tip mono" style="margin-top: 10px">Schema v3 · 64 bands · per-band variance · checksum valid · pitch 88–135 Hz<br />Voice profile: profile.toml</div>
     </div>`;
 }
 
@@ -652,7 +692,7 @@ function renderCalibration() {
         <div class="stat"><div class="stat-label">Pitch</div><div class="stat-value">142 Hz</div></div>
         <div class="stat"><div class="stat-label">Profile</div><div class="stat-value">${esc(state.activeProfile)}</div></div>
       </div>
-      <div class="profile-row"><span class="badge success">Pitch matches profile range</span><span class="profile-meta">Profile pitch range: 118 - 236 Hz</span></div>
+      <div class="profile-row"><span class="badge success">Pitch matches profile range</span><span class="profile-meta">Profile pitch range: 88 - 135 Hz</span></div>
       <div class="inline-actions">
         <button class="btn primary" type="button" data-action="label-me">ME</button>
         <button class="btn secondary" type="button" data-action="label-not-me">NOT ME</button>
@@ -847,10 +887,10 @@ function renderSettings() {
     </div>
     <div class="card">
       <div class="card-title">About</div>
-      <div class="card-sub">Microphone Utilities v${state.version}. Background voice isolation, neural AI, echo cancellation, auto-leveling, and stereo presence.</div>
+      <div class="card-sub">Microphone Utilities v${state.version}. Schema v3 voice profiles, calibrated isolation score, neural AI, echo cancellation, auto-leveling, and stereo presence.</div>
       <div class="about-folder mono">Profile and settings folder: C:\\Users\\you\\AppData\\Roaming\\Microphone Utilities\\Microphone Utilities\\config</div>
       <div class="tip" style="margin-top:10px">Built with Rust, egui/eframe, and WiX Toolset. Credits and licenses are in the README (Credits) and docs/THIRD_PARTY.md.</div>
-      <div class="tip" style="margin-top:6px">Shortcuts: Ctrl+1..6 switch pages, F5 refreshes, Esc cancels color picking or autoscroll. Middle-click the page to start autoscroll; click again to stop.</div>
+      <div class="tip" style="margin-top:6px">Shortcuts: Ctrl+1..8 switch pages, F5 refreshes, Esc cancels color picking or autoscroll. Middle-click the page to start autoscroll; click again to stop.</div>
     </div>
     <div class="footer-space"></div>`;
 }
@@ -1040,6 +1080,72 @@ function renderVersion() {
   document.title = `Microphone Utilities · UI test preview (${version})`;
 }
 
+/* Update flow helpers (also callable from selftest.js). */
+function finishUpdateCheck() {
+  if (updateTimer) {
+    clearTimeout(updateTimer);
+    updateTimer = null;
+  }
+  if (state.updateState !== 'checking') return false;
+  state.updateState = 'ready';
+  state.lastChecked = 'just now';
+  state.updateMessage = `Update v${NEXT_VERSION} is available and staged for install.`;
+  if (typeof document !== 'undefined' && document.getElementById('page')) render();
+  return true;
+}
+
+function beginUpdateCheck() {
+  if (!featureInstalled('auto-update') || state.updateState === 'checking' || state.updateState === 'installing') return false;
+  state.updateState = 'checking';
+  state.updateMessage = 'Checking GitHub Releases...';
+  if (typeof document !== 'undefined' && document.getElementById('page')) render();
+  if (updateTimer) clearTimeout(updateTimer);
+  updateTimer = setTimeout(() => {
+    updateTimer = null;
+    finishUpdateCheck();
+  }, 800);
+  return true;
+}
+
+function finishUpdateInstall() {
+  if (updateTimer) {
+    clearTimeout(updateTimer);
+    updateTimer = null;
+  }
+  if (state.updateState !== 'installing') return false;
+  state.updateState = 'done';
+  state.version = NEXT_VERSION;
+  state.lastChecked = 'just now';
+  state.updateMessage = `Update complete. You are running v${NEXT_VERSION}.`;
+  if (typeof document !== 'undefined' && document.getElementById('page')) render();
+  return true;
+}
+
+function beginUpdateInstall() {
+  if (!featureInstalled('auto-update') || state.updateState !== 'ready') return false;
+  state.updateState = 'installing';
+  state.updateMessage = 'Installing update...';
+  if (typeof document !== 'undefined' && document.getElementById('page')) render();
+  if (updateTimer) clearTimeout(updateTimer);
+  updateTimer = setTimeout(() => {
+    updateTimer = null;
+    finishUpdateInstall();
+  }, 1400);
+  return true;
+}
+
+/** Reset preview state and timers (used by selftest.js). */
+function resetPreviewState(search) {
+  if (enrollTimer) { clearInterval(enrollTimer); enrollTimer = null; }
+  if (updateTimer) { clearTimeout(updateTimer); updateTimer = null; }
+  if (typeof diagTimer !== 'undefined' && diagTimer) { clearTimeout(diagTimer); diagTimer = null; }
+  Object.keys(state).forEach((k) => delete state[k]);
+  Object.assign(state, createInitialState());
+  if (search) applyParams(search);
+  if (typeof document !== 'undefined' && document.getElementById('page')) render();
+  return state;
+}
+
 function render() {
   applyTheme();
   renderVersion();
@@ -1060,6 +1166,8 @@ function render() {
     updates: renderUpdates,
     recommendations: renderRecommendations,
     settings: renderSettings,
+    isolation: renderIsolationLab,
+    diagnostics: renderDiagnostics,
   };
   const toast = state.toast
     ? `<div class="toast" role="status"><span>${esc(state.toast)}</span><button type="button" data-dismiss aria-label="Dismiss">×</button></div>`
@@ -1146,34 +1254,21 @@ function bindPage() {
         setToast('Settings saved and applied.');
         render();
       } else if (a === 'check') {
-        if (!featureInstalled('auto-update') || state.updateState === 'checking' || state.updateState === 'installing') return;
-        state.updateState = 'checking';
-        state.updateMessage = 'Checking GitHub Releases...';
-        render();
-        if (updateTimer) clearTimeout(updateTimer);
-        updateTimer = setTimeout(() => {
-          updateTimer = null;
-          if (state.updateState !== 'checking') return;
-          state.updateState = 'ready';
-          state.lastChecked = 'just now';
-          state.updateMessage = `Update v${NEXT_VERSION} is available and staged for install.`;
-          render();
-        }, 800);
+        beginUpdateCheck();
       } else if (a === 'install-now') {
-        if (!featureInstalled('auto-update') || state.updateState !== 'ready') return;
-        state.updateState = 'installing';
-        state.updateMessage = 'Installing update...';
+        beginUpdateInstall();
+      } else if (a === 'lab-enroll') {
+        if (!MUSim) return;
+        state.labTrained = true;
+        state.labRunCount += 1;
+        setToast(`Enrolled synthetic profile ${labProfileKey()} (64 frames, schema v3 lab profile).`);
         render();
-        if (updateTimer) clearTimeout(updateTimer);
-        updateTimer = setTimeout(() => {
-          updateTimer = null;
-          if (state.updateState !== 'installing') return;
-          state.updateState = 'done';
-          state.version = NEXT_VERSION;
-          state.lastChecked = 'just now';
-          state.updateMessage = `Update complete. You are running v${NEXT_VERSION}.`;
-          render();
-        }, 1400);
+      } else if (a === 'lab-reset') {
+        state.labTrained = false;
+        setToast('Lab profile reset. Untrained profiles pass audio through.');
+        render();
+      } else if (a === 'diag-run') {
+        startDiagnostics();
       } else if (a === 'test-error') {
         state.testMode = false;
         state.testError = true;
@@ -1408,6 +1503,26 @@ function bindPage() {
     });
   });
 
+  document.querySelectorAll('[data-lab-scenario]').forEach((el) => {
+    el.addEventListener('click', () => {
+      state.labScenario = el.dataset.labScenario;
+      state.labRunCount += 1;
+      render();
+    });
+  });
+
+  document.querySelectorAll('[data-lab-profile]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const next = el.dataset.labProfile === 'B' ? 'B' : 'A';
+      if (next !== state.labProfile) {
+        state.labProfile = next;
+        state.labTrained = false;
+        setToast(`Switched to voice ${next}. Enroll to train its lab profile.`);
+      }
+      render();
+    });
+  });
+
   document.querySelectorAll('[data-mode]').forEach((el) => {
     el.addEventListener('click', () => {
       if (!featureInstalled('auto-update')) return;
@@ -1485,6 +1600,8 @@ function bindPage() {
   });
 }
 
+/* DOM wiring only runs in a browser page that has the preview skeleton. */
+if (typeof document !== 'undefined' && document.getElementById('scroll-area')) {
 /* Custom scrollbar mirroring the native floating bar: thin strip at rest,
    slightly wider on hover, draggable, and still (no transitions). */
 const scrollArea = document.getElementById('scroll-area');
@@ -1653,13 +1770,13 @@ document.getElementById('test-btn').addEventListener('click', () => {
   render();
 });
 
-/* Keyboard shortcuts matching the native app: Ctrl+1..6 switch tabs, F5
+/* Keyboard shortcuts matching the native app: Ctrl+1..8 switch tabs, F5
    refreshes. Esc autoscroll handling lives in the capture listener above. */
 document.addEventListener('keydown', (e) => {
   const target = e.target;
   const tag = target && target.tagName ? target.tagName : '';
   const editing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (target && target.isContentEditable);
-  if ((e.ctrlKey || e.metaKey) && !e.altKey && !editing && /^[1-6]$/.test(e.key)) {
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && !editing && /^[1-8]$/.test(e.key)) {
     const next = TABS[Number(e.key) - 1];
     if (next) {
       e.preventDefault();
@@ -1680,3 +1797,4 @@ document.addEventListener('keydown', (e) => {
 });
 
 render();
+} // end DOM wiring

@@ -4,7 +4,7 @@
     <AcceptEula>wix7</AcceptEula>
     <InstallerPlatform>x64</InstallerPlatform>
     <Configuration Condition="'$(Configuration)' == ''">Release</Configuration>
-    <Version Condition="'$(Version)' == ''">1.1.2</Version>
+    <Version Condition="'$(Version)' == ''">1.2.0</Version>
     <OutputName>microphone-utilities-v$(Version)-windows-x64</OutputName>
     <OutputPath>$(MSBuildProjectDirectory)\..\target\wix\</OutputPath>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>

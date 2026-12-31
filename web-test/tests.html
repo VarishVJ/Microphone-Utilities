@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Microphone Utilities · preview self-tests (v1.2.0)</title>
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="styles.css" />
+  <style>
+    /* Test-page-only layout: the real preview window plus a results panel. */
+    body { align-items: flex-start; justify-content: center; padding: 16px; }
+    .tests-page { width: min(1120px, 100%); display: flex; flex-direction: column; gap: 14px; }
+    .tests-page .window { width: 100%; height: 620px; min-height: 520px; }
+    .tests-panel {
+      background: var(--card); color: var(--text); border: 1px solid var(--border-strong);
+      border-radius: 14px; padding: 18px 20px; box-shadow: var(--shadow-card);
+    }
+    .tests-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+    .tests-head h1 { font-size: 18px; margin: 0; font-weight: 700; }
+    .tests-head .spacer { flex: 1; }
+    .tests-note { font-size: 13px; color: var(--muted); margin: 0 0 12px; line-height: 19px; }
+    #selftest-summary { font-size: 14px; margin: 10px 0 14px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .st-badge { border-radius: 999px; padding: 2px 10px; font-size: 12px; font-weight: 700; border: 1px solid var(--border); }
+    .st-badge.ok { background: var(--success-bg); color: var(--success); }
+    .st-badge.bad { background: var(--error-bg); color: var(--error); }
+    #selftest-groups { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 12px; }
+    .st-group { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; background: var(--input); }
+    .st-group h3 { margin: 0 0 6px; font-size: 13px; display: flex; justify-content: space-between; gap: 8px; align-items: center; }
+    .st-count { font-size: 12px; border-radius: 999px; padding: 1px 8px; background: var(--card); border: 1px solid var(--border); }
+    .st-count.ok { color: var(--success); }
+    .st-count.bad { color: var(--error); }
+    .st-group ul { list-style: none; margin: 0; padding: 0; }
+    .st-group li { font-size: 12px; line-height: 18px; padding: 2px 0; color: var(--muted); }
+    .st-group li span { font-weight: 700; font-size: 11px; margin-right: 4px; }
+    .st-group li.ok span { color: var(--success); }
+    .st-group li.bad { color: var(--error); }
+    .st-group li.bad span { color: var(--error); }
+    .st-error { font-family: 'Cascadia Mono', Consolas, monospace; font-size: 11px; color: var(--error); padding-left: 34px; white-space: pre-wrap; word-break: break-word; }
+    .tests-links { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; font-size: 13px; }
+    .tests-links a { color: var(--accent); }
+  </style>
+</head>
+<body>
+  <div class="tests-page">
+    <div class="window" role="application" aria-label="Microphone Utilities test preview (self-test host)">
+      <header class="titlebar">
+        <div class="titlebar-brand">
+          <svg class="titlebar-icon" viewBox="0 0 64 64" aria-hidden="true">
+            <rect width="64" height="64" rx="16" fill="var(--icon-color)" />
+            <g fill="#ffffff">
+              <rect x="26" y="13" width="12" height="25" rx="6" />
+              <path d="M19 31a13 13 0 0 0 26 0h-3a10 10 0 0 1-20 0z" />
+              <rect x="30.5" y="44" width="3" height="7" />
+              <rect x="23" y="50" width="18" height="3" rx="1.5" />
+            </g>
+          </svg>
+          <span class="titlebar-name">Microphone Utilities</span>
+          <span class="version-pill">v1.2.0</span>
+        </div>
+        <button class="caption" type="button" aria-label="Minimize" data-action="caption">
+          <svg viewBox="0 0 14 14"><path d="M2 7h10" /></svg>
+        </button>
+        <button class="caption" type="button" aria-label="Maximize" data-action="caption">
+          <svg viewBox="0 0 14 14"><rect x="2.5" y="2.5" width="9" height="9" rx="1.2" /></svg>
+        </button>
+        <button class="caption close" type="button" aria-label="Close" data-action="caption">
+          <svg viewBox="0 0 14 14"><path d="M3 3l8 8M11 3l-8 8" /></svg>
+        </button>
+      </header>
+
+      <div class="shell">
+        <aside class="sidebar">
+          <nav class="nav" id="nav-workspace" aria-label="Main"></nav>
+          <div class="nav-divider" role="separator"></div>
+          <nav class="nav" id="nav-system" aria-label="System"></nav>
+          <div class="sidebar-spacer"></div>
+          <button class="test-btn" id="test-btn" type="button" title="Plays the processed microphone through your default speakers or headphones so you can hear it.">Test microphone</button>
+          <div class="proc-card" id="proc-card">
+            <span class="status-dot" id="side-dot"></span>
+            <span class="proc-text" id="side-proc">Processor stopped</span>
+          </div>
+          <div class="profile-pill" title="Profile and settings folder">
+            <span class="profile-label">Profile</span>
+            <span class="profile-name" id="profile-name-line">profile.toml</span>
+          </div>
+        </aside>
+
+        <main class="main">
+          <div class="scroll-area" id="scroll-area">
+            <div id="page"></div>
+          </div>
+          <div class="scroll-rail" id="scroll-rail" aria-hidden="true">
+            <div class="scroll-thumb" id="scroll-thumb"></div>
+          </div>
+        </main>
+      </div>
+    </div>
+
+    <div class="tests-panel" id="selftest-panel">
+      <div class="tests-head">
+        <h1>Preview self-tests · v1.2.0</h1>
+        <span class="badge" id="selftest-count">loading…</span>
+        <span class="spacer"></span>
+        <button class="btn primary" type="button" id="selftest-run">Run self-tests</button>
+        <button class="btn secondary" type="button" id="selftest-copy">Copy report</button>
+      </div>
+      <p class="tests-note">
+        Every test drives the real preview above: it resets the preview state, clicks the real controls, calls the exported
+        helpers on <span class="mono">window.MUPreview</span>, and runs the Isolation Lab simulation
+        (<span class="mono">isolation-sim.js</span>). The preview window is part of the harness — do not close it.
+        Add <span class="mono">?autorun=1</span> to run tests automatically and render a plain list here.
+        <span class="tests-links"><a href="index.html">Open the preview</a><a href="README.md">README</a></span>
+      </p>
+      <div id="selftest-summary">Idle. Click <strong>Run self-tests</strong> or open this page with <span class="mono">?autorun=1</span>.</div>
+      <div id="selftest-groups"></div>
+    </div>
+  </div>
+
+  <script src="isolation-sim.js"></script>
+  <script src="views-extra.js"></script>
+  <script src="app.js"></script>
+  <script src="exports.js"></script>
+  <script src="selftest.js"></script>
+</body>
+</html>

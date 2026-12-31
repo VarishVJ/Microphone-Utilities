@@ -20,3 +20,9 @@ These are brainstormed ideas for future releases. They are **not** part of the T
 - [ ] **UI and installer snapshot tests in Windows CI:** capture and compare rendered GUI screens, MSI wizard pages, and tray menus.
 - [ ] **Adaptive latency/power mode:** automatically pick ultra-low latency when plugged in and lower CPU when on battery.
 - [ ] **Automation API:** documented local CLI/IPC scripting recipes and a small Rust/Python client library.
+- [ ] **Batch profile score report:** run `profile score` over a folder of WAVs and emit one JSON/CSV table for enrollment quality comparisons.
+- [ ] **Two-candidate pitch scoring:** keep the top two autocorrelation peaks and score both against the enrolled range with harmonic consistency checks to survive TV tones without subharmonic false positives.
+- [ ] **Per-band noise/tone classifier for babble:** detect speech-like babble (modulation spectrum) separately from steady noise so the band mask can duck it more safely.
+- [ ] **Live isolation timeline in the native app:** plot score, VAD, and gain over the last 10 seconds using the new IPC telemetry fields.
+- [ ] **Dual-microphone array support:** let users select two input devices and use delay/level differences for better separation.
+- [ ] **Profile variance refresh:** let `profile refresh` adapt variances slowly from confidently matched live frames while keeping means fixed.

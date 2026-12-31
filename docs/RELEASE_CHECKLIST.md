@@ -1,6 +1,6 @@
 # Release checklist
 
-Use this checklist before tagging or publishing a release. The v1.1.2 release
+Use this checklist before tagging or publishing a release. The v1.2.0 release
 workflow (`.github/workflows/release.yml`) automates the Windows build, tests,
 packaging, smoke tests, and publish steps; this list covers the checks that need
 human review.
@@ -23,6 +23,14 @@ human review.
       passes locally (compile check when a Linux host is used).
 - [ ] `microphone-utilities bench --dir fixtures --json` runs and the numbers in
       `docs/AUDIO_QUALITY.md` are refreshed if the DSP changed.
+- [ ] `microphone-utilities doctor` reports 0 failed checks on a working setup,
+      and `microphone-utilities settings --check` exits 0.
+- [ ] `microphone-utilities profile score <wav>` gives a sensible verdict for own
+      voice, another voice, and background noise.
+- [ ] `node --check web-test/*.js` passes and `web-test/tests.html?autorun=1`
+      reports 0 failures in a browser.
+- [ ] A v1.1.2 profile file migrates to schema v3 on load (and `profile migrate`
+      rewrites it canonically).
 - [ ] No untracked build artifacts, logs, or `.manual-check/` content are
       committed; `fixtures/`, `assets/models/`, and `web-test/` are current.
 

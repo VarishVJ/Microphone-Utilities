@@ -220,7 +220,7 @@ fn handle_lines(
         let t = &state.telemetry;
         let pitch = p.last_pitch.unwrap_or(0.0);
         format!(
-            "bypass={} voice_prob={:.2} rms_dbfs={:.1} pitch={:.0} gain_db={:.1} target_dbfs={:.1} auto_level={} isolation={:.2} presence={} frames={} dsp_us={:.1} lat_ms={:.0} buf={}/{} peak_buf={} underruns={} ml={} ml_prob={:.2} neural_vad={} aec={} erle_db={:.1} profile={}",
+            "bypass={} voice_prob={:.2} rms_dbfs={:.1} pitch={:.0} gain_db={:.1} target_dbfs={:.1} auto_level={} isolation={:.2} presence={} frames={} dsp_us={:.1} lat_ms={:.0} buf={}/{} peak_buf={} underruns={} ml={} ml_prob={:.2} neural_vad={} aec={} erle_db={:.1} score={:.2} spectral={:.2} vad={:.2} noise_dbfs={:.1} noise_gate={:.2} iso_gain={:.2} profile_gain={:.2} out_gain={:.2} profile={}",
             state.bypass.load(Ordering::SeqCst),
             p.last_voice_prob,
             p.last_rms_dbfs,
@@ -242,6 +242,14 @@ fn handle_lines(
             p.neural_vad_active(),
             p.config.aec_enabled,
             f32::from_bits(state.aec_erle_db.load(Ordering::Relaxed)),
+            p.last_profile_score,
+            p.last_profile_spectral,
+            p.last_vad,
+            p.last_noise_dbfs,
+            p.last_noise_gate,
+            p.last_isolation_gain,
+            p.last_profile_gain,
+            p.last_output_gain,
             p.config.profile_name.replace(char::is_whitespace, "_"),
         )
     } else if cmd == "noise-status" || cmd == "noise_status" || cmd == "noise-snapshot" {
@@ -429,6 +437,18 @@ pub struct LiveStatus {
     pub aec: bool,
     pub erle_db: f32,
     pub profile: String,
+    /// Calibrated profile match score of the last frame (0..1) and its
+    /// spectral-only component (before the pitch gate).
+    pub score: f32,
+    pub spectral: f32,
+    /// VAD (0..1), learned noise estimate (dBFS), frame noise gate (0..1).
+    pub vad: f32,
+    pub noise_dbfs: f32,
+    pub noise_gate: f32,
+    /// Smoothed isolation frame gain, profile band-mask mean, final output gain.
+    pub iso_gain: f32,
+    pub profile_gain: f32,
+    pub out_gain: f32,
 }
 
 /// Parse one `status` response line (`key=value` pairs). Returns `None` when the
@@ -463,6 +483,14 @@ pub fn parse_status_line(line: &str) -> Option<LiveStatus> {
             "neural_vad" => st.neural_vad = bool_value(),
             "aec" => st.aec = bool_value(),
             "erle_db" => st.erle_db = value.parse().unwrap_or(0.0),
+            "score" => st.score = value.parse().unwrap_or(0.0),
+            "spectral" => st.spectral = value.parse().unwrap_or(0.0),
+            "vad" => st.vad = value.parse().unwrap_or(0.0),
+            "noise_dbfs" => st.noise_dbfs = value.parse().unwrap_or(0.0),
+            "noise_gate" => st.noise_gate = value.parse().unwrap_or(0.0),
+            "iso_gain" => st.iso_gain = value.parse().unwrap_or(0.0),
+            "profile_gain" => st.profile_gain = value.parse().unwrap_or(0.0),
+            "out_gain" => st.out_gain = value.parse().unwrap_or(0.0),
             "profile" => st.profile = value.to_string(),
             _ => {}
         }
@@ -910,12 +938,19 @@ mod tests {
         assert!(parse_status_line("ok").is_none());
         assert!(parse_status_line("").is_none());
 
-        let rich = "bypass=false voice_prob=0.5 rms_dbfs=-20 pitch=142 gain_db=0 target_dbfs=-16 auto_level=true isolation=0.9 presence=true frames=1 dsp_us=10 lat_ms=40 buf=1/2 peak_buf=2 underruns=0 ml=true ml_prob=0.77 neural_vad=true aec=true erle_db=12.5 profile=office";
+        let rich = "bypass=false voice_prob=0.5 rms_dbfs=-20 pitch=142 gain_db=0 target_dbfs=-16 auto_level=true isolation=0.9 presence=true frames=1 dsp_us=10 lat_ms=40 buf=1/2 peak_buf=2 underruns=0 ml=true ml_prob=0.77 neural_vad=true aec=true erle_db=12.5 score=0.81 spectral=0.88 vad=0.93 noise_dbfs=-41.0 noise_gate=0.94 iso_gain=0.77 profile_gain=0.96 out_gain=0.70 profile=office";
         let st = parse_status_line(rich).unwrap();
         assert_eq!(st.pitch_hz, 142.0);
         assert!(st.ml_active && st.neural_vad && st.aec);
         assert!((st.ml_prob - 0.77).abs() < 1e-6);
         assert!((st.erle_db - 12.5).abs() < 1e-6);
+        assert!((st.score - 0.81).abs() < 1e-6);
+        assert!((st.spectral - 0.88).abs() < 1e-6);
+        assert!((st.vad - 0.93).abs() < 1e-6);
+        assert!((st.noise_dbfs + 41.0).abs() < 1e-6);
+        assert!((st.iso_gain - 0.77).abs() < 1e-6);
+        assert!((st.profile_gain - 0.96).abs() < 1e-6);
+        assert!((st.out_gain - 0.70).abs() < 1e-6);
         assert_eq!(st.profile, "office");
     }
 

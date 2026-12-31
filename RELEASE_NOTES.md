@@ -1,133 +1,126 @@
-# Microphone Utilities v1.1.2
+# Microphone Utilities v1.2.0
 
-**v1.1.2 adds full third-party credits and license notices, polishes the setup EXE and MSI installers, and makes the browser UI preview mirror the current app.** It also fixes issues found during the v1.1.1 release review: MSI upgrades keep the Desktop shortcut choice, the update helper trims a trailing backslash from the install folder, the setup EXE gets a proper Setup complete window with a launch option, and the browser preview gets working keyboard shortcuts plus the App icon color and update-install controls.
+**v1.2.0 is the voice-isolation release.** It rebuilds the core isolation engine so that enrolling your voice actually separates it from other people, the TV, and background noise. It also adds diagnostics commands (`doctor`, `profile score`, `settings --check/--json`), live telemetry fields, and a browser preview with an Isolation Lab, a Diagnostics view, and an in-page self-test suite.
 
-## Download and install (Windows 10/11 x64)
+## Install
 
-1. Download **`microphone-utilities-v1.1.2-windows-x64.msi`** from the assets below.
-2. Verify the checksum if you want (see [Checksums](#checksums)).
-3. Double-click the `.msi`. No administrator rights are needed.
-4. Follow the standard installer wizard:
-   - **Welcome** -> **Next**
-   - **License Agreement**: read the GPL-3.0 license, tick **I accept the terms in the License Agreement**, click **Next**
-   - **Destination Folder**: accept the default or click **Browse...** to open the native Windows 11 File Explorer folder picker. Tick **Create a Desktop shortcut** if you want one; a Start Menu shortcut is always created. Click **Next**.
-   - **Ready to Install** -> **Install** -> **Finish**.
-5. Launch **Microphone Utilities** from the Start Menu or Desktop shortcut.
+1. Download **`microphone-utilities-v1.2.0-windows-x64.msi`** from the assets below and double-click it. The MSI is **per-user** (no administrator rights needed), installs under `%LOCALAPPDATA%\Programs\Microphone Utilities`, and creates a Start Menu shortcut plus an optional Desktop shortcut.
+2. Or download **`microphone-utilities-v1.2.0-windows-x64-setup.exe`** for the self-extracting windowed setup (install folder, shortcuts, Start with Windows mode).
+3. Launch **Microphone Utilities** from the Start Menu, open **Calibration**, and enroll your voice (about 20 seconds). Label lookalike voices or your TV with **NOT ME** if you want sharper rejection.
 
-Upgrading from an earlier version is automatic: the MSI replaces the older installed version and keeps your voice profile, settings, feature state, and noise profiles in `%APPDATA%`. From v1.1.2, an MSI upgrade or repair also keeps your **Create a Desktop shortcut** choice, and the Installed apps entry shows the app icon.
+Upgrading from an earlier version is automatic: the MSI replaces the older installed version and keeps your voice profile, settings, feature state, and noise profiles in `%APPDATA%`. Older profile files (`version = 0/1/2`) are migrated to the new schema v3 automatically on load. Profiles from v1.1.2 and older do not have per-band variance data, so **re-enroll or add a few ME / NOT ME labels after upgrading** to get the full benefit of the new scoring. Keep a backup with `microphone-utilities profile export backup.toml` if you want to be safe.
 
-### Setup EXE
+## Why isolation was broken in v1.1.2
 
-`microphone-utilities-v1.1.2-windows-x64-setup.exe` is also available. Double-click it for the windowed setup (install folder, shortcuts, and Start with Windows mode). The wizard shows the app logo and version, validates the folder inline (errors appear in red under the path box), notes when it updates an existing setup install, and uses flat buttons with hover colors. After installing, a **Setup complete** window shows a summary and a **Launch Microphone Utilities now** checkbox. The setup refuses a non-empty folder that is not an existing Microphone Utilities install, and refuses a folder installed by the MSI (uninstall the MSI copy first). Upgrading an existing setup install reuses its folder; silent setup also updates that folder when `/DIR` is not given. Installed copies (MSI or setup) now update with the release MSI.
+The old engine had four root causes:
 
-### Uninstall
+1. **Floor bug in the features:** every log-spaced band was floored at an absolute `1e-12`, so quiet bands all had the same value. Every sound became almost the same shape after normalization, and cosine similarity could not tell voices apart.
+2. **Uncalibrated scoring:** cosine similarity has no scale or noise model, so there was no meaningful pass/fail threshold for "my voice".
+3. **Linear SNR VAD:** the voice-activity curve needed more than 6 dB above the learned floor before speech counted as speech. In a real room (4-6 dB SNR) it collapsed to zero and the gate stayed closed.
+4. **Frame gating with an untrained profile:** without a trained profile the gate still applied voice probabilities, which pumped and chopped ordinary speech. And the noise floor was learned from frames that already contained speech, so the band gates closed on the user's own formants.
 
-Use **Settings -> Apps -> Installed apps -> Microphone Utilities -> Uninstall**, or run:
+## What changed in v1.2.0
 
-```powershell
-msiexec /x .\microphone-utilities-v1.1.2-windows-x64.msi /qn /norestart
-```
+### Isolation engine (core rewrite)
 
-Uninstall removes the installed files, shortcuts, startup entry, and the Installed apps entry. Your voice profile, settings, feature state, and noise profiles in `%APPDATA%` are kept. For a setup install, run `microphone-utilities --uninstall` or `uninstall.cmd` in the install folder.
+- **Features relative to the frame peak:** each of the 64 log-spaced bands is floored 40 dB below the loudest band of the same frame, never at an absolute constant. Silent bands no longer dominate the vector.
+- **Active-envelope normalization:** the z-score is computed only over bands within 25 dB of the frame peak; quieter bands collapse to a fixed low value. The same voice therefore looks nearly the same in a noisy room as in a quiet one.
+- **Per-band variance model:** the profile now tracks `me_var` and `not_me_var` (schema v3). Distance to the enrolled speaker is normalized by the speaker's own spread.
+- **Calibrated distance scoring:** own-voice frames sit near one sigma from their centroid. The score is a sigmoid of the standardized distance; when `not-me` data exists, the two standardized distances are compared with a bias against ambiguous audio. No more raw cosine similarity.
+- **Pitch gate:** in-range pitch passes (factor 1.0), out-of-range pitch falls off exponentially from 0.06, and missing pitch stays at 0.80 so unvoiced consonants are not cut. A 120 ms pitch hold bridges short unvoiced gaps, and a pitch-continuity guard keeps using your last in-range pitch for scoring for up to 120 ms when a competing sound (TV) wins the pitch detector; a voice that never produces an in-range pitch is still rejected.
+- **Better pitch detector:** unbiased energy-normalized autocorrelation with O(1) incremental energies, "smallest strong peak" selection to avoid octave-down errors, a lower 0.35 confidence threshold, and sub-sample parabolic interpolation.
+- **Per-band profile isolation mask:** a 64-band likeness mask (mapped per FFT bin) ducks bands that do not match the enrolled voice and backs off to zero boost on a confident match, so formants stay intact. The mask opens fast (0.80) on voice and closes quickly (0.50) on non-voice.
+- **Minimum-statistics noise floor:** a 1.5 s window of frame RMS values finds the quietest background level. Pauses set the floor; speech can never drag it up. Short streams only use real filled slots.
+- **Noise learning guard:** the floor is never learned from a frame with an explicit in-range pitched voice, and per-band noise is only learned from frames near the floor. This fixes the old feedback loop where noisy speech trained the band gates to suppress the speaker.
+- **dB-SNR VAD:** noise at the learned floor scores 0, 2 dB above it is fully open. A loud tonal pitched frame counts as voiced even without pauses.
+- **Soft gate with one smoothing stage:** voiced probability maps through a smoothstep (confident voice passes at full level, non-voice is attenuated, transition is smooth). The frame gain target is `1 - isolation * (1 - gate)^2`: a confident match stays at unity, clear non-voice is ducked fully, and uncertain frames keep most of their level because the band mask already rejects their mismatching spectrum. Gain attacks instantly (1.0) so word starts are not swallowed and releases slowly (0.06) so word tails stay intact; the old double smoothing that pumped speech is gone.
+- **Band gates back off for your voice:** on a confident match the frame gate passes the voice and the band gates drop to unity (opening at 0.80) so consonants and formants are not hollowed out. Non-matching frames get the full per-band attenuation (closing at 0.55).
+- **Untrained profiles pass audio through:** with no trained profile the frame gate is disabled (the adaptive noise floor still works) instead of pumping every syllable.
+- **Live telemetry:** new fields on `Processor` (`last_profile_score`, `last_profile_spectral`, `last_vad`, `last_noise_dbfs`, `last_noise_gate`, `last_isolation_gain`, `last_profile_gain`) and in the IPC `status` line (`score`, `spectral`, `vad`, `noise_dbfs`, `noise_gate`, `iso_gain`, `profile_gain`, `out_gain`).
+- **Schema v3:** profiles store per-band variance with an embedded CRC32 that covers the variances and pitch metadata. v0/v1/v2 files migrate automatically; a v2 checksum is verified before migration; newer versions are still refused.
+- **Safer WAV I/O:** the WAV reader rejects bad sample rates, channel counts, and unsupported bit depths with clear errors; the writer validates the sample rate, substitutes zero for non-finite samples, creates parent folders, and writes atomically through a unique temp file with rename retries.
 
-### Silent / scripted install
+### Measured results
 
-```powershell
-msiexec /i .\microphone-utilities-v1.1.2-windows-x64.msi /qn /norestart
-msiexec /i .\microphone-utilities-v1.1.2-windows-x64.msi /qn /norestart INSTALLFOLDER="D:\Apps\Microphone Utilities" DESKTOP_SHORTCUT=1
-```
+Fixture benchmark (`bench --dir fixtures`, Linux debug build, isolation 1.0, AGC and presence off):
 
-- `INSTALLFOLDER=<path>` sets a custom install folder in silent mode.
-- `DESKTOP_SHORTCUT=1` creates the Desktop shortcut (default is `0`; an existing choice is remembered across upgrades and repairs, so `DESKTOP_SHORTCUT=0` does not remove a previously saved shortcut — uninstall or delete it manually to turn it off).
-- `msiexec` exit code `3010` (reboot required) is treated as success.
+| Fixture | Mode | ΔSI-SDR (dB) | ΔSNR (dB) | STOI-style | Noisy STOI |
+| --- | --- | ---: | ---: | ---: | ---: |
+| speech-a-room | generic | +2.07 | +2.34 | 0.835 | 0.683 |
+| speech-a-room | enrolled | +1.03 | +1.72 | 0.832 | 0.683 |
+| speech-a-white | generic | +1.54 | +1.79 | 0.921 | 0.882 |
+| speech-a-white | enrolled | +0.68 | +1.25 | 0.918 | 0.882 |
+| speech-b-tv | generic | +0.58 | +1.55 | 0.660 | 0.706 |
+| speech-b-tv | enrolled | +1.41 | +2.55 | 0.679 | 0.706 |
 
-Setup EXE silent examples:
+Before v1.2.0 the same isolation path made every fixture worse (ΔSI-SDR -4.07 to -4.73 dB, ΔSNR -3.34 to -5.72 dB). Now every mode improves SNR, SI-SDR, and STOI-style score on every fixture. On the TV-babble fixture the enrolled path beats the untrained path on all three measures. On the two clean-speech-plus-steady-noise fixtures the enrolled path trails the untrained path by about 0.6 dB SNR and 1 dB SI-SDR because the untrained path is nearly passthrough there, while the enrolled gate still ducks non-matching frames (and rejects other sounds).
 
-```powershell
-.\microphone-utilities-v1.1.2-windows-x64-setup.exe /S
-.\microphone-utilities-v1.1.2-windows-x64-setup.exe /S /DIR="D:\Apps\Microphone Utilities" /STARTUP=core /DESKTOP /STARTMENU
-.\microphone-utilities-v1.1.2-windows-x64-setup.exe /S /AUTOSTART_TRAY /DESKTOP /STARTMENU
-```
+Enrolled isolation contrast on the same fixtures (output level change for each input class):
 
-## What changed in v1.1.2
+| Profile | Own voice | Other voice | Room noise | TV noise |
+| --- | ---: | ---: | ---: | ---: |
+| Voice A (speech-a-room) | -1.8 dB | -10.0 dB | -10.2 dB | -3.3 dB |
+| Voice B (speech-b-tv) | -2.1 dB | -11.9 dB | -17.4 dB | -13.4 dB |
 
-### Credits and third-party notices
+Your own voice stays within 0.5 dB of the untrained passthrough baseline (about -1.6 dB is the rumble high-pass and frame edges, not the gate); another voice is 8-10 dB below your own voice, and steady room noise is 8-15 dB below it. TV-like babble is the hardest case: it is speech-like and can interfere with pitch detection, and a TV noise-only clip lands closer to the own-voice level because its spectral shape is speech-like. Label your TV as **NOT ME** or use the Calibration page to sharpen rejection. See [docs/AUDIO_QUALITY.md](docs/AUDIO_QUALITY.md) and [docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md) for honest caveats.
 
-- **README Credits section:** lists the author, the Rust and Python development tools, direct Rust crates with authors and licenses, bundled egui fallback fonts, WiX Toolset v7 (with its required MS-RL copyright notice), .NET SDK, Visual Studio build tools / Windows SDK, MinGW-w64/WinLibs, Windows components, GitHub Actions, models and fixtures, and the referenced VB-CABLE and Voicemod tools.
-- **`docs/THIRD_PARTY.md`:** generated by `scripts/generate_credits.py` from `Cargo.lock` and `cargo metadata`. It lists all 432 Rust crates in the Windows release with version, license, authors, repository, and a "used for" note for direct crates. It also reproduces the full MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, 0BSD, Unlicense, Zlib, BSL-1.0, MPL-2.0, Unicode-3.0, SIL OFL 1.1, Ubuntu Font Licence 1.0, Hack/Bitstream Vera, emoji-icon-font notices, and the full WiX Toolset MS-RL license text. Missing crate author metadata is filled from each crate's copyright notice lines.
-- **Notices travel with the app:** the MSI and setup EXE now install `THIRD_PARTY.md` beside `README.md` and `LICENSE`. The portable tray and lean ZIPs also include `THIRD_PARTY.md` and list it in their inner `SHA256SUMS.txt`.
+### New diagnostic and settings commands
 
-### Setup EXE polish
+- **`microphone-utilities doctor [--json]`** - 11 PASS/WARN/FAIL checks: version and compiled features, profile schema/checksum/training, settings parse and normalization, feature state, learned noise profiles, neural models, default audio input, live IPC token, install marker, staged update, and debug-capture snippets. Exits 1 if any check fails.
+- **`microphone-utilities profile score FILE.wav [--json]`** - scores every voiced frame of a WAV file against the active profile and prints the score distribution (p10/median/p90/mean), spectral-only median, pitch in-range/out-of-range/unknown counts, frame shares, and a plain verdict ("likely your voice", "likely not your voice", "mixed or noisy...", "no pitched voice detected..."). Use it to test enrollment quality without a microphone.
+- **`microphone-utilities settings --json`** - prints the effective settings as JSON for scripts.
+- **`microphone-utilities settings --check`** - validates `settings.toml` and reports clamped/normalized values and unknown keys. Exits 1 on a parse or type error, and prints the failure summary before the full config is resolved. `--json --check` prints the check lines and then the effective JSON when the check passes.
+- **`bench` prints two rows per fixture** - the generic untrained path and the enrolled path trained on the matching clean voice. JSON output adds `mode` and `trained_frames`.
+- **Settings polish:** the profile display name is stripped of control characters, capped at 64 characters, and falls back to `default` when empty.
+- **IPC `status`** now reports the isolation telemetry (`score`, `spectral`, `vad`, `noise_dbfs`, `noise_gate`, `iso_gain`, `profile_gain`, `out_gain`) so scripts and the native app can show why a frame passed or was attenuated.
 
-- **Setup complete window:** replaces the old plain message box. It has the same dark header style as the wizard, shows the install folder (with a tooltip for long paths), Start Menu/Desktop shortcut status, Start with Windows status, and a **Launch Microphone Utilities now** checkbox (ticked by default). **Finish** launches the app when ticked. Closing the window finishes without launching.
-- **Wizard polish:** app logo in the header, right-aligned per-user badge that no longer collides with the title, hover and pressed colors on flat buttons, and an upgrade note when the chosen folder already has a Microphone Utilities setup install.
-- **Inline folder validation:** path errors (empty path, relative path, path is a file, MSI-owned folder, non-empty unrelated folder) appear in red under the path box instead of a modal popup and clear as you edit the path.
+### Browser preview, Isolation Lab, Tests, and Diagnostics
 
-### MSI installer polish and fixes
+- **v1.2.0 preview:** `web-test/` is updated to v1.2.0 with the new schema v3 profile label and About text.
+- **Isolation Lab page:** enrolls synthetic Voice A / Voice B frames in the browser and runs an honest JavaScript simulation of the v1.2.0 scoring path (relative 40 dB floor, active 25 dB z-score, variance-aware distance score, pitch gate, minimum-statistics VAD, smoothstep soft gate, pitch hold). It shows the 64-band feature bars, profile score, VAD, soft gate, isolation gain, noise floor, pitch state, score sparkline, and a six-scenario comparison table (own voice, other voice, room noise, TV noise, own + room, own + TV). It is labeled as a browser simulation, not Rust DSP output.
+- **Diagnostics page:** mirrors `doctor` with a mock PASS/WARN/FAIL checklist and a Run checks button, including the model, device, install, update, and stream-failure checks.
+- **Self-test harness (`web-test/tests.html`):** 297 tests / 445 assertions in 15 groups covering every tab, control, theme, accent, icon color, profile, enrollment, listening test, feature install/uninstall, update flow, settings, language, Isolation Lab scoring (own > other, own > noise), Diagnostics, query parameters, About, and keyboard shortcuts. Run it with the button or `tests.html?autorun=1`.
+- **New preview query parameters:** `lab=own|other|room|tv|own-room|own-tv`, `profile=a|b`, `enroll=1`; Ctrl+1..8 now switch the eight pages; the preview stays static (no remote fonts, no CSS animations).
+- **Tests verified:** the self-test suite passed 297/297 (445 assertions) in jsdom, in the hosted cloud browser (`?autorun=1`, 0 console errors), and `node --check` passed on all preview JavaScript files. The remote-resource self-test ignores the analytics beacon that the hosted preview proxy injects at serve time. See `web-test/README.md`.
 
-- **Installed apps icon and metadata:** the MSI now registers the app icon (`ARPPRODUCTICON`) plus comments and a help link in **Settings -> Apps -> Installed apps**.
-- **Desktop shortcut choice survives updates and repairs:** an MSI registry search reads the saved per-user `DesktopShortcut` value into `DESKTOP_SHORTCUT_SAVED` (raw DWORD `#1`), and the Desktop shortcut component condition also accepts that saved value, so a later MSI upgrade or repair keeps the Desktop shortcut instead of dropping it.
-- **Installed apps version:** installed copies still update with the release MSI (`msiexec /passive`), which updates the installed product and its **Installed apps** version.
-- **Updater fix:** the update helper now trims a trailing backslash from the install folder before building `INSTALLFOLDER="..."` for `msiexec`, so a folder path ending in `\` cannot escape the closing quote. A drive-root install (`D:\`) keeps a doubled trailing backslash instead of becoming `D:`.
-- **Installer tests:** `scripts/test-installer.ps1` now checks the icon table, `ARPPRODUCTICON`, `ARPCOMMENTS`, `THIRD_PARTY.md`, and a Desktop shortcut preference persistence install/uninstall cycle.
+### Docs and release
 
-### Browser UI preview (`web-test/`)
+- Version 1.2.0 across `Cargo.toml`, `Cargo.lock` (root package only), `installer/MicrophoneUtilities.wixproj`, README, docs, issue template, and web preview.
+- Refreshed `README.md`, `RELEASE_NOTES.md`, `docs/AUDIO_QUALITY.md`, `docs/KNOWN_LIMITATIONS.md`, `docs/RELEASE_CHECKLIST.md`, `docs/IDEAS.md`, `TODO.md`, and `AGENTS.md`.
+- Linux tests: 122 main tests + 11 setup-stub tests pass. Windows cross-target check (`cargo check --locked --offline --target x86_64-pc-windows-gnu --features tray --bins --tests`) passes. Windows runtime behavior (GUI, tray, installer windows, WASAPI audio) is not verified on this Linux machine.
 
-- **App icon color card:** mirrors the native **App icon color** setting (App accent, Windows accent, Black and white, or a custom color with the eyedropper). The title bar icon is now an inline SVG tinted live by that setting.
-- **Update flow preview:** **Check for updates** moves through checking -> staged; a staged update shows **Install update now**, which shows an **Installing update...** state, then a done state. Timing descriptions now match the app.
-- **Listening-test error banner preview:** starting the test shows a running banner with a **Simulate stream error** button that stops the test and shows the same red error banner style as the app.
-- **Keyboard shortcuts work:** Ctrl+1..6 switch pages and F5 refreshes (the Settings About card already listed them, but they were not bound before).
-- **About card:** shows v1.1.2 and the credits line. New query parameters: `icon=app|windows|monochrome|%23rrggbb`, `testerror=1`, and `update=ready`.
-
-### App About and localization
-
-- The native **Settings -> About** card now includes a credits line. The English, Spanish, and German translations cover the new string.
-
-### Docs and version
-
-- Version 1.1.2 across `Cargo.toml`, `Cargo.lock` (root package only), `installer/MicrophoneUtilities.wixproj`, README, docs, issue template, and web preview.
-- `docs/IDEAS.md` lists follow-up ideas (modern folder picker for the setup EXE, localized setup/MSI UI, MSI exit-dialog launch checkbox).
-- Linux tests: 117 main + 11 setup-stub pass. Windows cross-target check passes.
-
-## Honest limitations (read before relying on the AI features)
-
-- Neural isolation/VAD are compact quantized MLPs trained on synthetic features, **not** production speech models. They are optional and off by default; treat them as experimental.
-- AEC needs the Windows WASAPI loopback reference; on non-Windows it runs with a silent reference. Real echo paths and loopback capture were not executed on physical Windows hardware in the release environment.
-- The setup EXE wizard, Setup complete window, inline validation, and MSI changes (Installed apps icon, Desktop shortcut persistence, passive MSI update popup) are compile-checked, string-tested, and/or checked by the Windows CI installer tests, but the setup visuals were not viewed on a Windows desktop in this release environment.
-- Setup EXE still uses the Windows folder tree dialog for **Browse...**; the MSI uses the modern Windows 11 Explorer picker.
-- Icon color: the window/taskbar icon, tray icon, in-app logo, and generated `.ico` shortcuts follow the setting. Task Manager's process icon comes from the EXE's embedded icon resource and changes only when the app files are replaced (for example by an MSI update or reinstall); Windows may cache old shortcuts until Explorer refreshes.
-- Text rendering: egui 0.31 uses grayscale, unhinted glyph rasterization with a linear-filtered font atlas. Text is pixel-snapped at every DPI, but it cannot match ClearType-sharp native text completely.
-- The MSI and setup EXE share the same default install folder. MSI install removes legacy setup files/registration; setup refuses a folder installed by the MSI. Uninstall the MSI copy before installing setup there.
-- `docs/THIRD_PARTY.md` lists all 432 crates in `Cargo.lock`, including optional and other-platform crates (for example Linux ALSA and macOS crates) that are not in the Windows binary. Regenerate it with `python scripts/generate_credits.py` after dependency changes.
-- Localization covers navigation, main pages, tray, and key status text; the setup wizard and MSI dialogs are English only.
-- Full details: [docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md).
-
-## Checksums
-
-The four packaged assets have matching `.sha256` files and are listed in `SHA256SUMS.txt`. The winget and Scoop manifests are covered by the release integrity only and do not have `.sha256` files. Verify the MSI from PowerShell with:
+## Verify downloads
 
 ```powershell
-Get-FileHash .\microphone-utilities-v1.1.2-windows-x64.msi -Algorithm SHA256
+Get-FileHash .\microphone-utilities-v1.2.0-windows-x64.msi -Algorithm SHA256
 ```
 
-Compare the value with `microphone-utilities-v1.1.2-windows-x64.msi.sha256` or `SHA256SUMS.txt`. The exact MSI SHA-256 value is also printed in the release workflow log.
+Compare the value with `microphone-utilities-v1.2.0-windows-x64.msi.sha256` or `SHA256SUMS.txt`.
+
+## Silent install examples
+
+```powershell
+msiexec /i .\microphone-utilities-v1.2.0-windows-x64.msi /qn /norestart
+msiexec /i .\microphone-utilities-v1.2.0-windows-x64.msi /qn /norestart INSTALLFOLDER="D:\Apps\Microphone Utilities" DESKTOP_SHORTCUT=1
+msiexec /x .\microphone-utilities-v1.2.0-windows-x64.msi /qn /norestart
+.\microphone-utilities-v1.2.0-windows-x64-setup.exe /S /DIR="D:\Apps\Microphone Utilities" /STARTUP=core /DESKTOP /STARTMENU
+```
 
 ## Assets
 
-| Asset | Description |
+| Asset | Purpose |
 | --- | --- |
-| `microphone-utilities-v1.1.2-windows-x64.msi` | Per-user WiX v7 MSI installer with standard wizard, modern Explorer folder picker, Start Menu + optional Desktop shortcut (kept across upgrades), Installed apps icon/version, `THIRD_PARTY.md`, and clean uninstall. Also used by the built-in updater for installed copies. |
-| `microphone-utilities-v1.1.2-windows-x64-setup.exe` | Per-user self-extracting setup EXE with the polished WinForms wizard, inline validation, and Setup complete window with a Launch option. |
-| `microphone-utilities-v1.1.2-windows-x64-tray.zip` | Portable build with the native app, tray helper, core processor, README, LICENSE, and THIRD_PARTY.md. |
-| `microphone-utilities-v1.1.2-windows-x64-lean.zip` | Portable background/CLI-only build (no window or tray) with README, LICENSE, and THIRD_PARTY.md. |
-| `SHA256SUMS.txt`, `*.sha256` | SHA-256 hashes for the four packaged assets (MSI, setup EXE, tray ZIP, lean ZIP). |
-| `VarishVJ.MicrophoneUtilities*.yaml` | winget manifests (version, installer, en-US locale) with the MSI SHA-256. |
-| `microphone-utilities.json` | Scoop manifest pointing at the tray ZIP with its SHA-256. |
+| `microphone-utilities-v1.2.0-windows-x64.msi` | Per-user WiX v7 MSI installer. Also used by the built-in updater for installed copies. |
+| `microphone-utilities-v1.2.0-windows-x64-setup.exe` | Per-user self-extracting setup EXE with the windowed wizard. |
+| `microphone-utilities-v1.2.0-windows-x64-tray.zip` | Portable build with the native app, tray helper, core processor, README, LICENSE, and THIRD_PARTY.md. |
+| `microphone-utilities-v1.2.0-windows-x64-lean.zip` | Portable background/CLI-only build (no window or tray). |
+| `*.sha256`, `SHA256SUMS.txt` | Per-asset and combined SHA-256 checksums. |
+| Winget and Scoop manifests | Package-manager manifests generated from the release hashes. |
 
-## Notes
+## Known limitations
 
-- The MSI and setup EXE both install for the current user without admin rights and use the same app payload (`microphone-utilities.exe` from the tray release, plus `README.md`, `LICENSE`, and `THIRD_PARTY.md`).
-- The MSI does not create a Start with Windows entry; set it in the app's Settings tab after installation.
-- `microphone-utilities.exe --help` lists all commands and flags (`bench`, `service`, `profile save|use|list|remove`, `--ml`, `--neural-vad`, `--aec`, `--loopback-reference`, `--record-debug`).
-- Credits and third-party licenses: see the README Credits section and `docs/THIRD_PARTY.md`.
-- Release history: see the previous release notes on the GitHub Releases page.
+- Speech-like babble (a loud TV with several voices) overlaps the user's own spectral range. Enrolled isolation now beats the untrained path on that fixture (ΔSI-SDR +1.41 vs +0.58 dB, ΔSNR +2.55 vs +1.55 dB, STOI-style 0.679 vs 0.660), but its STOI-style score is still slightly below the noisy input (0.706) because some of the user's own frames are attenuated when TV sound wins the pitch estimate. Steady noise and single competing voices work better.
+- A profile migrated from v1.1.2 has default variance estimates. Re-enroll or label a little audio for best separation.
+- The fixtures are synthetic speech-like signals, not real microphone recordings. Run `bench` and `profile score` on your own WAV files to judge your room.
+- The neural models are compact synthetic-trained int8 MLPs, opt-in and off by default; they are not ONNX speaker embeddings.
+- Native Windows GUI, installer windows, tray, and real WASAPI audio were built and compile-checked, but were not run interactively in this Linux environment.

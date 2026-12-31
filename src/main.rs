@@ -359,7 +359,20 @@ pub enum Command {
         action: ProfileAction,
     },
     /// Show resolved settings (settings.toml + CLI overrides).
-    Settings,
+    Settings {
+        /// Print settings as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Validate settings.toml: unknown keys, normalized or clamped values, parse errors.
+        #[arg(long)]
+        check: bool,
+    },
+    /// Run health checks (profile, settings, features, models, audio, install, IPC, updates).
+    Doctor {
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Send a live control command to a running instance over local IPC.
     Send {
         /// Command and arguments, e.g. "me", "not-me", "bypass", "gain 6", "status".
@@ -409,7 +422,7 @@ pub enum Command {
     Ui,
     /// Measure audio-quality metrics (SI-SDR, SNR, SegSNR, STOI-style) on WAV fixtures.
     Bench {
-        /// Folder with fixtures: pairs named `<name>_clean.wav` and `<name>_noisy.wav`.
+        /// Folder with fixtures: pairs named `<name>-clean.wav` and `<name>-noisy.wav`.
         #[arg(long)]
         dir: Option<PathBuf>,
         /// Print machine-readable JSON.
@@ -503,6 +516,14 @@ pub enum FeaturesAction {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum ProfileAction {
+    /// Score a WAV file against the active profile and show the score distribution.
+    Score {
+        /// WAV file to score.
+        file: PathBuf,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Export the current voice profile to a TOML file.
     Export {
         /// Destination file to write.
@@ -886,6 +907,13 @@ fn main() -> Result<()> {
             println!("{}", profile.summary(&profile_path));
         }
         Command::Profile { action } => match action {
+            ProfileAction::Score { file, json } => {
+                let (_, _, mut cfg) = resolve_config(&cli)?;
+                let feature_state = FeatureState::load_or_default(&profile_path, now)?;
+                features::apply_gates(&mut cfg, &feature_state);
+                let profile = VoiceProfile::load_or_default(&profile_path)?;
+                run_profile_score(&profile, &profile_path, &file, &cfg, json)?;
+            }
             ProfileAction::Export { file } => {
                 if !profile_path.exists() {
                     anyhow::bail!(
@@ -1085,12 +1113,34 @@ fn main() -> Result<()> {
             ServiceAction::Uninstall => service::uninstall()?,
             ServiceAction::Status => service::status()?,
         },
-        Command::Settings => {
-            let (_, path, cfg) = resolve_config(&cli)?;
-            println!("Settings file: {}", path.display());
-            println!("Profile file : {}", profile_path.display());
-            println!("Features file: {}", features::state_path(&profile_path).display());
-            println!("{}", toml::to_string_pretty(&cfg)?);
+        Command::Settings { json, check } => {
+            // Run the checker BEFORE resolving the full config so a parse error
+            // is reported by the check summary instead of failing inside
+            // Config::load with a bare error. With `--json --check`, print the
+            // check result first and then the effective JSON if it passed.
+            let mut ran_check = false;
+            if check {
+                let path = config::settings_path(&profile_path);
+                let failed = check_settings_file(&path)?;
+                if failed {
+                    std::process::exit(1);
+                }
+                ran_check = true;
+            }
+            if json || !ran_check {
+                let (_, path, cfg) = resolve_config(&cli)?;
+                if json {
+                    println!("{}", config_to_json(&cfg));
+                } else {
+                    println!("Settings file: {}", path.display());
+                    println!("Profile file : {}", profile_path.display());
+                    println!("Features file: {}", features::state_path(&profile_path).display());
+                    println!("{}", toml::to_string_pretty(&cfg)?);
+                }
+            }
+        }
+        Command::Doctor { json } => {
+            run_doctor(&profile_path, json)?;
         }
         Command::Install { only, ui, no_open } => {
             if ui {
@@ -1277,6 +1327,366 @@ fn main() -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+fn json_escape_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn json_opt(v: &Option<String>) -> String {
+    match v {
+        Some(s) => format!("\"{}\"", json_escape_text(s)),
+        None => "null".to_string(),
+    }
+}
+
+/// Serialize the effective settings as pretty JSON (`settings --json`).
+fn config_to_json(cfg: &Config) -> String {
+    let b = |v: bool| if v { "true" } else { "false" };
+    format!(
+        concat!(
+            "{{\n",
+            "  \"gain_db\": {:.2},\n  \"target_dbfs\": {:.2},\n  \"auto_level\": {},\n  \"isolation\": {:.2},\n",
+            "  \"presence\": {},\n  \"presence_strength\": {:.2},\n  \"spatial_itd_us\": {:.1},\n  \"noise_floor_dbfs\": {:.1},\n",
+            "  \"max_agc_gain_db\": {:.1},\n  \"limiter_dbfs\": {:.2},\n  \"fft_len\": {},\n  \"hop\": {},\n",
+            "  \"adaptive_noise_floor\": {},\n  \"adaptive_noise_strength\": {:.2},\n  \"adaptive_noise_attack\": {:.3},\n",
+            "  \"transient_suppression\": {},\n  \"true_peak_limiter\": {},\n  \"auto_update\": {},\n  \"update_mode\": \"{}\",\n",
+            "  \"input\": {},\n  \"output\": {},\n  \"theme\": \"{}\",\n  \"accent\": \"{}\",\n  \"icon_accent\": \"{}\",\n",
+            "  \"custom_bg\": \"{}\",\n  \"custom_card\": \"{}\",\n  \"close_to_tray\": {},\n  \"profile_name\": \"{}\",\n",
+            "  \"language\": \"{}\",\n  \"ml_enabled\": {},\n  \"ml_strength\": {:.2},\n  \"ml_model\": {},\n",
+            "  \"neural_vad\": {},\n  \"vad_model\": {},\n  \"aec_enabled\": {},\n  \"aec_taps\": {},\n  \"loopback_reference\": {}\n}}"
+        ),
+        cfg.gain_db, cfg.target_dbfs, b(cfg.auto_level), cfg.isolation,
+        b(cfg.presence), cfg.presence_strength, cfg.spatial_itd_us, cfg.noise_floor_dbfs,
+        cfg.max_agc_gain_db, cfg.limiter_dbfs, cfg.fft_len, cfg.hop,
+        b(cfg.adaptive_noise_floor), cfg.adaptive_noise_strength, cfg.adaptive_noise_attack,
+        b(cfg.transient_suppression), b(cfg.true_peak_limiter), b(cfg.auto_update),
+        json_escape_text(&cfg.update_mode),
+        json_opt(&cfg.input), json_opt(&cfg.output), json_escape_text(&cfg.theme),
+        json_escape_text(&cfg.accent), json_escape_text(&cfg.icon_accent),
+        json_escape_text(&cfg.custom_bg), json_escape_text(&cfg.custom_card), b(cfg.close_to_tray),
+        json_escape_text(&cfg.profile_name), json_escape_text(&cfg.language), b(cfg.ml_enabled),
+        cfg.ml_strength, json_opt(&cfg.ml_model), b(cfg.neural_vad), json_opt(&cfg.vad_model),
+        b(cfg.aec_enabled), cfg.aec_taps, b(cfg.loopback_reference),
+    )
+}
+
+/// Validate `settings.toml`: parse errors fail, unknown keys and values that
+/// had to be clamped/normalized produce warnings. Returns `true` on failure.
+fn check_settings_file(path: &std::path::Path) -> Result<bool> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            println!("[PASS] settings: no settings.toml yet; built-in defaults are valid");
+            return Ok(false);
+        }
+        Err(e) => {
+            println!("[FAIL] settings: cannot read {}: {}", path.display(), e);
+            return Ok(true);
+        }
+    };
+    let table: toml::Table = match text.parse() {
+        Ok(t) => t,
+        Err(e) => {
+            println!("[FAIL] settings: parse error in {}: {}", path.display(), e);
+            println!("settings check: 0 passed, 0 warnings, 1 failed");
+            return Ok(true);
+        }
+    };
+    let raw: Config = match toml::from_str(&text) {
+        Ok(c) => c,
+        Err(e) => {
+            println!("[FAIL] settings: invalid value type: {}", e);
+            println!("settings check: 0 passed, 0 warnings, 1 failed");
+            return Ok(true);
+        }
+    };
+    let mut clean = raw.clone();
+    clean.sanitize();
+    let raw_table = toml::to_string(&raw).ok().and_then(|s| s.parse::<toml::Table>().ok()).unwrap_or_default();
+    let clean_table = toml::to_string(&clean).ok().and_then(|s| s.parse::<toml::Table>().ok()).unwrap_or_default();
+    let mut changed: Vec<String> = Vec::new();
+    for (k, v) in &raw_table {
+        if clean_table.get(k) != Some(v) {
+            changed.push(k.clone());
+        }
+    }
+    let known: Vec<String> = toml::to_string(&Config::default())
+        .ok()
+        .and_then(|s| s.parse::<toml::Table>().ok())
+        .map(|t| t.keys().cloned().collect())
+        .unwrap_or_default();
+    let unknown: Vec<String> = table.keys().filter(|k| !known.contains(k)).cloned().collect();
+    let mut warnings = 0usize;
+    let mut passed = 1usize; // parse ok
+    println!("[PASS] settings: {} parses as TOML", path.display());
+    if changed.is_empty() {
+        passed += 1;
+        println!("[PASS] settings: all values are within range");
+    } else {
+        warnings += 1;
+        println!(
+            "[WARN] settings: {} value(s) were clamped or normalized: {}",
+            changed.len(),
+            changed.join(", ")
+        );
+    }
+    if unknown.is_empty() {
+        passed += 1;
+        println!("[PASS] settings: no unknown keys");
+    } else {
+        warnings += 1;
+        println!("[WARN] settings: unknown keys are kept untouched: {}", unknown.join(", "));
+    }
+    println!("settings check: {} passed, {} warning(s), 0 failed", passed, warnings);
+    Ok(false)
+}
+
+/// `profile score FILE`: show how the active profile scores every frame of a
+/// WAV file. Helps diagnose enrollment quality and noisy rooms without a mic.
+fn run_profile_score(
+    profile: &VoiceProfile,
+    profile_path: &std::path::Path,
+    file: &std::path::Path,
+    cfg: &Config,
+    json: bool,
+) -> Result<()> {
+    let (samples, rate) = profile::read_wav_mono(file)
+        .with_context(|| format!("failed to read WAV {}", file.display()))?;
+    if samples.is_empty() {
+        anyhow::bail!("WAV file {} has no samples", file.display());
+    }
+    let mut proc = Processor::new(cfg.clone(), profile.clone());
+    let fft_len = proc.fft_len();
+    let hop = proc.hop();
+    if samples.len() < fft_len {
+        anyhow::bail!(
+            "WAV file {} is shorter than one analysis frame ({} samples; need at least {} at {} Hz)",
+            file.display(), samples.len(), fft_len, rate
+        );
+    }
+    let (pmin, pmax) = profile.pitch_range();
+    let pitch_known = profile.me_pitch_n >= 10;
+    let mut scores: Vec<f32> = Vec::new();
+    let mut spectral: Vec<f32> = Vec::new();
+    let mut in_range = 0usize;
+    let mut out_range = 0usize;
+    let mut unknown_pitch = 0usize;
+    let mut skipped = 0usize;
+    let mut i = 0usize;
+    while i + fft_len <= samples.len() {
+        if let Some((feat, pitch)) = proc.extract_learning_frame(&samples[i..i + fft_len], rate) {
+            let b = profile.score_breakdown(&feat, pitch);
+            scores.push(b.score);
+            spectral.push(b.spectral);
+            match pitch {
+                Some(p) if pitch_known => {
+                    if p >= pmin && p <= pmax { in_range += 1; } else { out_range += 1; }
+                }
+                Some(_) => in_range += 1,
+                None => unknown_pitch += 1,
+            }
+        } else {
+            skipped += 1;
+        }
+        i += hop;
+    }
+    let pct = |sorted: &[f32], p: f32| -> f32 {
+        if sorted.is_empty() { return 0.0; }
+        let idx = (((sorted.len() - 1) as f32) * p).round() as usize;
+        sorted[idx.min(sorted.len() - 1)]
+    };
+    let mean_of = |v: &[f32]| -> f32 { if v.is_empty() { 0.0 } else { v.iter().sum::<f32>() / v.len() as f32 } };
+    scores.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    spectral.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = scores.len();
+    let median = pct(&scores, 0.5);
+    let pass80 = scores.iter().filter(|&&s| s >= 0.8).count();
+    let pass50 = scores.iter().filter(|&&s| s >= 0.5).count();
+    let low20 = scores.iter().filter(|&&s| s < 0.2).count();
+    let trained = profile.match_ready();
+    let verdict = if !trained {
+        "profile is not trained yet"
+    } else if n == 0 {
+        "no voiced frames found (file too quiet or silent)"
+    } else if in_range + out_range == 0 {
+        "no pitched voice detected (background noise or unvoiced sound)"
+    } else if median >= 0.75 {
+        "likely your voice"
+    } else if median >= 0.40 {
+        "mixed or noisy (some frames match)"
+    } else {
+        "likely not your voice"
+    };
+    if json {
+        println!(
+            "{{\n  \"file\": \"{}\",\n  \"profile\": \"{}\",\n  \"trained\": {},\n  \"sample_rate\": {},\n  \"frames_scored\": {},\n  \"frames_skipped\": {},\n  \"score\": {{\"p10\": {:.3}, \"p50\": {:.3}, \"p90\": {:.3}, \"mean\": {:.3}}},\n  \"spectral_p50\": {:.3},\n  \"pitch\": {{\"in_range\": {}, \"out_of_range\": {}, \"unknown\": {}}},\n  \"frames_at_least\": {{\"0.8\": {}, \"0.5\": {}, \"below_0.2\": {}}},\n  \"verdict\": \"{}\"\n}}",
+            json_escape_text(&file.display().to_string()),
+            json_escape_text(&profile_path.display().to_string()),
+            trained, rate, n, skipped,
+            pct(&scores, 0.1), median, pct(&scores, 0.9), mean_of(&scores),
+            pct(&spectral, 0.5), in_range, out_range, unknown_pitch, pass80, pass50, low20,
+            json_escape_text(verdict)
+        );
+    } else {
+        println!("Profile score for {}", file.display());
+        println!("  Profile        : {} (schema v{}, {} me frames, {} not-me frames)", profile_path.display(), profile.version, profile.me_count, profile.not_me_count);
+        println!("  Status         : {}", if trained { "trained" } else { "untrained (enroll your voice first)" });
+        if pitch_known {
+            println!("  Pitch range    : {:.0}-{:.0} Hz", pmin, pmax);
+        }
+        println!("  Frames scored  : {} ({} skipped as quiet)", n, skipped);
+        if n > 0 {
+            println!("  Score          : p10={:.2}  median={:.2}  p90={:.2}  mean={:.2}", pct(&scores, 0.1), median, pct(&scores, 0.9), mean_of(&scores));
+            println!("  Spectral only  : median={:.2}", pct(&spectral, 0.5));
+            println!("  Pitch          : {} in range, {} out of range, {} unknown", in_range, out_range, unknown_pitch);
+            println!("  Frame shares   : >=0.80: {:.0}%  >=0.50: {:.0}%  <0.20: {:.0}%", 100.0 * pass80 as f32 / n as f32, 100.0 * pass50 as f32 / n as f32, 100.0 * low20 as f32 / n as f32);
+        }
+        println!("  Verdict        : {}", verdict);
+    }
+    Ok(())
+}
+
+fn doctor_push(checks: &mut Vec<(&'static str, &'static str, String)>, name: &'static str, level: &'static str, detail: String) {
+    checks.push((name, level, detail));
+}
+
+/// `doctor`: quick PASS/WARN/FAIL health report for installs, profiles, audio,
+/// models, IPC, and updates. Exit code 1 when any check fails.
+fn run_doctor(profile_path: &std::path::Path, json: bool) -> Result<()> {
+    use profile::PROFILE_VERSION;
+    let mut checks: Vec<(&'static str, &'static str, String)> = Vec::new();
+    // 1. Version and compiled capabilities.
+    let mut caps: Vec<&str> = Vec::new();
+    if cfg!(feature = "tray") { caps.push("tray"); }
+    if cfg!(feature = "ml") { caps.push("ml"); }
+    if cfg!(all(feature = "gui", windows)) { caps.push("gui"); }
+    doctor_push(&mut checks, "version", "PASS", format!("Microphone Utilities v{} ({})", env!("CARGO_PKG_VERSION"), if caps.is_empty() { "core".to_string() } else { caps.join(", ") }));
+    // 2. Voice profile.
+    if !profile_path.exists() {
+        doctor_push(&mut checks, "profile", "WARN", format!("no profile at {} yet; run `enroll`", profile_path.display()));
+    } else {
+        match VoiceProfile::load(profile_path) {
+            Ok(p) => {
+                let (lo, hi) = p.pitch_range();
+                let state = if p.is_trained() { "trained" } else if p.match_ready() { "partially trained" } else { "untrained" };
+                doctor_push(&mut checks, "profile", if p.is_trained() { "PASS" } else { "WARN" }, format!("schema v{} (current v{}), checksum ok, {}, {} me / {} not-me frames, pitch {:.0}-{:.0} Hz", p.version, PROFILE_VERSION, state, p.me_count, p.not_me_count, lo, hi));
+            }
+            Err(e) => doctor_push(&mut checks, "profile", "FAIL", format!("cannot load {}: {:#}", profile_path.display(), e)),
+        }
+    }
+    // 3. Settings file.
+    let settings_path = config::settings_path(profile_path);
+    let mut loaded_cfg = None;
+    match std::fs::read_to_string(&settings_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            doctor_push(&mut checks, "settings", "PASS", "no settings.toml yet; built-in defaults are valid".to_string());
+        }
+        Err(e) => doctor_push(&mut checks, "settings", "FAIL", format!("cannot read {}: {}", settings_path.display(), e)),
+        Ok(text) => match toml::from_str::<Config>(&text) {
+            Ok(raw) => {
+                let mut clean = raw.clone();
+                clean.sanitize();
+                let raw_t = toml::to_string(&raw).ok().and_then(|s| s.parse::<toml::Table>().ok()).unwrap_or_default();
+                let clean_t = toml::to_string(&clean).ok().and_then(|s| s.parse::<toml::Table>().ok()).unwrap_or_default();
+                let changed: Vec<String> = raw_t.iter().filter(|(k, v)| clean_t.get(*k) != Some(*v)).map(|(k, _)| k.clone()).collect();
+                if changed.is_empty() {
+                    doctor_push(&mut checks, "settings", "PASS", "settings.toml parsed; all values in range".to_string());
+                } else {
+                    doctor_push(&mut checks, "settings", "WARN", format!("settings.toml parsed; {} value(s) clamped/normalized: {}", changed.len(), changed.join(", ")));
+                }
+                loaded_cfg = Some(clean);
+            }
+            Err(e) => doctor_push(&mut checks, "settings", "FAIL", format!("cannot parse {}: {}", settings_path.display(), e)),
+        },
+    }
+    let cfg = loaded_cfg.unwrap_or_default();
+    // 4. Feature state.
+    let now = features::now_unix();
+    match FeatureState::load_or_default(&profile_path, now) {
+        Ok(state) => doctor_push(&mut checks, "features", "PASS", format!("{} of {} features installed, recommendations {}", state.installed.len(), features::available_ids().len(), if state.recommendations.enabled { "on" } else { "off" })),
+        Err(e) => doctor_push(&mut checks, "features", "FAIL", format!("cannot load feature state: {:#}", e)),
+    }
+    // 5. Learned noise profiles.
+    let np = config::noise_profiles_path(profile_path);
+    match noise_profile::NoiseProfileStore::load(&np) {
+        Ok(store) => doctor_push(&mut checks, "noise-profiles", "PASS", if store.devices.is_empty() { "no saved per-device noise floors yet (learned on first run)".to_string() } else { format!("{} saved device noise floor(s)", store.devices.len()) }),
+        Err(e) => doctor_push(&mut checks, "noise-profiles", "FAIL", format!("cannot load {}: {:#}", np.display(), e)),
+    }
+    // 6. Neural models.
+    if cfg!(feature = "ml") {
+        let speaker = ml::MlRuntime::speaker(cfg.ml_model.as_deref());
+        let vad = ml::VadRuntime::new(cfg.vad_model.as_deref());
+        let (sl, vl) = (if speaker.active() { "active" } else { "inactive" }, if vad.active() { "active" } else { "inactive" });
+        let ok = speaker.active() && vad.active();
+        doctor_push(&mut checks, "models", if ok { "PASS" } else { "WARN" }, format!("speaker model: {}, VAD model: {}", sl, vl));
+    } else {
+        doctor_push(&mut checks, "models", "WARN", "compiled without the 'ml' feature; DSP isolation only".to_string());
+    }
+    // 7. Default audio input.
+    use cpal::traits::{DeviceTrait, HostTrait};
+    let host = cpal::default_host();
+    match host.default_input_device() {
+        Some(dev) => doctor_push(&mut checks, "audio", "PASS", format!("default input: {}", dev.name().unwrap_or_else(|_| "(unnamed)".to_string()))),
+        None => doctor_push(&mut checks, "audio", "WARN", "no default input device found (no microphone, headless machine, or audio service off)".to_string()),
+    }
+    // 8. Live IPC token.
+    let token_path = config::ipc_token_path(profile_path);
+    if token_path.exists() {
+        doctor_push(&mut checks, "ipc", "PASS", format!("live token present at {} (processor/IPC was started)", token_path.display()));
+    } else {
+        doctor_push(&mut checks, "ipc", "WARN", "no ipc.token; the processor is not running or IPC is disabled".to_string());
+    }
+    // 9. Install kind.
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    let marker = exe_dir.as_ref().map(|d| d.join(".mu-install"));
+    match marker.as_deref().map(std::fs::read_to_string) {
+        Some(Ok(kind)) if !kind.trim().is_empty() => doctor_push(&mut checks, "install", "PASS", format!("installed copy ({})", kind.trim())),
+        _ => doctor_push(&mut checks, "install", "WARN", "portable/development copy (no .mu-install marker beside the executable)".to_string()),
+    }
+    // 10. Updates.
+    match update::staged_update(&profile_path) {
+        Some(s) => doctor_push(&mut checks, "update", "WARN", format!("update v{} is staged and will install per update_mode '{}'", s.version, cfg.update_mode)),
+        None => doctor_push(&mut checks, "update", "PASS", format!("no staged update (current v{}, auto-update {})", env!("CARGO_PKG_VERSION"), if cfg.auto_update { "on" } else { "off" })),
+    }
+    // 11. Debug capture folder.
+    let dbg = config::debug_capture_dir(profile_path);
+    let dbg_count = std::fs::read_dir(&dbg).map(|it| it.flatten().filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("wav")).count()).unwrap_or(0);
+    doctor_push(&mut checks, "debug-capture", "PASS", if dbg_count > 0 { format!("{} snippet(s) in {}", dbg_count, dbg.display()) } else { "off (no debug snippets saved)".to_string() });
+    let _ = now;
+    let passed = checks.iter().filter(|c| c.1 == "PASS").count();
+    let warned = checks.iter().filter(|c| c.1 == "WARN").count();
+    let failed = checks.iter().filter(|c| c.1 == "FAIL").count();
+    if json {
+        println!("{{\n  \"version\": \"{}\",\n  \"passed\": {},\n  \"warnings\": {},\n  \"failed\": {},\n  \"checks\": [", env!("CARGO_PKG_VERSION"), passed, warned, failed);
+        for (idx, (name, level, detail)) in checks.iter().enumerate() {
+            let comma = if idx + 1 == checks.len() { "" } else { "," };
+            println!("    {{\"name\": \"{}\", \"level\": \"{}\", \"detail\": \"{}\"}}{}", name, level, json_escape_text(detail), comma);
+        }
+        println!("  ]\n}}");
+    } else {
+        println!("Microphone Utilities doctor (v{})", env!("CARGO_PKG_VERSION"));
+        for (name, level, detail) in &checks {
+            println!("[{}] {}: {}", level, name, detail);
+        }
+        println!("doctor: {} passed, {} warning(s), {} failed", passed, warned, failed);
+    }
+    if failed > 0 {
+        std::process::exit(1);
+    }
     Ok(())
 }
 
@@ -2397,5 +2807,48 @@ mod cli_tests {
         assert!(
             Cli::try_parse_from(["microphone-utilities", "install", "--ui", "--no-open"]).is_ok()
         );
+    }
+
+    #[test]
+    fn new_diagnostic_commands_parse() {
+        let cli = Cli::try_parse_from(["microphone-utilities", "doctor", "--json"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Doctor { json: true })));
+        let cli = Cli::try_parse_from(["microphone-utilities", "settings", "--json"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Settings { json: true, check: false })));
+        let cli = Cli::try_parse_from(["microphone-utilities", "settings", "--check"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Settings { json: false, check: true })));
+        let cli = Cli::try_parse_from(["microphone-utilities", "profile", "score", "in.wav", "--json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Profile { action: ProfileAction::Score { ref file, json: true } }) if file.to_string_lossy() == "in.wav"
+        ));
+    }
+
+    #[test]
+    fn json_helpers_escape_and_serialize_settings() {
+        assert_eq!(json_escape_text("a\"b\\c\nd\te"), "a\\\"b\\\\c\\nd\\te");
+        assert_eq!(json_escape_text("\u{0001}"), "\\u0001");
+        assert_eq!(json_opt(&None), "null");
+        assert_eq!(json_opt(&Some("C:\\mic".to_string())), "\"C:\\\\mic\"");
+        let mut cfg = Config::default();
+        cfg.profile_name = "desk\"quoted".to_string();
+        cfg.update_mode = "next-launch".to_string();
+        cfg.input = Some("Mic \"USB\"".to_string());
+        let json = config_to_json(&cfg);
+        assert!(json.starts_with('{') && json.trim_end().ends_with('}'));
+        assert!(json.contains("\"profile_name\": \"desk\\\"quoted\""));
+        assert!(json.contains("\"input\": \"Mic \\\"USB\\\"\""));
+        assert!(json.contains("\"isolation\": 0.92"));
+        assert!(json.contains("\"output\": null"));
+        // Every non-quoted `"key":` appears exactly once (no duplicate/typo keys).
+        let mut keys: Vec<&str> = json
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix('"').and_then(|r| r.split('"').next()))
+            .collect();
+        let total = keys.len();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), total, "duplicate JSON key in settings output");
+        assert!(total >= 35, "expected all settings fields, got {total}");
     }
 }

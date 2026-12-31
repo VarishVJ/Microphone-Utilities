@@ -1,8 +1,50 @@
-# Known limitations (v1.1.2)
+# Known limitations (v1.2.0)
 
 Microphone Utilities ships as feature-complete; "complete" does not mean every
 part is equally validated on every platform. This page states the exact
 support boundaries so expectations stay honest.
+
+## Voice isolation (v1.2.0)
+
+- **Speech-like babble is still hard.** The v1.2.0 engine separates the enrolled
+  voice from another single voice and from steady noise, but a loud TV with
+  several overlapping voices sits in the same spectral range. On the
+  `speech-b-tv` fixture enrolled mode now beats the untrained path on every
+  measure (ΔSI-SDR +1.41 vs +0.58 dB, ΔSNR +2.55 vs +1.55 dB, STOI-style 0.679
+  vs 0.660), but its STOI-style score is still slightly below the noisy input
+  (0.706), because some of the user's own frames are attenuated when TV sound
+  wins the pitch estimate. A TV noise-only clip also lands closer to own-voice
+  level (-3.3 dB for profile A) because its spectrum is speech-like. Label your
+  TV as **NOT ME** and use the Calibration page to improve rejection.
+- **One microphone cannot separate overlapping speech perfectly.** If two people
+  talk at the same time through the same mic, both occupy the same signal. The
+  profile gate, pitch gate, and band mask reduce another single voice by about
+  8-10 dB and steady room noise by about 8-15 dB on the fixtures; they are not a
+  source-separation neural network.
+- **Enrolled vs untrained on steady noise:** on `speech-a-room` and
+  `speech-a-white` the enrolled gate trails the near-passthrough untrained path
+  by about 0.6 dB SNR and 1 dB SI-SDR while still improving over the noisy
+  input. Own voice stays within 0.5 dB of the passthrough level.
+- **Profiles migrated from v1.1.2 and older have default per-band variances.**
+  They load and score, but separation is better after re-enrolling or adding a
+  few ME / NOT ME labels. Export a backup first with `profile export`.
+- **The benchmark fixtures are synthetic** (formant speech, room noise, white
+  noise, TV-like babble), not recordings from real rooms. `bench` and
+  `profile score` run on any WAV file you supply; test with your own voice and
+  room before judging quality.
+- **Pitch range assumptions:** the pitch gate trusts the enrolled pitch range
+  (±3 sigma, clamped to 60-500 Hz). A speaker who sings, whispers, or speaks
+  far outside their enrolled range may be attenuated. Re-enroll with varied
+  speech or label those frames as ME.
+- **AGC and isolation interact:** the benchmark disables AGC to compare raw
+  gains. Live defaults enable AGC, which restores output level after the gate
+  and can make residual noise more audible in pauses at low isolation settings.
+- **Diagnostics run locally only.** `doctor` checks the default input device;
+  it cannot verify that audio actually flows through a virtual cable.
+- **Windows runtime still needs manual verification.** The v1.2.0 build was
+  compiled and tested on Linux (unit tests, benchmark, browser preview
+  self-tests); the native Windows GUI, installer windows, tray, and WASAPI
+  audio were not run interactively in this environment.
 
 ## AI / neural features
 

@@ -214,10 +214,17 @@ impl Config {
             "de" | "de-de" => "de".to_string(),
             _ => "en".to_string(),
         };
-        self.profile_name = self.profile_name.trim().to_string();
-        if self.profile_name.is_empty() {
-            self.profile_name = "default".to_string();
-        }
+        // Display name only: drop control characters and cap the length so a
+        // hand-edited settings.toml cannot break the title bar or status line.
+        let cleaned: String = self
+            .profile_name
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect::<String>()
+            .trim()
+            .to_string();
+        self.profile_name = if cleaned.is_empty() { "default".to_string() } else { cleaned };
         self.ml_strength = finite(self.ml_strength, defaults.ml_strength).clamp(0.0, 1.0);
         self.aec_taps = self.aec_taps.clamp(64, 2048);
         self.ml_model = normalize_optional_path(self.ml_model.take());
@@ -633,6 +640,22 @@ pub fn debug_capture_dir(profile_path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sanitize_cleans_profile_name() {
+        let mut cfg = Config {
+            profile_name: "  bad\nname\twith\u{0007}controls  ".to_string(),
+            ..Config::default()
+        };
+        cfg.sanitize();
+        assert_eq!(cfg.profile_name, "badnamewithcontrols");
+        cfg.profile_name = "   ".to_string();
+        cfg.sanitize();
+        assert_eq!(cfg.profile_name, "default");
+        cfg.profile_name = "x".repeat(200);
+        cfg.sanitize();
+        assert_eq!(cfg.profile_name.chars().count(), 64);
+    }
 
     #[test]
     fn sanitize_clamps_and_replaces_non_finite_values() {

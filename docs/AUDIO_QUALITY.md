@@ -1,8 +1,9 @@
-# Audio quality evidence (v1.1.2)
+# Audio quality evidence (v1.2.0)
 
 This document records the measurable audio-quality and performance evidence that
-ships with v1.1.2 (the DSP pipeline is unchanged from the v1.0.3 measurements below). All numbers below were produced in the Linux build environment
-with the commands shown, so they can be reproduced.
+ships with v1.2.0, including the v1.2.0 voice-isolation rewrite. All numbers
+below were produced in the Linux build environment with the commands shown, so
+they can be reproduced.
 
 ## Reproduce
 
@@ -16,6 +17,9 @@ cargo run --locked --bin microphone-utilities -- bench --dir fixtures
 # Machine-readable JSON (used by release reporting)
 cargo run --locked --bin microphone-utilities -- bench --dir fixtures --json
 
+# Score one WAV file against the active profile
+cargo run --locked --bin microphone-utilities -- profile score fixtures/speech-a-room-clean.wav
+
 # Synthetic fixture when no folder is available (4 seconds by default)
 cargo run --locked --bin microphone-utilities -- bench --seconds 4
 ```
@@ -26,13 +30,13 @@ personal data are included:
 
 | File | Content |
 | --- | --- |
-| `fixtures/speech-a-room-clean.wav` | Synthetic vowel/formant speech, voice A |
+| `fixtures/speech-a-room-clean.wav` | Synthetic vowel/formant speech, voice A (f0 ~110 Hz, formants 700/1220/2600 Hz) |
 | `fixtures/speech-a-room-noisy.wav` | Voice A mixed with room noise |
 | `fixtures/speech-a-white-clean.wav` | Synthetic speech, voice A |
 | `fixtures/speech-a-white-noisy.wav` | Voice A mixed with white noise |
-| `fixtures/speech-b-tv-clean.wav` | Synthetic speech, voice B |
+| `fixtures/speech-b-tv-clean.wav` | Synthetic speech, voice B (f0 ~185 Hz, formants 500/1800/2900 Hz) |
 | `fixtures/speech-b-tv-noisy.wav` | Voice B mixed with TV-like babble, music tones, and hum |
-| `fixtures/noise-room.wav`, `fixtures/noise-tv.wav` | Noise-only references (generated at about -20 dBFS RMS so the noise is audible in the mixed files) |
+| `fixtures/noise-room.wav`, `fixtures/noise-tv.wav` | Noise-only references |
 
 ## Metrics
 
@@ -41,47 +45,111 @@ personal data are included:
 - **SI-SDR** (scale-invariant signal-to-distortion ratio, dB) between clean and
   processed speech, and its improvement over the noisy input.
 - **SNR** (dB) and **segmental SNR** (mean of per-segment SNR values, dB).
-- **STOI-style intelligibility** (short-time objective intelligibility inspired
-  metric: 15 one-third-octave bands, 30-frame temporal correlation, 16 kHz
-  internal rate). This is an in-project implementation, not the reference MATLAB
-  STOI implementation.
+  SNR is not gain-invariant: an output that is quieter than the clean reference
+  loses SNR, which is why the gate is tuned to pass the enrolled voice at nearly
+  full level.
+- **STOI-style intelligibility** (in-project implementation with 15
+  one-third-octave bands, 30-frame temporal correlation, 16 kHz internal rate;
+  not the reference MATLAB STOI implementation).
 - **CPU timing**: average DSP microseconds per frame and percent of one core
   used to process the audio faster than real time.
+
+Each fixture is run in two modes:
+
+- **generic** - untrained profile (the frame isolation gate is disabled; the
+  per-band adaptive noise floor still runs).
+- **enrolled** - profile trained on the matching clean voice file, then run on
+  the noisy mixture.
 
 **PESQ is not bundled** because the ITU-T P.862 reference implementation has
 restrictive licensing. Use an external PESQ tool if your process requires it.
 
-## Results from v1.0.3 (debug build, Linux x64)
+## Results from v1.2.0 (debug build, Linux x64)
 
-The benchmark uses the default untrained generic profile with DSP isolation
-at full strength (`isolation = 1.0`), auto-level off, stereo presence off, and
-the default 1024/256 FFT/hop. Measured on 2026-12-30 with
-`--dir fixtures --json`:
+The benchmark uses isolation 1.0, auto-level off, stereo presence off, and the
+default 1024/256 FFT/hop. Measured on 2026-12-31 with `--dir fixtures --json`:
 
-| Fixture | SI-SDR (dB) | Δ SI-SDR vs noisy (dB) | SNR (dB) | Δ SNR (dB) | SegSNR (dB) | STOI-style | Noisy STOI | µs/frame |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| speech-a-room | -0.44 | -4.29 | 0.34 | -3.60 | 2.74 | 0.647 | 0.683 | 537.3 |
-| speech-a-white | 1.21 | -4.73 | 0.22 | -5.72 | 2.72 | 0.791 | 0.882 | 632.9 |
-| speech-b-tv | -0.25 | -4.07 | 0.46 | -3.34 | 2.79 | 0.613 | 0.706 | 634.9 |
+| Fixture | Mode | SI-SDR (dB) | Δ SI-SDR vs noisy (dB) | SNR (dB) | Δ SNR (dB) | SegSNR (dB) | STOI-style | Noisy STOI |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| speech-a-room | generic | 5.92 | +2.07 | 6.28 | +2.34 | 4.55 | 0.835 | 0.683 |
+| speech-a-room | enrolled | 4.88 | +1.03 | 5.66 | +1.72 | 4.80 | 0.832 | 0.683 |
+| speech-a-white | generic | 7.48 | +1.54 | 7.73 | +1.79 | 5.41 | 0.921 | 0.882 |
+| speech-a-white | enrolled | 6.62 | +0.68 | 7.19 | +1.25 | 5.68 | 0.918 | 0.882 |
+| speech-b-tv | generic | 4.40 | +0.58 | 5.35 | +1.55 | 5.33 | 0.660 | 0.706 |
+| speech-b-tv | enrolled | 5.23 | +1.41 | 6.35 | +2.55 | 5.72 | 0.679 | 0.706 |
 
-Average: ~602 µs/frame, ~3.76% of one CPU core at 16 kHz on this machine
-(debug build, no optimization). The release build is faster; measure on your
-target hardware for release numbers.
+Frame cost was about 520-555 µs/frame (~3.3-3.5% of one core) in the unoptimized
+debug build. The release build is faster; measure on your target hardware.
 
-### How to read these results honestly
+For comparison, the v1.1.2 isolation path (single generic mode, same fixtures)
+produced ΔSI-SDR of -4.29, -4.73 and -4.07 dB and ΔSNR of -3.60, -5.72 and
+-3.34 dB: it made every fixture worse. The v1.2.0 engine improves SNR, SI-SDR,
+and STOI-style score on every fixture in both modes. Enrolled beats the untrained
+path on all three measures on `speech-b-tv`; on `speech-a-room` and
+`speech-a-white` (clean speech plus steady noise) the untrained path is nearly
+passthrough and enrolled trails it by about 0.6 dB SNR and 1 dB SI-SDR because
+the gate still ducks non-matching frames.
+
+## Enrolled isolation contrast
+
+The `bench` scores measure self-voice quality in noise. They do not show how
+well *other* sound is rejected. `debug_isolation_contrast` (an ignored test in
+`src/bench.rs`, run with `cargo test --locked -- --ignored debug_isolation_contrast --nocapture`)
+trains a profile on one clean voice and measures the overall output level change
+for four inputs with isolation 1.0:
+
+| Profile | Own voice | Other voice | Room noise | TV noise |
+| --- | ---: | ---: | ---: | ---: |
+| Voice A (`speech-a-room-clean.wav`) | -1.8 dB | -10.0 dB | -10.2 dB | -3.3 dB |
+| Voice B (`speech-b-tv-clean.wav`) | -2.1 dB | -11.9 dB | -17.4 dB | -13.4 dB |
+
+The own-voice figure includes about -1.6 dB of room high-pass/frame-edge loss
+that also applies to the untrained passthrough path (isolation = 0), so the gate
+itself removes less than 0.5 dB from the enrolled speaker. The unit tests
+`bench::tests::enrolled_profile_separates_own_voice_from_others` (own voice
+above -3 dB; another voice and room noise at least 8 dB below own voice),
+`bench::tests::enrolled_pipeline_preserves_own_voice_level` (own-voice level
+within 1 dB of the passthrough baseline), and
+`bench::tests::enrolled_profile_improves_quality_on_speech_fixtures` (positive
+enrolled SNR improvement on all fixtures; enrolled beats the untrained path on
+all measures for `speech-b-tv`) lock these properties.
+
+`profile score` on the same fixtures with a profile trained on Voice A:
+
+```text
+speech-a-room-clean.wav (own voice) : median 0.93, verdict "likely your voice"
+speech-b-tv-clean.wav   (other)     : median 0.22, verdict "likely not your voice"
+noise-room.wav          (noise)     : 0 pitched frames, verdict "no pitched voice detected"
+```
+
+## How to read these results honestly
 
 - These fixtures are **synthetic tones/formants**, not real recordings. They
   exercise the pipeline deterministically but do not replace listening tests on
   real microphones.
-- With the **untrained generic profile**, the benchmarked DSP path does not
-  improve SI-SDR/STOI over the noisy input on this synthetic corpus. The
-  isolation gate is tuned to suppress non-voice sound for an enrolled voice
-  profile; enroll your voice and label lookalike audio for real-world benefit.
+- The v1.2.0 engine fixes the v1.1.2 defects (absolute feature floor, cosine
+  scoring without a noise model, linear VAD that collapsed in moderate noise,
+  noise floor learned from speech frames, and gating with an untrained profile).
+  See `RELEASE_NOTES.md` for the full list.
+- **TV-like babble remains hard.** It is speech-like, sits in the same spectral
+  range as the user, and can win the pitch estimate. Enrolled mode now beats
+  the untrained path on `speech-b-tv` (ΔSI-SDR +1.41 vs +0.58 dB, ΔSNR +2.55 vs
+  +1.55 dB, STOI-style 0.679 vs 0.660), but its STOI-style score is still
+  slightly below the noisy input (0.706) because some of the user's own frames
+  are attenuated when TV sound wins the pitch estimate. A TV noise-only clip
+  also lands closer to own-voice level (-3.3 dB for profile A) because its
+  spectrum is speech-like; labeling the TV as NOT ME improves rejection.
+- **Enrolled vs untrained on steady noise:** on `speech-a-room` and
+  `speech-a-white` the enrolled gate trails the near-passthrough untrained path
+  by about 0.6 dB SNR and 1 dB SI-SDR while still improving over the noisy
+  input. The gate keeps your own voice within 0.5 dB of the passthrough level.
+- A migrated profile from v1.1.2 has default variance estimates; re-enroll or
+  label a few frames for best separation.
 - Metrics are computed on the first `min(clean, produced)` samples; the
   frame-by-frame pipeline has one FFT frame of algorithmic lookahead (16 ms at
   1024/256, 48 kHz).
-- These numbers say nothing by themselves about speaker separation; use your
-  own recordings and the `me` / `not-me` labels to judge subjective quality.
+- Default live audio enables AGC (auto-level), which restores the output level
+  after the isolation gate; the benchmark disables AGC to compare raw gains.
 
 ## Neural model evidence
 
@@ -114,3 +182,4 @@ target hardware for release numbers.
 - Real Windows audio latency, WASAPI loopback capture, and hardware echo paths.
 - Real CoreAudio (macOS) and PulseAudio/PipeWire (Linux) device round-trips.
 - Perceptual quality scores from human listeners.
+- Real-room speaker separation with overlapping live voices.
