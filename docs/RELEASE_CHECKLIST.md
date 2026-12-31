@@ -1,6 +1,6 @@
 # Release checklist
 
-Use this checklist before tagging or publishing a release. The v1.2.0 release
+Use this checklist before tagging or publishing a release. The v1.2.1 release
 workflow (`.github/workflows/release.yml`) automates the Windows build, tests,
 packaging, smoke tests, and publish steps; this list covers the checks that need
 human review.
@@ -39,15 +39,19 @@ human review.
 - [ ] MSI installs per-user without elevation, creates Start Menu shortcut,
       shows the app icon in Installed apps, keeps the Desktop shortcut choice
       on upgrade, and uninstalls cleanly while keeping `%APPDATA%` data.
-- [ ] Setup EXE wizard (logo, inline validation, upgrade note, hover colors),
-      Setup complete window, and its Launch Microphone Utilities now checkbox
-      look right at 100% and 150% DPI.
-- [ ] Setup EXE installs, uninstalls, and cleans up startup entries, and
-      installs `README.md`, `LICENSE`, and `THIRD_PARTY.md`.
-- [ ] Native window: themes, Windows accent swatch, custom colors, eyedropper,
-      caption buttons, and Settings cards look correct at 100% and 150% DPI.
-- [ ] Middle-click autoscroll starts in the content area, scrolls with pointer
-      offset, and stops on click or Esc.
+- [ ] First launch after MSI install shows the setup dialog (Full app / Tray
+      only / Background processor only); each choice saves and can be changed
+      with Change setup... on the Features page.
+- [ ] Native window: text is sharp at 100%, 125%, and 150% display scaling;
+      themes, Windows accent swatch, custom colors, eyedropper, caption
+      buttons, and Settings cards look correct.
+- [ ] Monochrome theme shows a black accent in Windows light mode and a white
+      accent in dark mode, and switches within about 2 seconds when Windows
+      changes theme. The Black accent preset is present and readable.
+- [ ] Alt+Tab and the taskbar button show the accent-colored icon, and it
+      updates when the accent or icon color changes.
+- [ ] Middle-click autoscroll starts in the content area, moves smoothly with
+      pointer offset, and stops on click or Esc.
 - [ ] Calibration page shows live probability, input level, pitch, ME/NOT ME
       buttons, and named profile save/use.
 - [ ] Tray menu: Open, Start/Stop, Bypass, Auto-level, Presence, gain, ME /
@@ -60,10 +64,10 @@ human review.
 ## Publishing
 
 - [ ] Push to `main` (or push tag `v<version>`); the release workflow runs and
-      publishes `v<version>` with MSI, setup EXE, tray/lean zips, checksum
-      files, and generated winget/Scoop manifests.
-- [ ] Verify the release page lists all assets and spot-check one SHA-256 hash.
-- [ ] Download the MSI/setup EXE on a clean Windows VM profile and install.
+      publishes `v<version>` with the MSI, the portable ZIP, and their `.sha256`
+      files plus `SHA256SUMS.txt` only.
+- [ ] Verify the release page lists only those assets and spot-check one SHA-256 hash.
+- [ ] Download the MSI and the ZIP on a clean Windows VM profile and install/open them.
 
 ## Rollback / hotfix
 

@@ -59,6 +59,7 @@
 
         <Control Id="DesktopShortcutCheckBox" Type="CheckBox" X="20" Y="144" Width="320" Height="17" Property="DESKTOP_SHORTCUT" CheckBoxValue="1" Text="Create a &amp;Desktop shortcut" />
         <Control Id="StartMenuNote" Type="Text" X="20" Y="166" Width="320" Height="17" NoPrefix="yes" Text="A Start Menu shortcut is always created." />
+        <Control Id="SetupModeNote" Type="Text" X="20" Y="188" Width="330" Height="34" NoPrefix="yes" Text="When you first open Microphone Utilities, you can choose the full app with window, tray-only controls, or the background processor only." />
       </Dialog>
 
       <!-- Interactive startup sequence (WelcomeDlg / MaintenanceWelcomeDlg)

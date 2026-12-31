@@ -1,3 +1,90 @@
+# Microphone Utilities v1.2.1
+
+**v1.2.1 is the install, sharpness, and comfort release.** It replaces the extra downloads with one MSI and one portable ZIP, asks on first launch which setup you want, makes text sharp with a newer egui text engine, fixes the Alt+Tab icon color, makes middle-click autoscroll smooth, and makes the Monochrome theme follow the Windows light/dark theme with a true black or white accent.
+
+## Install
+
+1. Download **`microphone-utilities-v1.2.1-windows-x64.msi`** from the assets below and double-click it. The MSI is **per-user** (no administrator rights needed), installs under `%LOCALAPPDATA%\Programs\Microphone Utilities`, and creates a Start Menu shortcut plus an optional Desktop shortcut.
+2. Or download **`microphone-utilities-v1.2.1-windows-x64.zip`** and extract it anywhere for a portable copy with no install.
+3. Open **Microphone Utilities**. On first launch it asks for your setup: **Full app** (window, tray, and every feature), **Tray only** (tray controls and the core; extra modules stay off), or **Background processor only** (no tray or extra modules). You can change this later with **Change setup...** on the Features page.
+
+Upgrading from v1.2.0 is automatic: the MSI replaces the older installed version and keeps your voice profile, settings, feature state, and noise profiles in `%APPDATA%`. The setup question appears once after the upgrade; pick **Full app** to keep everything as it was.
+
+## What changed in v1.2.1
+
+### One installer and one portable ZIP
+
+- **Release assets are now only the MSI, the portable ZIP, and checksums** (`SHA256SUMS.txt` plus one `.sha256` per asset). The `setup.exe`, the separate `-tray.zip` and `-lean.zip` downloads, and the winget/Scoop manifest assets are gone.
+- **One executable does all modes.** The MSI and ZIP both contain the full app (window + tray). The "other versions" are now a first-run choice inside the app, saved as `setup_choice` in `settings.toml`:
+  - **Full app** installs every feature.
+  - **Tray only** keeps voice isolation, live IPC control, system tray controls, and logon auto-start, turns on minimize-to-tray, and turns the extra modules off until you add them on the Features page.
+  - **Background processor only** keeps voice isolation, live IPC control, and auto-start, and turns off the tray icon and extra modules.
+- **The MSI Destination Folder page** now notes that this choice appears on first launch.
+- **The built-in updater** downloads the single `...-windows-x64.zip` asset for portable copies (MSI installs still update through the MSI).
+- `mu-setup.exe` and the self-extracting setup bundle code were removed.
+
+### Sharper text
+
+- **Upgraded the window renderer from egui/eframe 0.31 to 0.34.3.** egui 0.34 replaced the old `ab_glyph` grayscale rasterizer with **Skrifa + vello_cpu**, which uses real font hinting. The previous engine had no hinting and no ClearType, so small Segoe UI text always looked soft on Windows. Font hinting is on by default in 0.34 and stays on.
+- Text still snaps to whole physical pixels (`round_text_to_pixels = true`), and MSAA, depth, and stencil buffers are explicitly off so nothing softens the font atlas.
+- The app stays per-monitor DPI aware (winit default on Windows), so Windows does not bitmap-stretch the window at 125% or 150%.
+- Known limit: without a custom ClearType filter, glyph edges are grayscale-antialiased, not subpixel-antialiased. If text still looks soft, check that Windows "Fix scaling for apps" compatibility overrides and NVIDIA FXAA are off for the executable.
+
+### Alt+Tab and taskbar icon now follow the accent color
+
+- **Root cause:** winit's icon update (used by egui's viewport icon command) only sets the small window icon (`ICON_SMALL`). Windows uses the large icon (`ICON_BIG`) for the Alt+Tab switcher and taskbar button, so it kept the old color.
+- The app now builds tinted 64 px and 32 px icon bitmaps and writes both with `WM_SETICON` (`ICON_BIG` and `ICON_SMALL`) on startup and every time the accent or icon color changes. Alt+Tab, the taskbar button, and the window icon now use the same tinted artwork.
+
+### Smooth, responsive middle-click autoscroll
+
+- **Root cause 1:** autoscroll called `ui.scroll_with_delta`, which starts egui's 100-300 ms scroll animation on every frame. Each new delta moved a moving target, so the page lagged behind the pointer and looked choppy. Autoscroll now uses `scroll_with_delta_animation(..., ScrollAnimation::none())`, so the offset moves exactly with the pointer.
+- **Root cause 2:** scroll speed was computed from egui's smoothed frame time and the page woke on a 16 ms timer, which Windows quantizes unevenly. Speed now uses the real egui frame-clock delta, and the window requests a repaint every frame while autoscrolling, so frames are paced by the display refresh.
+
+### Monochrome theme and the new Black accent
+
+- **Monochrome now uses a true black accent in light mode and a true white accent in dark mode** (it used mid grays before).
+- **It changes live with Windows.** The app reads the Windows app theme (`AppsUseLightTheme`) every 2 seconds, in addition to egui theme events, and re-applies the palette when it changes. Switching Windows between light and dark mode updates the Monochrome window, controls, and preview cards within about 2 seconds.
+- **New Black accent preset** (`#000000`) in Settings, next to Indigo, Blue, Teal, Green, Amber, Orange, Rose, Violet, and Monochrome. In dark themes a black accent is automatically lightened until text and buttons stay readable.
+
+### Other changes
+
+- `Config` gains `setup_choice` (default empty, normalized to `full`, `tray`, `core`, or empty in `Config::sanitize`).
+- New localized setup strings in English, Spanish, and German.
+- README, release checklist, known limitations, TODO, and agent notes updated for the new release model.
+
+## Verification
+
+- Linux tests: `cargo test --locked` passed (123 passed, 0 failed, 3 ignored). The 11 old setup-stub tests were removed with `src/bin/mu-setup.rs`.
+- Windows cross-target check: `cargo check --locked --target x86_64-pc-windows-gnu --features tray --bins --tests` passed.
+- **Not verified here:** the Windows GUI, installer windows, Alt+Tab/taskbar icon, text sharpness, autoscroll feel, and the first-run dialog were compile-checked on Linux for the Windows target, not viewed on a Windows desktop. Check them on a real Windows PC.
+
+## Verify downloads
+
+```powershell
+Get-FileHash .\microphone-utilities-v1.2.1-windows-x64.msi -Algorithm SHA256
+Get-FileHash .\microphone-utilities-v1.2.1-windows-x64.zip -Algorithm SHA256
+```
+
+Compare the values with `microphone-utilities-v1.2.1-windows-x64.msi.sha256`, `microphone-utilities-v1.2.1-windows-x64.zip.sha256`, or `SHA256SUMS.txt`.
+
+## Silent install examples
+
+```powershell
+msiexec /i .\microphone-utilities-v1.2.1-windows-x64.msi /qn /norestart
+msiexec /i .\microphone-utilities-v1.2.1-windows-x64.msi /qn /norestart INSTALLFOLDER="D:\Apps\Microphone Utilities" DESKTOP_SHORTCUT=1
+msiexec /x .\microphone-utilities-v1.2.1-windows-x64.msi /qn /norestart
+```
+
+## Assets
+
+| Asset | Purpose |
+| --- | --- |
+| `microphone-utilities-v1.2.1-windows-x64.msi` | Per-user WiX v7 MSI installer. Also used by the built-in updater for installed copies. |
+| `microphone-utilities-v1.2.1-windows-x64.zip` | Portable full app (window + tray) with README, LICENSE, THIRD_PARTY.md, and inner checksums. |
+| `*.sha256`, `SHA256SUMS.txt` | Per-asset and combined SHA-256 checksums. |
+
+---
+
 # Microphone Utilities v1.2.0
 
 **v1.2.0 is the voice-isolation release.** It rebuilds the core isolation engine so that enrolling your voice actually separates it from other people, the TV, and background noise. It also adds diagnostics commands (`doctor`, `profile score`, `settings --check/--json`), live telemetry fields, and a browser preview with an Isolation Lab, a Diagnostics view, and an in-page self-test suite.
@@ -103,7 +190,6 @@ Compare the value with `microphone-utilities-v1.2.0-windows-x64.msi.sha256` or `
 msiexec /i .\microphone-utilities-v1.2.0-windows-x64.msi /qn /norestart
 msiexec /i .\microphone-utilities-v1.2.0-windows-x64.msi /qn /norestart INSTALLFOLDER="D:\Apps\Microphone Utilities" DESKTOP_SHORTCUT=1
 msiexec /x .\microphone-utilities-v1.2.0-windows-x64.msi /qn /norestart
-.\microphone-utilities-v1.2.0-windows-x64-setup.exe /S /DIR="D:\Apps\Microphone Utilities" /STARTUP=core /DESKTOP /STARTMENU
 ```
 
 ## Assets

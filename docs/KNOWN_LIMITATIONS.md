@@ -1,4 +1,4 @@
-# Known limitations (v1.2.0)
+# Known limitations (v1.2.1)
 
 Microphone Utilities ships as feature-complete; "complete" does not mean every
 part is equally validated on every platform. This page states the exact
@@ -103,30 +103,35 @@ support boundaries so expectations stay honest.
   `services.msc` to your user and verify the input/output devices.
 - Service installation and runtime were compile-checked for Windows but not
   executed in the Linux release environment.
-- Winget and Scoop manifests are generated at release time by
-  `scripts/write-package-manifests.ps1` and uploaded as release assets alongside
-  the MSI, setup EXE, zips, and checksums. Submitting them to the public winget
-  or Scoop repositories is a separate downstream step that needs those
-  repositories' review.
-- The MSI, setup EXE, and zip smoke tests run on Windows in the release
-  workflow. The interactive installer wizard and native GUI rendering were not
-  viewed on a Windows desktop in this environment.
-
-
-- The MSI and setup EXE share the same default install folder. MSI install
-  removes legacy setup uninstall files and registration. Setup install detects a
-  folder installed by the MSI (`.mu-install` marker `msi`) and refuses it; setup
-  upgrades reuse an existing setup install folder, and MSI must be uninstalled
-  from Settings > Apps before installing setup there.
+- Releases publish only the MSI, the portable ZIP, and their SHA-256 checksum
+  files. Winget/Scoop manifest assets, the setup EXE, and separate tray/lean
+  zips were removed in v1.2.1. The Feature Manager and CLI still keep the old
+  feature-segment names.
+- The MSI smoke test (`scripts/test-installer.ps1`) runs on Windows in the
+  release workflow. The interactive installer wizard and native GUI rendering
+  were not viewed on a Windows desktop in this environment.
+- Installs from older setup EXE releases are not migrated automatically: run
+  the MSI installer once (it removes legacy setup uninstall files and
+  registration from the same folder).
 
 ## App icon color, text rendering, and updates
 
-- The app icon color (`icon_accent`) updates the in-app logo, the window/taskbar
-  icon, the system tray icon, and the generated `.ico` file plus Start Menu and
-  Desktop shortcut icon locations. Task Manager's process icon comes from the
-  executable's embedded icon resource, which changes only when the executable
-  files are replaced (for example by an MSI update or a reinstall). Windows may
-  also cache shortcut icons until Explorer refreshes.
+- The app icon color (`icon_accent`) updates the in-app logo, the window icon,
+  the taskbar button and Alt+Tab icon (both `ICON_SMALL` and `ICON_BIG` are set
+  with `WM_SETICON`), the system tray icon, and the generated `.ico` file plus
+  Start Menu and Desktop shortcut icon locations. Task Manager's process icon
+  comes from the executable's embedded icon resource, which changes only when
+  the executable files are replaced (for example by an MSI update or a
+  reinstall). Windows may also cache shortcut icons until Explorer refreshes.
+  The Alt+Tab/taskbar fix was compile-checked, not viewed on Windows.
+- Text sharpness relies on egui 0.34's Skrifa + vello_cpu hinted glyph
+  rasterization (grayscale antialiasing, not ClearType subpixel rendering). If
+  text still looks soft on a specific PC, check Windows "Fix scaling for apps"
+  compatibility overrides and GPU driver FXAA; the app itself is per-monitor
+  DPI aware and renders at the display's physical pixel scale.
+- The middle-click autoscroll smoothness fix (no scroll animation plus a
+  per-frame repaint and real frame-time delta) was compile-checked; actual
+  feel on a Windows display was not measured here.
 - egui 0.31 renders text with grayscale, unhinted glyph anti-aliasing and a
   linear-filtered font atlas. Glyphs are rounded to whole pixels and
   pixel-snapped at every DPI, and the app uses Segoe UI Regular for UI text and

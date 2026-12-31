@@ -1,7 +1,7 @@
 //! Automatic updates from GitHub Releases (Windows).
 //!
 //! The updater checks the repository's latest GitHub release, downloads the
-//! matching Windows zip (tray or lean) plus `SHA256SUMS.txt` with `curl.exe`,
+//! matching Windows x64 update zip (full app with window and tray) plus `SHA256SUMS.txt` with `curl.exe`,
 //! verifies the zip hash, extracts `microphone-utilities.exe`, and stages it
 //! beside `profile.toml` under `updates/`. A generated PowerShell helper waits
 //! for the running process to exit, swaps the executable, and optionally starts
@@ -661,20 +661,15 @@ fn find_asset<'a>(assets: &'a [ReleaseAsset], name: &str) -> Option<&'a ReleaseA
         .find(|a| a.name.eq_ignore_ascii_case(name))
 }
 
-fn select_update_asset<'a>(assets: &'a [ReleaseAsset], tray: bool) -> Option<&'a ReleaseAsset> {
+fn select_update_asset<'a>(assets: &'a [ReleaseAsset]) -> Option<&'a ReleaseAsset> {
     let lower = |a: &&ReleaseAsset| a.name.to_ascii_lowercase();
-    let preferred = if tray { "-tray.zip" } else { "-lean.zip" };
-    let fallback = if tray { "-lean.zip" } else { "-tray.zip" };
     let is_windows_x64 = |a: &&ReleaseAsset| lower(a).contains("windows-x64");
-    // Prefer the Windows x64 package named for this build; ignore unrelated
-    // architectures (for example windows-arm64) when a matching x64 asset exists.
+    // Releases ship one Windows x64 ZIP with the full app (window + tray).
+    // Prefer the windows-x64 asset and ignore other architectures (for example
+    // windows-arm64) when a matching x64 archive exists.
     assets
         .iter()
-        .find(|a| is_windows_x64(a) && lower(a).ends_with(preferred))
-        .or_else(|| assets.iter().find(|a| is_windows_x64(a) && lower(a).ends_with(fallback)))
-        .or_else(|| assets.iter().find(|a| lower(a).ends_with(preferred)))
-        .or_else(|| assets.iter().find(|a| lower(a).ends_with(fallback)))
-        .or_else(|| assets.iter().find(|a| is_windows_x64(a) && lower(a).ends_with(".zip")))
+        .find(|a| is_windows_x64(a) && lower(a).ends_with(".zip"))
         .or_else(|| assets.iter().find(|a| lower(a).ends_with(".zip")))
 }
 
@@ -1085,7 +1080,7 @@ fn run_check_inner(profile_path: &Path) -> Result<String> {
     let zip = match msi {
         Some(asset) => asset,
         None => {
-            select_update_asset(&release.assets, cfg!(feature = "tray")).ok_or_else(|| {
+            select_update_asset(&release.assets).ok_or_else(|| {
                 anyhow!(
                     "release v{} has no Windows update package (.zip or .msi)",
                     release.version
@@ -1898,12 +1893,8 @@ mod tests {
         assert!(release.notes.contains('\u{2713}'));
         assert_eq!(release.assets.len(), 3);
         assert_eq!(
-            select_update_asset(&release.assets, true).unwrap().name,
+            select_update_asset(&release.assets).unwrap().name,
             "microphone-utilities-v0.6.1-windows-x64-tray.zip"
-        );
-        assert_eq!(
-            select_update_asset(&release.assets, false).unwrap().name,
-            "microphone-utilities-v0.6.1-windows-x64-lean.zip"
         );
         assert!(find_asset(&release.assets, "sha256sums.txt").is_some());
         assert!(parse_release("{\"tag_name\":\"not-a-version\"}").is_err());
@@ -1918,8 +1909,16 @@ mod tests {
             },
         ];
         assert_eq!(
-            select_update_asset(&mixed, true).unwrap().name,
+            select_update_asset(&mixed).unwrap().name,
             "microphone-utilities-v1.2.3-windows-x64-tray.zip"
+        );
+        let single = vec![ReleaseAsset {
+            name: "microphone-utilities-v1.2.4-windows-x64.zip".into(),
+            url: "https://example.com/x64.zip".into(),
+        }];
+        assert_eq!(
+            select_update_asset(&single).unwrap().name,
+            "microphone-utilities-v1.2.4-windows-x64.zip"
         );
     }
 

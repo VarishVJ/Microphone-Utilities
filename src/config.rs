@@ -67,6 +67,8 @@ pub struct Config {
     pub custom_card: String,
     /// Minimize the native app window to the system tray instead of exiting it.
     pub close_to_tray: bool,
+    /// First-run setup choice: "" (not chosen yet), "full", "tray", or "core".
+    pub setup_choice: String,
     /// Display name of the active voice profile (stored profiles live in `profiles/`).
     pub profile_name: String,
     /// Interface language: "en", "es", or "de".
@@ -119,6 +121,7 @@ impl Default for Config {
             custom_bg: "#f5f6fa".to_string(),
             custom_card: "#ffffff".to_string(),
             close_to_tray: true,
+            setup_choice: String::new(),
             profile_name: "default".to_string(),
             language: "en".to_string(),
             ml_enabled: false,
@@ -177,6 +180,14 @@ impl Config {
         self.accent = normalize_accent(&self.accent).unwrap_or(defaults.accent);
         self.icon_accent =
             normalize_icon_accent(&self.icon_accent).unwrap_or(defaults.icon_accent);
+        let setup = self.setup_choice.trim().to_ascii_lowercase();
+        self.setup_choice = match setup.as_str() {
+            "full" => "full",
+            "tray" | "tray-only" => "tray",
+            "core" | "core-only" | "background" => "core",
+            _ => "",
+        }
+        .to_string();
         self.custom_bg = normalize_hex_color(&self.custom_bg).unwrap_or(defaults.custom_bg);
         self.custom_card =
             normalize_hex_color(&self.custom_card).unwrap_or(defaults.custom_card);
@@ -509,6 +520,48 @@ fn read_windows_accent_dword() -> Option<u32> {
     }
 }
 
+/// Read the Windows app theme (`AppsUseLightTheme`). `Some(true)` means
+/// Windows is in dark mode; `None` when the value is unavailable (non-Windows).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn windows_dark_mode() -> Option<bool> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+        let wide = |s: &str| -> Vec<u16> {
+            std::ffi::OsStr::new(s)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        };
+        let subkey = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+        let value = wide("AppsUseLightTheme");
+        let mut data: u32 = 1;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                &mut data as *mut u32 as *mut std::ffi::c_void,
+                &mut size,
+            )
+        };
+        if status == ERROR_SUCCESS {
+            Some(data == 0)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// Resolve an accent setting (`"windows"` or hex) to a concrete lower-case hex.
 pub fn resolve_accent(value: &str) -> String {
     match normalize_accent(value).as_deref() {
@@ -699,6 +752,7 @@ mod tests {
         assert_eq!(cfg.accent, "#4f46e5");
         assert_eq!(cfg.custom_bg, "#aabbcc");
         assert_eq!(cfg.custom_card, "#ffffff");
+        assert_eq!(cfg.setup_choice, "");
         assert!(cfg.close_to_tray);
         assert!(cfg.auto_update);
         assert_eq!(cfg.input, None);
@@ -801,6 +855,24 @@ mod tests {
         assert!(!old.ml_enabled);
         assert_eq!(old.ml_strength, 0.85);
         assert_eq!(old.aec_taps, 512);
+        assert_eq!(old.setup_choice, "");
+    }
+
+    #[test]
+    fn sanitize_normalizes_setup_choice() {
+        for (input, expected) in [
+            ("full", "full"),
+            ("TRAY-ONLY", "tray"),
+            (" background ", "core"),
+            ("bogus", ""),
+        ] {
+            let mut cfg = Config {
+                setup_choice: input.to_string(),
+                ..Config::default()
+            };
+            cfg.sanitize();
+            assert_eq!(cfg.setup_choice, expected, "input {input:?}");
+        }
     }
 }
 

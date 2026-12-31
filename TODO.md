@@ -2,6 +2,36 @@
 
 Tracking board for **Microphone Utilities**. See [README.md](README.md) for usage and [AGENTS.md](AGENTS.md) for agent notes, architecture, invariants, and verification recipes.
 
+## v1.2.1 install, sharpness, and comfort fixes (complete)
+
+v1.2.1 reduces the downloads to the MSI and one portable ZIP, moves the tray/lean choice into a first-run setup dialog, sharpens UI text, fixes the Alt+Tab icon color, smooths middle-click autoscroll, and makes Monochrome follow the Windows theme with black/white accents.
+
+- [x] **Release assets:** publish only `microphone-utilities-v1.2.1-windows-x64.msi`, `microphone-utilities-v1.2.1-windows-x64.zip`, per-asset `.sha256`, and `SHA256SUMS.txt`.
+- [x] **Remove setup.exe:** deleted `src/bin/mu-setup.rs` and the self-extracting payload packaging from `scripts/package-release.ps1`.
+- [x] **Remove separate tray/lean builds:** the single release build uses `--features tray` (window + tray) for both the MSI and the ZIP.
+- [x] **Remove manifest assets:** the release workflow no longer generates or uploads winget/Scoop manifests.
+- [x] **Release workflow cleanup:** dropped the setup smoke test and lean/stub build steps; kept tests, MSI build, MSI smoke test, and publish.
+- [x] **First-run setup choice:** new modal dialog asks Full app / Tray only / Background processor only on first launch.
+- [x] **Setup persistence:** new `Config::setup_choice` field (normalized in `Config::sanitize`, default empty) with a unit test.
+- [x] **Tray-only preset:** installs voice-isolation, ipc-control, tray-ui, autostart and turns on minimize-to-tray.
+- [x] **Core-only preset:** installs voice-isolation, ipc-control, autostart and leaves tray controls and extra modules off.
+- [x] **Change setup later:** Features page shows the current setup mode with a Change setup... button that reopens the dialog.
+- [x] **MSI UI note:** Destination Folder page explains the first-launch setup choice.
+- [x] **Localized setup text:** new English, Spanish, and German strings for the setup dialog and Features card.
+- [x] **Updater asset selection:** portable updates select the single `...-windows-x64.zip` asset; tests updated.
+- [x] **Text sharpness:** upgraded egui/eframe from 0.31 to 0.34.3 (Skrifa + vello_cpu hinted glyph rasterizer); removed the old unhinted `ab_glyph` path.
+- [x] **0.34 migration:** `App::update` moved to `App::ui`, wheel speed moved to `input_options.line_scroll_speed`, removed deprecated `screen_rect` calls, kept `round_text_to_pixels = true`.
+- [x] **MSAA off explicitly:** `NativeOptions` sets `multisampling: 0`, `depth_buffer: 0`, `stencil_buffer: 0` so the font atlas is not blurred.
+- [x] **Alt+Tab icon color:** added Win32 `apply_window_icons` using `CreateIconFromResourceEx` + `WM_SETICON` for both `ICON_BIG` and `ICON_SMALL`, re-applied on startup and on every accent/icon change.
+- [x] **Autoscroll animation off:** middle-click autoscroll uses `scroll_with_delta_animation(..., ScrollAnimation::none())` to remove the 100-300 ms lag.
+- [x] **Autoscroll timing:** speed uses the real egui frame-clock delta and requests a repaint every frame instead of a 16 ms timer.
+- [x] **Monochrome dynamic accent:** Monochrome uses black in light mode and white in dark mode.
+- [x] **Windows theme polling:** app reads `AppsUseLightTheme` every 2 seconds and re-applies the palette and style when it changes.
+- [x] **Black accent preset:** added `Black` (`#000000`) to the accent presets; contrast tests cover it.
+- [x] **Docs:** README, RELEASE_NOTES, RELEASE_CHECKLIST, KNOWN_LIMITATIONS, TODO, and AGENTS updated for v1.2.1.
+- [x] **Version:** 1.2.1 in Cargo.toml, Cargo.lock root package, wixproj default, and bug report template.
+- [ ] **Publish v1.2.1:** the release workflow publishes after this commit is pushed; verify the MSI, ZIP, and checksums on the release page.
+
 ## v1.2.0 isolation rewrite, diagnostics, and web self-tests (complete)
 
 v1.2.0 rebuilds the core voice-isolation engine so enrolled isolation actually separates the user's voice from other voices and noise, adds diagnostic commands (`doctor`, `profile score`, `settings --json/--check`), exposes isolation telemetry over IPC, and replaces the browser preview with a v1.2.0 build that includes an Isolation Lab, Diagnostics view, and an in-page self-test suite.

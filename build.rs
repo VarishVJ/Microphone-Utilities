@@ -3,7 +3,7 @@ fn main() {
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let host = std::env::var("HOST").unwrap_or_default();
-    // Embed the app icon into both microphone-utilities.exe and mu-setup.exe.
+    // Embed the app icon into microphone-utilities.exe.
     // Windows release builds run on a Windows host with the resource compiler
     // available; cross-target source checks from Linux skip resource linking.
     if target_os == "windows" && host.contains("windows") {

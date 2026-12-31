@@ -226,7 +226,7 @@ pub fn ico_bytes(hex: &str) -> Vec<u8> {
 }
 
 /// One ICO entry with a 32-bit BGRA bottom-up DIB and an all-zero AND mask.
-fn dib_entry(size: usize, rgba: &[u8]) -> Vec<u8> {
+pub fn dib_entry(size: usize, rgba: &[u8]) -> Vec<u8> {
     let mask_row = ((size + 31) / 32) * 4;
     let mask_len = mask_row * size;
     let pixel_len = size * size * 4;

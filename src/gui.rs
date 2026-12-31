@@ -62,6 +62,44 @@ fn effective_icon_hex(cfg: &Config, win_hex: &str) -> String {
     }
 }
 
+/// Write the tinted artwork as both the big (Alt+Tab / taskbar) and small
+/// (caption) window icons. winit's icon update only sets the small icon.
+#[cfg(windows)]
+fn apply_window_icons(hwnd: windows_sys::Win32::Foundation::HWND, rgba: &[u8]) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateIconFromResourceEx, SendMessageW, ICON_BIG, ICON_SMALL, LR_DEFAULTCOLOR, WM_SETICON,
+    };
+    let big = crate::app_icon::dib_entry(64, rgba);
+    let small_rgba = crate::app_icon::downscale_rgba(rgba, 64, 2);
+    let small = crate::app_icon::dib_entry(32, &small_rgba);
+    unsafe {
+        let big_icon = CreateIconFromResourceEx(
+            big.as_ptr(),
+            big.len() as u32,
+            1,
+            0x0003_0000,
+            0,
+            0,
+            LR_DEFAULTCOLOR,
+        );
+        if !big_icon.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, big_icon as isize);
+        }
+        let small_icon = CreateIconFromResourceEx(
+            small.as_ptr(),
+            small.len() as u32,
+            1,
+            0x0003_0000,
+            0,
+            0,
+            LR_DEFAULTCOLOR,
+        );
+        if !small_icon.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, small_icon as isize);
+        }
+    }
+}
+
 const GUI_MUTEX_NAME: &str = "Local\\Microphone Utilities ui";
 const SCROLLBAR_COLLAPSED_WIDTH: f32 = 3.0;
 const SCROLLBAR_EXPANDED_WIDTH: f32 = 9.0;
@@ -90,7 +128,7 @@ fn auto_update_check_due(last_checked: Option<u64>, now: u64, interval_secs: u64
         None => true,
     }
 }
-const ACCENT_PRESETS: [(&str, &str); 9] = [
+const ACCENT_PRESETS: [(&str, &str); 10] = [
     ("Indigo", "#4f46e5"),
     ("Blue", "#2563eb"),
     ("Teal", "#0d9488"),
@@ -100,6 +138,7 @@ const ACCENT_PRESETS: [(&str, &str); 9] = [
     ("Rose", "#e11d48"),
     ("Violet", "#7c3aed"),
     ("Monochrome", "#64748b"),
+    ("Black", "#000000"),
 ];
 
 /// Apply rounded corners to the borderless window with a Win32 window region.
@@ -191,6 +230,11 @@ pub fn run(profile_path: PathBuf) -> Result<()> {
             .with_resizable(true)
             .with_title("Microphone Utilities")
             .with_icon(Arc::new(app_icon_data(&initial_icon_hex))),
+        // MSAA stays off: egui already feathers its own edges, and MSAA blurs
+        // the font atlas. No depth or stencil buffers are needed for 2D.
+        multisampling: 0,
+        depth_buffer: 0,
+        stencil_buffer: 0,
         ..Default::default()
     };
     eframe::run_native(
@@ -446,12 +490,13 @@ impl Palette {
         }
     }
 
-    /// Full grayscale theme. Dark/light is chosen by the system theme when the
-    /// user picked Monochrome, so it still follows Windows light/dark mode.
+    /// Full grayscale theme. Dark/light follows the Windows app theme when
+    /// Monochrome is picked: the accent is black in light mode and white in
+    /// dark mode, and it changes live when Windows switches theme.
     fn monochrome(dark: bool) -> Self {
         if dark {
             let bg = egui::Color32::from_rgb(12, 12, 12);
-            let accent = egui::Color32::from_rgb(214, 214, 214);
+            let accent = egui::Color32::WHITE;
             Self {
                 dark: true,
                 bg,
@@ -461,9 +506,9 @@ impl Palette {
                 border_strong: egui::Color32::from_rgb(70, 70, 70),
                 titlebar: egui::Color32::from_rgb(16, 16, 16),
                 accent,
-                accent_hover: egui::Color32::from_rgb(232, 232, 232),
+                accent_hover: egui::Color32::from_rgb(226, 226, 226),
                 accent_soft: alpha(accent, 44),
-                on_accent: egui::Color32::from_rgb(17, 17, 17),
+                on_accent: egui::Color32::from_rgb(12, 12, 12),
                 text: egui::Color32::from_rgb(241, 241, 241),
                 heading: egui::Color32::from_rgb(210, 210, 210),
                 nav_active_fg: egui::Color32::from_rgb(242, 242, 242),
@@ -482,7 +527,7 @@ impl Palette {
                 close_hover_fg: egui::Color32::WHITE,
             }
         } else {
-            let accent = egui::Color32::from_rgb(63, 63, 63);
+            let accent = egui::Color32::BLACK;
             Self {
                 dark: false,
                 bg: egui::Color32::from_rgb(244, 244, 244),
@@ -492,7 +537,7 @@ impl Palette {
                 border_strong: egui::Color32::from_rgb(200, 200, 200),
                 titlebar: egui::Color32::WHITE,
                 accent,
-                accent_hover: egui::Color32::from_rgb(39, 39, 39),
+                accent_hover: egui::Color32::from_rgb(31, 31, 31),
                 accent_soft: alpha(accent, 24),
                 on_accent: egui::Color32::WHITE,
                 text: egui::Color32::from_rgb(23, 23, 23),
@@ -937,9 +982,12 @@ fn configure_egui(ctx: &egui::Context) {
     }
     // Keep glyphs on whole physical pixels so text stays crisp, and scroll a
     // little faster than the egui default (40 -> 52 points per wheel line).
+    // egui 0.34 rasterizes text with Skrifa + vello_cpu and font hinting on by
+    // default (TextOptions::font_hinting = true), which is what makes small UI
+    // text sharp on Windows; do not turn hinting off.
     ctx.options_mut(|options| {
         options.tessellation_options.round_text_to_pixels = true;
-        options.line_scroll_speed = LINE_SCROLL_SPEED;
+        options.input_options.line_scroll_speed = LINE_SCROLL_SPEED;
     });
 }
 
@@ -959,7 +1007,7 @@ fn apply_config_style(ctx: &egui::Context, cfg: &Config) {
     }
 }
 
-fn theme_preference(cfg: &Config) -> egui::ThemePreference {
+fn theme_preference(cfg: &Config, system_dark: bool) -> egui::ThemePreference {
     match cfg.theme.as_str() {
         "light" => egui::ThemePreference::Light,
         "dark" => egui::ThemePreference::Dark,
@@ -972,12 +1020,20 @@ fn theme_preference(cfg: &Config) -> egui::ThemePreference {
                 egui::ThemePreference::Light
             }
         }
-        _ => egui::ThemePreference::System,
+        // System and Monochrome follow the polled Windows app theme directly so
+        // a live Windows light/dark switch always repaints the right palette.
+        _ => {
+            if system_dark {
+                egui::ThemePreference::Dark
+            } else {
+                egui::ThemePreference::Light
+            }
+        }
     }
 }
 
-fn apply_theme_pref(ctx: &egui::Context, cfg: &Config) {
-    ctx.set_theme(theme_preference(cfg));
+fn apply_theme_pref(ctx: &egui::Context, cfg: &Config, system_dark: bool) {
+    ctx.set_theme(theme_preference(cfg, system_dark));
 }
 
 // ---------------------------------------------------------------------------
@@ -1017,6 +1073,8 @@ enum Action {
     },
     DisableRecommendations,
     SetTheme(String),
+    ChooseSetup(String),
+    ReopenSetup,
     SetAccent(String),
     SetIconAccent(String),
     InstallUpdateNow,
@@ -1047,6 +1105,8 @@ impl Action {
                 | Action::AutoSaveRecommendations { .. }
                 | Action::DisableRecommendations
                 | Action::SetTheme(_)
+                | Action::ChooseSetup(_)
+                | Action::ReopenSetup
                 | Action::SetAccent(_)
                 | Action::SetIconAccent(_)
                 | Action::InstallUpdateNow
@@ -1080,6 +1140,8 @@ enum PickTarget {
 #[derive(Clone, Copy)]
 struct AutoScroll {
     origin: egui::Pos2,
+    /// egui input time of the previous frame, for an exact frame delta.
+    last_time: f64,
 }
 
 const AUTOSCROLL_DEADZONE: f32 = 10.0;
@@ -1148,6 +1210,11 @@ struct GuiApp {
     last_window_shape: Option<(i32, i32, bool)>,
     #[cfg(windows)]
     window_hwnd: usize,
+    /// Icon color currently applied as the native large/small window icon.
+    native_icon_hex: String,
+    /// Last polled Windows app theme (true = dark mode).
+    system_dark: bool,
+    last_system_theme_refresh: Instant,
     rec_days_dirty: bool,
     accent_hex: String,
     icon_accent_hex: String,
@@ -1246,6 +1313,9 @@ impl GuiApp {
             last_window_shape: None,
             #[cfg(windows)]
             window_hwnd: 0,
+            native_icon_hex: String::new(),
+            system_dark: config::windows_dark_mode().unwrap_or(false),
+            last_system_theme_refresh: Instant::now(),
             rec_days_dirty: false,
             accent_hex: String::new(),
             icon_accent_hex: String::new(),
@@ -1360,11 +1430,12 @@ impl GuiApp {
 
     fn appearance_key(&self) -> String {
         format!(
-            "{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}",
             self.cfg.theme,
             self.cfg.accent,
             self.cfg.custom_bg,
             self.cfg.custom_card,
+            self.system_dark,
             if self.cfg.accent == "windows" {
                 self.win_accent_hex.as_str()
             } else {
@@ -1376,7 +1447,7 @@ impl GuiApp {
     fn sync_theme(&mut self, ctx: &egui::Context) {
         let key = self.appearance_key();
         if self.applied_theme != key {
-            apply_theme_pref(ctx, &self.cfg);
+            apply_theme_pref(ctx, &self.cfg, self.system_dark);
             apply_config_style(ctx, &self.cfg);
             self.applied_theme = key;
             ctx.request_repaint();
@@ -1409,6 +1480,23 @@ impl GuiApp {
             ))));
             ctx.request_repaint();
         }
+        // winit only writes ICON_SMALL, which is the window/taskbar icon. The
+        // Alt+Tab (and taskbar button) icon is ICON_BIG, so write both with a
+        // tinted HICON whenever the color changes (and once the window exists).
+        #[cfg(windows)]
+        {
+            if self.native_icon_hex != self.icon_hex {
+                let hwnd = self.ensure_window_hwnd();
+                if hwnd != 0 {
+                    let rgba = crate::app_icon::icon_64(&self.icon_hex);
+                    apply_window_icons(
+                        hwnd as windows_sys::Win32::Foundation::HWND,
+                        &rgba,
+                    );
+                    self.native_icon_hex = self.icon_hex.clone();
+                }
+            }
+        }
         if self.icon_hex != self.synced_icon_hex {
             match crate::app_icon::apply_icon(&self.profile_path, &self.icon_hex) {
                 Ok(_) => self.synced_icon_hex = self.icon_hex.clone(),
@@ -1418,6 +1506,26 @@ impl GuiApp {
                 }
             }
         }
+    }
+
+    /// Find and cache the HWND of the app window (for Win32 icon/region calls).
+    #[cfg(windows)]
+    fn ensure_window_hwnd(&mut self) -> usize {
+        use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
+        if self.window_hwnd != 0 {
+            return self.window_hwnd;
+        }
+        let title: Vec<u16> = "Microphone Utilities"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let found = FindWindowW(std::ptr::null(), title.as_ptr());
+            if !found.is_null() {
+                self.window_hwnd = found as usize;
+            }
+        }
+        self.window_hwnd
     }
 
     fn save_color_setting(&mut self, which: PickTarget, value: &str) -> Result<()> {
@@ -2410,6 +2518,43 @@ impl GuiApp {
                     ))
                 }
             })(),
+            Action::ChooseSetup(choice) => (|| {
+                let available = features::available_ids();
+                let wanted: &[&str] = match choice.as_str() {
+                    "full" => &[],
+                    "tray" => &["voice-isolation", "ipc-control", "tray-ui", "autostart"],
+                    "core" => &["voice-isolation", "ipc-control", "autostart"],
+                    other => return Err(anyhow!("unknown setup choice '{}'", other)),
+                };
+                let keep: Vec<String> = if choice == "full" {
+                    available.clone()
+                } else {
+                    wanted
+                        .iter()
+                        .filter(|id| available.iter().any(|a| a == *id))
+                        .map(|id| id.to_string())
+                        .collect()
+                };
+                features::set_installed_features(&self.profile_path, &keep, now)?;
+                let choice_owned = choice.clone();
+                self.update_settings(|cfg| {
+                    cfg.setup_choice = choice_owned.clone();
+                    if choice_owned == "tray" {
+                        cfg.close_to_tray = true;
+                    }
+                })?;
+                Ok(format!(
+                    "Setup mode set to {}.",
+                    match choice.as_str() {
+                        "full" => "full app",
+                        "tray" => "tray only",
+                        _ => "background processor only",
+                    }
+                ))
+            })(),
+            Action::ReopenSetup => self
+                .update_settings(|cfg| cfg.setup_choice.clear())
+                .map(|_| String::new()),
             Action::SetCustomBg(hex) => self
                 .save_color_setting(PickTarget::Bg, &hex)
                 .map(|_| String::new()),
@@ -3617,6 +3762,95 @@ impl GuiApp {
         });
     }
 
+    /// First-run setup choice shown once after install: full app, tray only,
+    /// or background processor only. The choice is stored in settings.
+    fn draw_setup_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        p: &Palette,
+        actions: &mut Vec<Action>,
+    ) {
+        let lang = self.cfg.language.clone();
+        egui::Modal::new(egui::Id::new("mu_setup_dialog"))
+            .backdrop_color(egui::Color32::from_black_alpha(120))
+            .frame(
+                egui::Frame::new()
+                    .fill(p.card)
+                    .stroke(egui::Stroke::new(1.0_f32, p.border_strong))
+                    .corner_radius(egui::CornerRadius::same(14))
+                    .inner_margin(egui::Margin::same(24)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(560.0);
+                ui.label(title_text(i18n::t(&lang, "setup.title"), 22.0, p.heading));
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(i18n::t(&lang, "setup.desc"))
+                            .size(14.0)
+                            .color(p.muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(16.0);
+                for (id, title_key, desc_key, recommended) in [
+                    ("full", "setup.full", "setup.full_desc", true),
+                    ("tray", "setup.tray", "setup.tray_desc", false),
+                    ("core", "setup.core", "setup.core_desc", false),
+                ] {
+                    let frame = egui::Frame::new()
+                        .fill(p.input)
+                        .stroke(egui::Stroke::new(1.0_f32, p.border_strong))
+                        .corner_radius(egui::CornerRadius::same(10))
+                        .inner_margin(egui::Margin::same(14));
+                    let inner = frame.show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            ui.label(title_text(i18n::t(&lang, title_key), 16.0, p.heading));
+                            if recommended {
+                                badge(
+                                    ui,
+                                    p,
+                                    i18n::t(&lang, "setup.recommended"),
+                                    p.success_bg,
+                                    p.success,
+                                );
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(i18n::t(&lang, desc_key))
+                                    .size(13.5)
+                                    .color(p.muted),
+                            )
+                            .wrap(),
+                        );
+                    });
+                    let click = ui
+                        .interact(
+                            inner.response.rect,
+                            ui.id().with(("mu_setup_option", id)),
+                            egui::Sense::click(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if click.hovered() {
+                        ui.painter().rect_stroke(
+                            inner.response.rect,
+                            egui::CornerRadius::same(10),
+                            egui::Stroke::new(1.5_f32, p.accent),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    if click.clicked() {
+                        actions.push(Action::ChooseSetup(id.to_string()));
+                    }
+                    ui.add_space(8.0);
+                }
+            });
+    }
+
     fn draw_features(
         &mut self,
         ui: &mut egui::Ui,
@@ -3632,6 +3866,29 @@ impl GuiApp {
             i18n::t(&lang, "features.title"),
             i18n::t(&lang, "features.subtitle"),
         );
+        card(ui, p, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.label(title_text(i18n::t(&lang, "features.setup_title"), 16.0, p.heading));
+                let mode_key = match self.cfg.setup_choice.as_str() {
+                    "full" => "features.setup_value_full",
+                    "tray" => "features.setup_value_tray",
+                    "core" => "features.setup_value_core",
+                    _ => "features.setup_value_unset",
+                };
+                ui.label(
+                    egui::RichText::new(i18n::t(&lang, mode_key))
+                        .size(14.0)
+                        .color(p.muted),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if secondary_button(ui, p, i18n::t(&lang, "setup.change"), true).clicked() {
+                        actions.push(Action::ReopenSetup);
+                    }
+                });
+            });
+        });
+        ui.add_space(18.0);
         for f in features::catalog() {
             let installed = self.state.is_installed(f.id);
             card(ui, p, |ui| {
@@ -4057,7 +4314,7 @@ impl GuiApp {
             let accent = parse_hex_color(&config::resolve_accent(&self.cfg.accent)).unwrap_or_else(default_accent);
             let light_p = Palette::light_with_accent(accent);
             let dark_p = Palette::dark_with_accent(accent);
-            let mono_p = Palette::monochrome(p.dark);
+            let mono_p = Palette::monochrome(self.system_dark);
             let custom_p = Palette::custom(
                 parse_hex_color(&self.cfg.custom_bg).unwrap_or(light_p.bg),
                 parse_hex_color(&self.cfg.custom_card).unwrap_or(light_p.card),
@@ -4070,10 +4327,11 @@ impl GuiApp {
                 accent: pal.accent,
                 line: pal.border_strong,
             };
-            let system_theme = ui
-                .ctx()
-                .input(|i| i.raw.system_theme)
-                .unwrap_or(if p.dark { egui::Theme::Dark } else { egui::Theme::Light });
+            let system_theme = if self.system_dark {
+                egui::Theme::Dark
+            } else {
+                egui::Theme::Light
+            };
             let system_p = Palette::from_config(
                 &Config {
                     theme: "system".to_string(),
@@ -6291,7 +6549,8 @@ fn read_log_tail(path: &Path) -> String {
 }
 
 impl eframe::App for GuiApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx();
         self.handle_close_requested(ctx);
         self.poll_monitor();
         // Deliver a completed background operation (start/stop, live controls).
@@ -6318,7 +6577,6 @@ impl eframe::App for GuiApp {
         // Middle-click autoscroll: middle click in the content area anchors the
         // scroll point; moving the pointer away scrolls proportionally; any
         // other click or Esc stops it.
-        let frame_dt = ctx.input(|i| i.stable_dt).min(0.05);
         let pointer_pos = ctx.input(|i| i.pointer.latest_pos());
         let middle_pressed = ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Middle));
         let stop_pressed = ctx.input(|i| {
@@ -6341,7 +6599,7 @@ impl eframe::App for GuiApp {
         }
         if middle_pressed && self.pick_target.is_none() {
             if let Some(pos) = pointer_pos {
-                let screen = ctx.screen_rect();
+                let screen = ctx.content_rect();
                 let over_content = match self.scroll_rect {
                     Some(rect) => {
                         rect.contains(pos)
@@ -6357,14 +6615,22 @@ impl eframe::App for GuiApp {
                     }
                 };
                 if over_content {
-                    self.autoscroll = Some(AutoScroll { origin: pos });
+                    self.autoscroll = Some(AutoScroll {
+                        origin: pos,
+                        last_time: ctx.input(|i| i.time),
+                    });
                 }
             }
         }
         let mut autoscroll_dy = 0.0_f32;
-        if let (Some(scroll), Some(pos)) = (self.autoscroll, pointer_pos) {
-            autoscroll_dy = autoscroll_velocity(pos.y - scroll.origin.y) * frame_dt;
-            if autoscroll_dy.abs() > 0.01 {
+        if let (Some(scroll), Some(pos)) = (self.autoscroll.as_mut(), pointer_pos) {
+            // Use the real frame delta from egui's input clock so the speed is
+            // even when frames arrive at uneven intervals.
+            let now_time = ctx.input(|i| i.time);
+            let dt = (now_time - scroll.last_time).clamp(0.0, 0.1);
+            scroll.last_time = now_time;
+            autoscroll_dy = autoscroll_velocity(pos.y - scroll.origin.y) * dt as f32;
+            if autoscroll_dy.abs() > 0.001 {
                 ctx.request_repaint();
             }
         }
@@ -6437,6 +6703,14 @@ impl eframe::App for GuiApp {
                 }
             }
         }
+        // Follow Windows light/dark theme changes (used by System and
+        // Monochrome, including the black/white monochrome accent).
+        if self.last_system_theme_refresh.elapsed() >= Duration::from_secs(2) {
+            self.last_system_theme_refresh = Instant::now();
+            if let Some(dark) = config::windows_dark_mode() {
+                self.system_dark = dark;
+            }
+        }
         self.sync_icon(ctx);
         self.sync_theme(ctx);
         let p = Palette::from_config(&self.cfg, ctx.theme());
@@ -6455,7 +6729,7 @@ impl eframe::App for GuiApp {
         // lands on the guard (because hit-testing uses the previous frame) and
         // cannot press a button, toggle, or slider underneath.
         if self.autoscroll.is_some() || self.autoscroll_eat_click {
-            let screen = ctx.screen_rect();
+            let screen = ctx.content_rect();
             egui::Area::new(egui::Id::new("mu_autoscroll_click_guard"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(screen.min)
@@ -6470,7 +6744,7 @@ impl eframe::App for GuiApp {
         // While the eyedropper is active, swallow clicks on app controls so a
         // sample click on Settings cannot also toggle a preset or button.
         if self.pick_target.is_some() {
-            let screen = ctx.screen_rect();
+            let screen = ctx.content_rect();
             egui::Area::new(egui::Id::new("mu_picker_click_guard"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(screen.min)
@@ -6532,11 +6806,17 @@ impl eframe::App for GuiApp {
                     )
                     .show(ui, |ui| {
                         if autoscroll_dy.abs() > 0.001 {
-                            // `scroll_with_delta` moves the content: positive Y
-                            // moves content down (scrolls up). The pointer below
-                            // the anchor has positive velocity (scroll down), so
-                            // pass the negated delta to the scroll area.
-                            ui.scroll_with_delta(egui::vec2(0.0, -autoscroll_dy));
+                            // `scroll_with_delta_animation` moves the content:
+                            // positive Y moves content down (scrolls up). The
+                            // pointer below the anchor has positive velocity
+                            // (scroll down), so pass the negated delta. The
+                            // scroll animation must be off: the default
+                            // 100-300 ms animation makes continuous autoscroll
+                            // lag behind the pointer and look choppy.
+                            ui.scroll_with_delta_animation(
+                                egui::vec2(0.0, -autoscroll_dy),
+                                egui::style::ScrollAnimation::none(),
+                            );
                         }
                         ui.add_space(26.0);
                         let avail = ui.available_width().max(1.0);
@@ -6589,7 +6869,7 @@ impl eframe::App for GuiApp {
         // button. Maximized or snapped windows use square corners to match the
         // work area and show no border.
         self.update_window_shape(ctx);
-        let screen = ctx.screen_rect();
+        let screen = ctx.content_rect();
         let maximized = self.window_is_maximized();
         if !maximized {
             let px = (1.0 / ctx.pixels_per_point()).max(0.5);
@@ -6612,6 +6892,9 @@ impl eframe::App for GuiApp {
             }
         }
 
+        if self.cfg.setup_choice.is_empty() {
+            self.draw_setup_dialog(ctx, &p, &mut actions);
+        }
         if let Some(target) = self.pick_target {
             draw_eyedropper_overlay(ctx, &p, target, self.pick_color);
         }
@@ -6630,7 +6913,9 @@ impl eframe::App for GuiApp {
             || self.update.busy()
             || self.pick_target.is_some();
         if self.autoscroll.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(16));
+            // Repaint immediately every frame (vsync-paced) so autoscroll is
+            // smooth; a 16 ms timer wakes at uneven Windows timer ticks.
+            ctx.request_repaint();
         } else if self.enroll.is_some() {
             // Keep the enrollment countdown and progress bar smooth.
             ctx.request_repaint_after(Duration::from_millis(120));
@@ -6686,7 +6971,7 @@ mod tests {
         assert_eq!(SCROLLBAR_EXPANDED_WIDTH, 9.0);
         assert!(LINE_SCROLL_SPEED > 40.0 && LINE_SCROLL_SPEED < 60.0);
         assert!(
-            (ctx.options(|o| o.line_scroll_speed) - LINE_SCROLL_SPEED).abs() < 0.001,
+            (ctx.options(|o| o.input_options.line_scroll_speed) - LINE_SCROLL_SPEED).abs() < 0.001,
             "configure_egui must apply the wheel scroll speed"
         );
         assert!(style.spacing.scroll.dormant_handle_opacity > 0.0);
