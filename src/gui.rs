@@ -474,7 +474,9 @@ impl Palette {
             text,
             heading,
             nav_active_fg: ensure_contrast(accent, soft_bg, 4.5),
-            selection_bg: mix(card, accent, 0.24),
+            // 0.18 keeps muted text readable on the selection even for a
+            // pure black accent (0.24 gave only 4.25:1 against muted text).
+            selection_bg: mix(card, accent, 0.18),
             muted,
             faint,
             input,
