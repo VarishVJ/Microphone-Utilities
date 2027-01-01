@@ -1,11 +1,16 @@
 //! Automatic updates from GitHub Releases (Windows).
 //!
-//! The updater checks the repository's latest GitHub release, downloads the
-//! matching Windows x64 update zip (full app with window and tray) plus `SHA256SUMS.txt` with `curl.exe`,
-//! verifies the zip hash, extracts `microphone-utilities.exe`, and stages it
-//! beside `profile.toml` under `updates/`. A generated PowerShell helper waits
-//! for the running process to exit, swaps the executable, and optionally starts
-//! the new version again.
+//! The updater checks the repository's latest GitHub release. Installed copies
+//! download the release MSI; portable copies download the Windows x64 zip (full
+//! app with window and tray). In both cases it also downloads
+//! `SHA256SUMS.txt` with `curl.exe`, verifies the downloaded file's hash,
+//! extracts `microphone-utilities.exe` from the zip (and checks it against the
+//! archive's inner `SHA256SUMS.txt` when present), and stages the payload
+//! beside `profile.toml` under `updates/`. The staged payload's own SHA-256 is
+//! recorded in `pending.json`. A generated PowerShell helper waits for the
+//! running process to exit, re-checks that stored hash on the staged payload
+//! before doing anything, then swaps the executable (or runs the MSI) and
+//! optionally starts the new version again.
 //!
 //! Install timing (`update_mode` in `settings.toml`):
 //! - `immediate`: install and restart as soon as an update is ready.
@@ -223,6 +228,7 @@ pub struct StagedUpdate {
 impl StagedUpdate {
     pub fn is_msi(&self) -> bool {
         self.kind.eq_ignore_ascii_case("msi")
+            || self.exe.to_ascii_lowercase().ends_with(".msi")
     }
 }
 
@@ -992,12 +998,36 @@ fn download_and_stage(
                 UPDATE_EXE_NAME
             );
         }
+        // The ZIP hash above proves the archive arrived intact. The swap helper
+        // re-hashes the extracted executable right before replacing the app, so
+        // record the executable's own SHA-256 (not the ZIP's). If the archive
+        // ships its inner SHA256SUMS.txt (our release ZIPs do), verify the
+        // extracted executable against that too before staging it.
+        let exe_sha256 = powershell_sha256(&new_exe)?;
+        let inner_sums = extract.join("SHA256SUMS.txt");
+        if inner_sums.is_file() {
+            let inner_text = std::fs::read_to_string(&inner_sums)
+                .context("downloaded update package checksum file was not UTF-8")?;
+            let inner_expected = sha256_for(&inner_text, UPDATE_EXE_NAME).ok_or_else(|| {
+                anyhow!(
+                    "update package SHA256SUMS.txt has no checksum for {}",
+                    UPDATE_EXE_NAME
+                )
+            })?;
+            if !exe_sha256.eq_ignore_ascii_case(&inner_expected) {
+                bail!(
+                    "downloaded update executable checksum mismatch (expected {}, got {})",
+                    inner_expected,
+                    exe_sha256
+                );
+            }
+        }
         // Re-check right before publishing: uninstalling auto-update while the
         // download ran must not leave a staged update behind.
         if !update_feature_installed(profile_path) {
             bail!("the auto-update feature was uninstalled during the download");
         }
-        let exe_name = format!("microphone-utilities-v{}-{}.exe", safe_version, &actual[..12]);
+        let exe_name = format!("microphone-utilities-v{}-{}.exe", safe_version, &exe_sha256[..12]);
         let dest_exe = dir.join(&exe_name);
         let tmp_exe = dir.join(format!("{}.tmp", exe_name));
         let _ = std::fs::remove_file(&tmp_exe);
@@ -1012,7 +1042,7 @@ fn download_and_stage(
             version: version.to_string(),
             tag: tag.to_string(),
             exe: exe_name.clone(),
-            sha256: actual,
+            sha256: exe_sha256,
             downloaded_at: features::now_unix(),
             kind: "exe".to_string(),
         };
@@ -1022,12 +1052,14 @@ fn download_and_stage(
             let _ = std::fs::remove_file(&dest_exe);
             return Err(e);
         }
-        // Publication succeeded: remove older staged executables now.
+        // Publication succeeded: remove older staged executables and MSIs now.
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                if name.starts_with("microphone-utilities") && name.ends_with(".exe") && name != exe_name {
+                let staged_file = name.starts_with("microphone-utilities")
+                    && (name.ends_with(".exe") || name.ends_with(".msi"));
+                if staged_file && name != exe_name {
                     let _ = std::fs::remove_file(entry.path());
                 }
             }
@@ -2227,12 +2259,22 @@ mod tests {
         discard_pending(&profile);
         assert!(staged_update(&profile).is_none());
         assert!(!updates.join(name).exists());
-        // Older staged metadata without a kind field defaults to the exe swap.
+        // Older staged metadata without a kind field defaults to the exe swap,
+        // unless the staged file name itself is an MSI.
         let legacy = StagedUpdate {
+            version: "1.2.3".to_string(),
+            tag: "v1.2.3".to_string(),
+            exe: "microphone-utilities-v1.2.3-abc.exe".to_string(),
+            sha256: "a".repeat(64),
+            downloaded_at: 1,
             kind: String::new(),
-            ..staged
         };
         assert!(!legacy.is_msi());
+        let legacy_msi = StagedUpdate {
+            exe: name.to_string(),
+            ..legacy
+        };
+        assert!(legacy_msi.is_msi());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

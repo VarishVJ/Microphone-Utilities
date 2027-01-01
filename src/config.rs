@@ -259,6 +259,14 @@ impl Config {
         write_atomic(path, &text)
     }
 
+    /// Write only this config, without merging keys from an existing file at
+    /// `path`. Used by `settings --reset` and `--export`, where stale or
+    /// unknown keys in the destination must not survive.
+    pub fn write_clean(&self, path: &Path) -> Result<()> {
+        let text = toml::to_string_pretty(self).context("failed to serialize settings")?;
+        write_atomic(path, &text)
+    }
+
     /// Apply one change to `settings.toml` under the cross-process settings
     /// lock without losing concurrent edits or unknown keys from newer builds.
     pub fn update_settings<F>(path: &Path, mutate: F) -> Result<Config>
@@ -685,7 +693,7 @@ pub fn backup_file(path: &Path) -> Result<Option<PathBuf>> {
 pub(crate) fn export_settings_file(dest: &Path, cfg: &Config) -> Result<()> {
     let mut clean = cfg.clone();
     clean.sanitize();
-    clean.save(dest)
+    clean.write_clean(dest)
 }
 
 /// Settings live next to the voice profile (`settings.toml`).

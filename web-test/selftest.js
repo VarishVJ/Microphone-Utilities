@@ -1,5 +1,5 @@
 /*
- * Microphone Utilities v1.2.0 preview self-test harness.
+ * Microphone Utilities v1.2.3 preview self-test harness (v1.2.0 design baseline).
  *
  * Runs real preview code (app.js + views-extra.js + isolation-sim.js) against
  * the live DOM in tests.html. Each entry is one assertion-style check; several
@@ -166,15 +166,15 @@
    * ================================================================ */
   group('Version and catalog');
 
-  test('APP_VERSION is 1.2.0', () => eq(P.APP_VERSION, '1.2.0'));
-  test('NEXT_VERSION is 1.2.1', () => eq(P.NEXT_VERSION, '1.2.1'));
-  test('title bar version pill shows v1.2.0', () => {
+  test('APP_VERSION is 1.2.3', () => eq(P.APP_VERSION, '1.2.3'));
+  test('NEXT_VERSION is 1.2.4', () => eq(P.NEXT_VERSION, '1.2.4'));
+  test('title bar version pill shows v1.2.3', () => {
     reset();
-    eq(document.querySelector('.version-pill').textContent, 'v1.2.0');
+    eq(document.querySelector('.version-pill').textContent, 'v1.2.3');
   });
-  test('document title shows v1.2.0', () => {
+  test('document title shows v1.2.3', () => {
     reset();
-    includes(document.title, 'v1.2.0');
+    includes(document.title, 'v1.2.3');
   });
   test('TABS has eight pages', () => eq(P.TABS.length, 8));
   test('TABS includes isolation and diagnostics', () => {
@@ -284,7 +284,7 @@
     reset();
     go('updates');
     fireKey('F5');
-    includes(P.state.toast, 'v1.2.0');
+    includes(P.state.toast, 'v1.2.3');
   });
 
   /* ================================================================
@@ -681,13 +681,13 @@
     eq(P.state.updateState, 'checking');
     includes(document.querySelector('[data-action="check"]').textContent, 'Checking');
   });
-  test('finishUpdateCheck stages v1.2.1', () => {
+  test('finishUpdateCheck stages v1.2.4', () => {
     reset();
     go('updates');
     click('[data-action="check"]');
     eq(P.finishUpdateCheck(), true);
     eq(P.state.updateState, 'ready');
-    includes(P.state.updateMessage, 'v1.2.1');
+    includes(P.state.updateMessage, 'v1.2.4');
   });
   test('ready state shows Install update now', () => {
     reset();
@@ -709,7 +709,7 @@
     eq(P.state.updateState, 'installing');
     includes(page().textContent, 'Installing update');
   });
-  test('finishUpdateInstall switches version to 1.2.1', () => {
+  test('finishUpdateInstall switches version to 1.2.4', () => {
     reset();
     go('updates');
     P.beginUpdateCheck();
@@ -717,7 +717,7 @@
     P.beginUpdateInstall();
     eq(P.finishUpdateInstall(), true);
     eq(P.state.updateState, 'done');
-    eq(P.state.version, '1.2.1');
+    eq(P.state.version, '1.2.4');
     includes(page().textContent, 'Update complete');
   });
   test('finishUpdateInstall returns false when nothing is staged', () => {
@@ -757,7 +757,7 @@
   test('Default update message names current version', () => {
     reset();
     go('updates');
-    includes(page().textContent, 'running v1.2.0');
+    includes(page().textContent, 'running v1.2.3');
   });
   test('Updates page shows last checked time', () => {
     reset();
@@ -1047,10 +1047,10 @@
     click('[data-startup="core"]');
     eq(P.state.startup, 'core');
   });
-  test('About card shows v1.2.0', () => {
+  test('About card shows v1.2.3', () => {
     reset();
     go('settings');
-    includes(page().textContent, 'Microphone Utilities v1.2.0');
+    includes(page().textContent, 'Microphone Utilities v1.2.3');
   });
   test('About shortcuts mention Ctrl+1..8', () => {
     reset();
@@ -1615,10 +1615,10 @@
     const el = document.querySelector('[data-startup="tray"]');
     assert(el && el.classList.contains('selected'));
   });
-  test('update=ready param stages v1.2.1', () => {
+  test('update=ready param stages v1.2.4', () => {
     reset('?update=ready');
     eq(P.state.updateState, 'ready');
-    includes(P.state.updateMessage, 'v1.2.1');
+    includes(P.state.updateMessage, 'v1.2.4');
   });
   test('testerror=1 disables testMode and sets testError', () => {
     reset('?testerror=1');
@@ -1647,7 +1647,7 @@
     const b = P.createInitialState();
     assert(a !== b);
     eq(a.tab, 'home');
-    eq(a.version, '1.2.0');
+    eq(a.version, '1.2.3');
     eq(a.running, false);
   });
   test('createInitialState features are copied per instance', () => {

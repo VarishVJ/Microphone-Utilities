@@ -617,10 +617,17 @@ impl VoiceProfile {
             let d_not = rms_distance(features, &self.not_me_mean);
             let sigma_not = variance_sigma(&self.not_me_var);
             let x_not = d_not / sigma_not;
-            // Frames from the enrolled speaker sit around x_me ~= 0.8-1.0 (one
-            // sigma from their own centroid). Compare the two standardized
-            // distances with a bias against ambiguous audio.
-            let spectral = sigmoid((x_not - x_me - 0.25) * 3.0);
+            // Two independent conditions must hold when a not-me reference
+            // exists: the frame must still fit the enrolled "me" distribution
+            // (me_fit), and it must be clearly closer to "me" than to "not me"
+            // (relative). Using their product keeps own-voice frames high (~0.8+)
+            // while another voice/TV, which is nearly as close to the "me"
+            // centroid as own speech is (x_me ~= 1.1 vs ~0.9) but closer to the
+            // not-me centroid, drops sharply instead of only using the tiny
+            // standardized-distance difference between the two centroids.
+            let me_fit = sigmoid((1.5 - x_me) / 0.24);
+            let relative = sigmoid((x_not - x_me + 0.05) * 8.0);
+            let spectral = me_fit * relative;
             (spectral, Some(d_not))
         } else {
             // Only "me" data: own frames sit near x ~= 0.85; fade out crossing
@@ -695,8 +702,11 @@ impl VoiceProfile {
                     .unwrap_or(VARIANCE_PRIOR)
                     .clamp(0.04, 4.0);
                 let z_not = (f - self.not_me_mean[b]) / var_not.sqrt();
+                // Positive log-likelihood ratio = closer to the not-me band
+                // distribution. Own-voice bands sit positive (~0.2) and must
+                // stay mostly open (~0.7-0.8), while not-me/TV bands stay low.
                 let llr = 0.5 * (z_not * z_not - z_me * z_me);
-                sigmoid((llr - 0.5) * 1.2)
+                sigmoid((llr + 0.2) * 3.0)
             } else {
                 // Soft falloff: within ~1 sigma stays high, 3 sigma is low.
                 (-0.22 * z_me * z_me).exp()
@@ -705,10 +715,22 @@ impl VoiceProfile {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn learn_from_wav(&mut self, path: &Path, is_me: bool) -> Result<()> {
+        self.learn_from_wav_with_config(path, is_me, &crate::config::Config::default())
+    }
+
+    /// Label a WAV file using the configured FFT geometry, so labeled frames
+    /// match the features the live processor extracts.
+    pub fn learn_from_wav_with_config(
+        &mut self,
+        path: &Path,
+        is_me: bool,
+        cfg: &crate::config::Config,
+    ) -> Result<()> {
         let (mono, sample_rate) = read_wav_mono(path)?;
         // Use the exact same feature extraction path as live processing (FFT + log bands).
-        let mut proc = Processor::new(crate::config::Config::default(), self.clone());
+        let mut proc = Processor::new(cfg.clone(), self.clone());
         let frame_size = proc.fft_len();
         let hop = proc.hop();
         let mut count = 0u64;
@@ -1403,6 +1425,75 @@ mod tests {
         assert_eq!(samples[1], 0.0);
         assert_eq!(samples[2], 0.0);
         assert!((samples[3] + 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn not_me_labels_keep_own_voice_high_and_reject_other_voice() {
+        use crate::dsp::Processor;
+        let dir = Path::new("fixtures");
+        let (own, rate) = read_wav_mono(&dir.join("speech-a-room-clean.wav")).unwrap();
+        let (other, other_rate) = read_wav_mono(&dir.join("speech-b-tv-clean.wav")).unwrap();
+        assert_eq!(rate, other_rate);
+        let cfg = crate::config::Config::default();
+        let mut proc = Processor::new(cfg.clone(), VoiceProfile::default());
+        let fft = proc.fft_len();
+        let hop = proc.hop();
+        let mut i = 0usize;
+        while i + fft <= own.len() {
+            proc.learn_frame(&own[i..i + fft], rate, true);
+            i += hop;
+        }
+        let mut j = 0usize;
+        while j + fft <= other.len() {
+            proc.learn_frame(&other[j..j + fft], rate, false);
+            j += hop;
+        }
+        let profile = proc.profile.clone();
+        assert!(profile.not_me_count >= 10, "need not-me labels for this test");
+        let run = |samples: &[f32]| -> (Vec<f32>, Vec<f32>) {
+            let mut proc = Processor::new(cfg.clone(), profile.clone());
+            let mut scores = Vec::new();
+            let mut likeness = Vec::new();
+            let mut k = 0usize;
+            let mut likeness_buf = [0.0f32; FEATURE_BINS];
+            while k + fft <= samples.len() {
+                if let Some((feat, pitch)) = proc.extract_learning_frame(&samples[k..k + fft], rate) {
+                    scores.push(profile.score_breakdown(&feat, pitch).score);
+                    profile.band_likeness(&feat, &mut likeness_buf);
+                    likeness.push(likeness_buf.iter().sum::<f32>() / FEATURE_BINS as f32);
+                }
+                k += hop;
+            }
+            (scores, likeness)
+        };
+        let median = |v: &[f32]| {
+            let mut s = v.to_vec();
+            s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            s[s.len() / 2]
+        };
+        let (own_scores, own_likeness) = run(&own);
+        let (other_scores, other_likeness) = run(&other);
+        assert!(own_scores.len() >= 50 && other_scores.len() >= 50);
+        let own_med = median(&own_scores);
+        let other_med = median(&other_scores);
+        assert!(
+            own_med >= 0.75,
+            "one not-me label must not collapse own-voice score: median {own_med:.3}"
+        );
+        assert!(
+            other_med <= 0.25,
+            "other voice should stay rejected: median {other_med:.3}"
+        );
+        assert!(
+            own_med - other_med >= 0.5,
+            "own {own_med:.3} vs other {other_med:.3} must stay well separated"
+        );
+        let own_like = own_likeness.iter().sum::<f32>() / own_likeness.len() as f32;
+        let other_like = other_likeness.iter().sum::<f32>() / other_likeness.len() as f32;
+        assert!(
+            own_like >= 0.6 && own_like > other_like,
+            "band likeness: own {own_like:.3} must stay open and beat other {other_like:.3}"
+        );
     }
 
     #[test]

@@ -353,6 +353,109 @@ impl Processor {
         self.reload_models();
     }
 
+    /// Offline pre-roll helper: run one zero-padded boundary frame through the
+    /// synthesis path (overlap-add + limiter) so the first kept output samples
+    /// are fully reconstructed, then restore all adaptive analysis state (noise
+    /// floor, RMS window, band gates, smoothing, pitch hold, profile/ML gains,
+    /// frame counters). The real audio is therefore analyzed as if it started
+    /// at the first kept sample. Not for the live audio thread (clones small
+    /// buffers for the snapshot; offline processing only).
+    pub fn process_frame_preroll(
+        &mut self,
+        input: &[f32],
+        sample_rate: u32,
+        out_hop: &mut [f32],
+    ) {
+        let smoothed_gain = self.smoothed_gain;
+        let agc_gain = self.agc_gain;
+        let noise_ema = self.noise_ema;
+        let voice_prob_smooth = self.voice_prob_smooth;
+        let prev_mags = self.prev_mags.clone();
+        let transient_gain = self.transient_gain;
+        let last_spectral_flux = self.last_spectral_flux;
+        let last_transient_gain = self.last_transient_gain;
+        let noise_bands = self.noise_bands;
+        let band_energy = self.band_energy;
+        let band_gate = self.band_gate;
+        let pitch_hold = self.pitch_hold;
+        let pitch_hold_frames = self.pitch_hold_frames;
+        let pitch_user_hold = self.pitch_user_hold;
+        let pitch_user_hold_frames = self.pitch_user_hold_frames;
+        let rms_window = self.rms_window.clone();
+        let rms_cursor = self.rms_cursor;
+        let rms_filled = self.rms_filled;
+        let ml_input = self.ml_input;
+        let ml_output = self.ml_output.clone();
+        let ml_band_gain = self.ml_band_gain;
+        let last_ml_prob = self.last_ml_prob;
+        let last_neural_vad = self.last_neural_vad;
+        let profile_gain = self.profile_gain;
+        let band_likeness = self.band_likeness;
+        let last_profile_score = self.last_profile_score;
+        let last_profile_spectral = self.last_profile_spectral;
+        let last_isolation_gain = self.last_isolation_gain;
+        let last_profile_gain = self.last_profile_gain;
+        let last_vad = self.last_vad;
+        let last_noise_dbfs = self.last_noise_dbfs;
+        let last_noise_gate = self.last_noise_gate;
+        let last_voice_prob = self.last_voice_prob;
+        let last_rms_dbfs = self.last_rms_dbfs;
+        let last_pitch = self.last_pitch;
+        let last_output_gain = self.last_output_gain;
+        let last_peak = self.last_peak;
+        let frames_processed = self.frames_processed;
+        let avg_processing_us = self.avg_processing_us;
+        let last_frame_features = self.last_frame_features.clone();
+        let last_frame_pitch = self.last_frame_pitch;
+        let last_frame_voiced = self.last_frame_voiced;
+
+        self.process_frame(input, sample_rate, out_hop);
+
+        // Keep overlap-add and limiter state; restore analysis/learning state.
+        self.smoothed_gain = smoothed_gain;
+        self.agc_gain = agc_gain;
+        self.noise_ema = noise_ema;
+        self.voice_prob_smooth = voice_prob_smooth;
+        self.prev_mags = prev_mags;
+        self.transient_gain = transient_gain;
+        self.last_spectral_flux = last_spectral_flux;
+        self.last_transient_gain = last_transient_gain;
+        self.noise_bands = noise_bands;
+        self.band_energy = band_energy;
+        self.band_gate = band_gate;
+        self.pitch_hold = pitch_hold;
+        self.pitch_hold_frames = pitch_hold_frames;
+        self.pitch_user_hold = pitch_user_hold;
+        self.pitch_user_hold_frames = pitch_user_hold_frames;
+        self.rms_window = rms_window;
+        self.rms_cursor = rms_cursor;
+        self.rms_filled = rms_filled;
+        self.ml_input = ml_input;
+        self.ml_output = ml_output;
+        self.ml_band_gain = ml_band_gain;
+        self.last_ml_prob = last_ml_prob;
+        self.last_neural_vad = last_neural_vad;
+        self.profile_gain = profile_gain;
+        self.band_likeness = band_likeness;
+        self.last_profile_score = last_profile_score;
+        self.last_profile_spectral = last_profile_spectral;
+        self.last_isolation_gain = last_isolation_gain;
+        self.last_profile_gain = last_profile_gain;
+        self.last_vad = last_vad;
+        self.last_noise_dbfs = last_noise_dbfs;
+        self.last_noise_gate = last_noise_gate;
+        self.last_voice_prob = last_voice_prob;
+        self.last_rms_dbfs = last_rms_dbfs;
+        self.last_pitch = last_pitch;
+        self.last_output_gain = last_output_gain;
+        self.last_peak = last_peak;
+        self.frames_processed = frames_processed;
+        self.avg_processing_us = avg_processing_us;
+        self.last_frame_features = last_frame_features;
+        self.last_frame_pitch = last_frame_pitch;
+        self.last_frame_voiced = last_frame_voiced;
+    }
+
     /// Clear overlap-add and smoothing state (e.g. after toggling bypass) to avoid
     /// releasing a stale buffered tail when processing resumes.
     pub fn reset(&mut self) {

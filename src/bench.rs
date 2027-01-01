@@ -320,28 +320,44 @@ pub fn run_pipeline_with_profile(
             output: Vec::new(),
         };
     }
-    let frames = ((noisy.len() - fft_len) / hop) + 1;
+    // Pre-roll with `fft_len - hop` zeros so overlap-add is warmed up before
+    // the first real sample (matching offline processing). The warm-up samples
+    // are dropped afterwards; without it the first 768 output samples fade in.
+    let warmup = fft_len.saturating_sub(hop);
+    let padded_len = warmup + noisy.len();
+    let frames = ((padded_len - fft_len) / hop) + 1;
     let mut out = vec![0.0f32; hop];
     // Process each overlapping frame once and keep only `hop` new samples per frame.
-    let mut produced = Vec::with_capacity(noisy.len() + fft_len);
+    let mut all = Vec::with_capacity(padded_len + hop);
     let mut work = vec![0.0f32; fft_len];
     let mut frame_times_us: Vec<f32> = Vec::with_capacity(frames);
     let started = Instant::now();
-    let mut processed_samples = 0u64;
     for k in 0..frames {
-        let src = &noisy[k * hop..k * hop + fft_len];
-        work.copy_from_slice(src);
-        let frame_start = Instant::now();
-        proc.process_frame(&work, sample_rate, &mut out);
-        frame_times_us.push(frame_start.elapsed().as_secs_f64() as f32 * 1e6);
-        let take = hop.min(noisy.len().saturating_sub(processed_samples as usize));
-        if take > 0 {
-            produced.extend_from_slice(&out[..take]);
-            processed_samples += take as u64;
+        let start = k * hop;
+        for (j, slot) in work.iter_mut().enumerate() {
+            let pos = start + j;
+            *slot = if pos >= warmup && pos - warmup < noisy.len() {
+                noisy[pos - warmup]
+            } else {
+                0.0
+            };
         }
+        let frame_start = Instant::now();
+        if start < warmup {
+            proc.process_frame_preroll(&work, sample_rate, &mut out);
+        } else {
+            proc.process_frame(&work, sample_rate, &mut out);
+        }
+        frame_times_us.push(frame_start.elapsed().as_secs_f64() as f32 * 1e6);
+        all.extend_from_slice(&out);
     }
     let elapsed = started.elapsed();
     frame_times_us.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mut produced = if all.len() > warmup {
+        all.split_off(warmup)
+    } else {
+        Vec::new()
+    };
     produced.truncate(noisy.len());
     let clean_n = clean.len().min(produced.len());
     let noisy_n = noisy.len().min(produced.len());
@@ -384,18 +400,36 @@ pub fn measure_noise_reduction(
     if noise.len() < fft_len || sample_rate == 0 {
         return None;
     }
-    let frames = ((noise.len() - fft_len) / hop) + 1;
+    // Same zero pre-roll as run_pipeline_with_profile / process_wav.
+    let warmup = fft_len.saturating_sub(hop);
+    let padded_len = warmup + noise.len();
+    let frames = ((padded_len - fft_len) / hop) + 1;
     let mut out = vec![0.0f32; hop];
-    let mut produced = Vec::with_capacity(noise.len());
+    let mut all = Vec::with_capacity(padded_len + hop);
     let mut work = vec![0.0f32; fft_len];
-    let mut processed = 0usize;
     for k in 0..frames {
-        work.copy_from_slice(&noise[k * hop..k * hop + fft_len]);
-        proc.process_frame(&work, sample_rate, &mut out);
-        let take = hop.min(noise.len().saturating_sub(processed));
-        produced.extend_from_slice(&out[..take]);
-        processed += take;
+        let start = k * hop;
+        for (j, slot) in work.iter_mut().enumerate() {
+            let pos = start + j;
+            *slot = if pos >= warmup && pos - warmup < noise.len() {
+                noise[pos - warmup]
+            } else {
+                0.0
+            };
+        }
+        if start < warmup {
+            proc.process_frame_preroll(&work, sample_rate, &mut out);
+        } else {
+            proc.process_frame(&work, sample_rate, &mut out);
+        }
+        all.extend_from_slice(&out);
     }
+    let mut produced = if all.len() > warmup {
+        all.split_off(warmup)
+    } else {
+        Vec::new()
+    };
+    produced.truncate(noise.len());
     let in_rms = crate::profile::frame_rms(noise);
     let out_rms = crate::profile::frame_rms(&produced);
     if in_rms <= 1e-9 {
@@ -876,11 +910,13 @@ mod tests {
         assert!(out.metrics.si_sdr_db.is_finite());
         assert!(out.metrics.stoi.is_finite());
         assert!(out.avg_frame_us > 0.0);
-        // The frame-by-frame pipeline emits one hop per frame after the first
-        // full FFT window, so its output is shorter than the input by up to
-        // one FFT frame (lookahead). It must never be longer than the input.
-        assert_eq!(out.frames, ((fx.noisy.len() - 1024) / 256 + 1) as u64);
-        assert_eq!(out.output.len(), out.frames as usize * 256);
+        // With the zero pre-roll (768 samples) the pipeline processes more
+        // frames, drops the warm-up output, and emits one hop per remaining
+        // frame; its output is still at most one FFT frame shorter than input.
+        let warmup = 1024 - 256;
+        let expected_frames = ((warmup + fx.noisy.len() - 1024) / 256 + 1) as u64;
+        assert_eq!(out.frames, expected_frames);
+        assert_eq!(out.output.len(), out.frames as usize * 256 - warmup);
         assert!(out.output.len() <= fx.noisy.len());
         assert!(out.output.len() >= fx.noisy.len() - 1024);
     }

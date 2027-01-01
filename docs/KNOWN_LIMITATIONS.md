@@ -1,16 +1,16 @@
-# Known limitations (v1.2.2)
+# Known limitations (v1.2.3)
 
 Microphone Utilities ships as feature-complete; "complete" does not mean every
 part is equally validated on every platform. This page states the exact
 support boundaries so expectations stay honest.
 
-## Voice isolation (v1.2.0)
+## Voice isolation (v1.2.0 engine; numbers refreshed for v1.2.3)
 
 - **Speech-like babble is still hard.** The v1.2.0 engine separates the enrolled
   voice from another single voice and from steady noise, but a loud TV with
   several overlapping voices sits in the same spectral range. On the
-  `speech-b-tv` fixture enrolled mode now beats the untrained path on every
-  measure (ΔSI-SDR +1.41 vs +0.58 dB, ΔSNR +2.55 vs +1.55 dB, STOI-style 0.679
+  `speech-b-tv` fixture enrolled mode beats the untrained path on every
+  measure (ΔSI-SDR +1.41 vs +0.79 dB, ΔSNR +2.55 vs +1.67 dB, STOI-style 0.679
   vs 0.660), but its STOI-style score is still slightly below the noisy input
   (0.706), because some of the user's own frames are attenuated when TV sound
   wins the pitch estimate. A TV noise-only clip also lands closer to own-voice
@@ -19,12 +19,11 @@ support boundaries so expectations stay honest.
 - **One microphone cannot separate overlapping speech perfectly.** If two people
   talk at the same time through the same mic, both occupy the same signal. The
   profile gate, pitch gate, and band mask reduce another single voice by about
-  8-10 dB and steady room noise by about 8-15 dB on the fixtures; they are not a
+  8-12 dB and steady room noise by about 8-17 dB on the fixtures; they are not a
   source-separation neural network.
-- **Enrolled vs untrained on steady noise:** on `speech-a-room` and
-  `speech-a-white` the enrolled gate trails the near-passthrough untrained path
-  by about 0.6 dB SNR and 1 dB SI-SDR while still improving over the noisy
-  input. Own voice stays within 0.5 dB of the passthrough level.
+- **Enrolled vs untrained on steady noise:** on `speech-a-room` and `speech-a-white` the enrolled gate trails the near-passthrough untrained path
+  by about 0.8 dB SNR and 1.3-1.4 dB SI-SDR while still improving over the noisy
+  input. Own voice stays within 1 dB of the passthrough level.
 - **Profiles migrated from v1.1.2 and older have default per-band variances.**
   They load and score, but separation is better after re-enrolling or adding a
   few ME / NOT ME labels. Export a backup first with `profile export`.
@@ -41,11 +40,24 @@ support boundaries so expectations stay honest.
   and can make residual noise more audible in pauses at low isolation settings.
 - **Diagnostics run locally only.** `doctor` checks the default input device;
   it cannot verify that audio actually flows through a virtual cable.
-- **Windows runtime still needs manual verification.** The v1.2.2 build was
-  compiled and tested on Linux (unit tests, benchmark, setup-stub tests, neural
-  fixture checks); the native Windows GUI, installer/setup windows, tray,
-  first-run auto-start, and WASAPI audio were not run interactively in this
-  environment.
+- **Windows runtime still needs manual verification.** The v1.2.3 build was
+  compiled and tested on Linux (161 main + 11 setup tests passed, benchmark,
+  setup-stub tests, neural fixture checks, CLI smoke checks) and compile-checked
+  for Windows (`cargo check --locked --target x86_64-pc-windows-gnu --features
+  tray --bins --tests`); the native Windows GUI, installer/setup windows, tray,
+  first-run auto-start, updater swap helper, and WASAPI audio were not run
+  interactively in this environment.
+- **v1.2.3 stop, updater, and scoring behavior:** stopping from the GUI, tray,
+  uninstaller, or updater no longer needs `ipc-control`; it uses the same
+  `processor.stop` request file the processor control loop polls each tick.
+  The portable updater now stores the extracted EXE's SHA-256 (not the ZIP's)
+  for the pre-swap re-check and verifies the archive's inner `SHA256SUMS.txt`
+  when present. Scoring with NOT ME frames uses a sharper relative term: on the
+  synthetic fixtures a profile trained on Voice A with NOT ME data scores own
+  voice median 0.807 and TV median 0.040 (quality 81/100), but real-room
+  results still need your own recordings. The `models test` command now uses
+  real DSP features from deterministic synthetic speech and room noise instead
+  of a synthetic band-power frame.
 
 ## AI / neural features
 
@@ -121,11 +133,13 @@ support boundaries so expectations stay honest.
   install/uninstall smoke test run on Windows in the release workflow. The
   interactive installer/setup wizards and native GUI rendering were not viewed
   on a Windows desktop in this environment.
-- **Core start path (v1.2.2):** choosing "Tray only" or "Background processor
-  only" now starts the background processor right away, Start processor runs
-  without the optional `ipc-control` feature, and startup waits up to 12 s.
-  These paths were compile-checked for Windows and tested on Linux (daemon
-  detach works on Unix); they were not clicked through on a Windows desktop.
+- **Core start and stop paths (v1.2.2/v1.2.3):** choosing "Tray only" or
+  "Background processor only" starts the background processor right away, and
+  Start/Stop/Restart run without the optional `ipc-control` feature (v1.2.3
+  uses a `processor.stop` request file beside the profile, polled by the control
+  loop). Startup waits up to 12 s. These paths were compile-checked for Windows
+  and tested on Linux (daemon detach works on Unix, unit tests cover the stop /
+  autostart helpers); they were not clicked through on a Windows desktop.
 - Installs from older setup EXE releases are not migrated automatically: run
   the MSI installer once (it removes legacy setup uninstall files and
   registration from the same folder).
@@ -159,9 +173,11 @@ support boundaries so expectations stay honest.
   (the GUI does this when `ipc-control` is installed; otherwise it shows an
   error banner). Portable ZIP copies keep the executable swap and do not have
   an Installed apps entry to update.
-- The MSI-based update path, its passive popup, and the Installed apps version
-  refresh were compile-checked and unit-tested here but not run on a Windows
-  desktop in this environment.
+- The MSI-based update path, its passive popup, the pre-swap hash check, and
+  the Installed apps version refresh were compile-checked and unit-tested here
+  but not run on a Windows desktop in this environment. The portable ZIP swap
+  helper was not executed on Windows either; only its safety rules were checked
+  by source review and unit tests.
 
 ## Credits, setup window, and MSI changes (v1.1.2)
 
@@ -185,7 +201,7 @@ support boundaries so expectations stay honest.
 
 ## Cross-platform support
 
-- Automated unit tests pass on Linux x64 (155 main + 11 setup stub in the
+- Automated unit tests pass on Linux x64 (161 main + 11 setup stub in the
   release environment; 4 diagnostic tests are ignored).
 - Windows builds are compile-checked with `--features tray --bins --tests` and
   built/tested by the Windows CI workflow.
@@ -198,7 +214,7 @@ support boundaries so expectations stay honest.
 ## Localization and accessibility
 
 - English, Spanish, and German are included for navigation, tray labels, key
-  status/calibration strings, and the new v1.2.2 GUI text (`src/i18n.rs`). Most
+  status/calibration strings, and the new v1.2.2/v1.2.3 GUI text (`src/i18n.rs`). Most
   remaining settings descriptions and CLI messages are English; unknown keys
   fall back to English.
 - Keyboard shortcuts: Ctrl+1..6 switch pages, F5 refreshes, F1 opens the

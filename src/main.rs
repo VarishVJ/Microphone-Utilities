@@ -364,8 +364,8 @@ pub enum Command {
     },
     /// Show resolved settings (settings.toml + CLI overrides).
     Settings {
-        /// Print settings as JSON.
-        #[arg(long, conflicts_with_all = ["path", "export", "import", "reset", "check"])]
+        /// Print settings as JSON (can be combined with --check).
+        #[arg(long, conflicts_with_all = ["path", "export", "import", "reset"])]
         json: bool,
         /// Validate settings.toml: unknown keys, normalized or clamped values, parse errors.
         #[arg(long, conflicts_with_all = ["path", "export", "import", "reset"])]
@@ -509,7 +509,7 @@ pub enum ModelAction {
         #[arg(long)]
         json: bool,
     },
-    /// Test a speaker model and/or VAD model with a synthetic speech-like frame.
+    /// Test a speaker model and/or VAD model with real DSP features from synthetic speech and room noise.
     Test {
         /// Custom speaker model file (default: embedded model).
         #[arg(long, value_name = "FILE")]
@@ -1001,7 +1001,7 @@ fn main() -> Result<()> {
             let feature_state = FeatureState::load_or_default(&profile_path, now)?;
             features::apply_gates(&mut cfg, &feature_state);
             let mut profile = VoiceProfile::load_or_default(&profile_path)?;
-            audio::enroll(cfg.input.as_deref(), &mut profile, seconds, sample_out)?;
+            audio::enroll(cfg.input.as_deref(), &cfg, &mut profile, seconds, sample_out)?;
             profile.save(&profile_path)?;
             features::mark_features_used(&profile_path, &["voice-isolation"], now)?;
             println!("Profile saved to {}", profile_path.display());
@@ -1010,11 +1010,16 @@ fn main() -> Result<()> {
             features::require_installed(&profile_path, "voice-isolation")?;
             let _instance = acquire_profile_writer()?;
             let mut profile = VoiceProfile::load_or_default(&profile_path)?;
+            // Use the same FFT geometry as live processing so labeled frames
+            // match the features the live isolator extracts.
+            let (_, _, mut cfg) = resolve_config(&cli)?;
+            let feature_state = FeatureState::load_or_default(&profile_path, now)?;
+            features::apply_gates(&mut cfg, &feature_state);
             let (label_is_me, name) = match as_ {
                 LabelKind::Me => (true, "me"),
                 LabelKind::NotMe => (false, "not-me"),
             };
-            profile.learn_from_wav(&file, label_is_me)?;
+            profile.learn_from_wav_with_config(&file, label_is_me, &cfg)?;
             profile.save(&profile_path)?;
             features::mark_features_used(&profile_path, &["voice-isolation"], now)?;
             println!("Learned sample as '{}' and updated profile at {}", name, profile_path.display());
@@ -1230,6 +1235,7 @@ fn main() -> Result<()> {
             }
         },
         Command::Bench { dir, json, csv, seconds } => {
+            features::require_installed(&profile_path, "offline-processing")?;
             if csv {
                 print!("{}", bench::run_bench_csv(dir.as_deref(), seconds)?);
             } else {
@@ -1251,7 +1257,7 @@ fn main() -> Result<()> {
             } else if reset {
                 let settings_path = config::settings_path(&profile_path);
                 let backup = config::backup_file(&settings_path)?;
-                Config::default().save(&settings_path)?;
+                Config::default().write_clean(&settings_path)?;
                 println!("Reset settings to built-in defaults at {}", settings_path.display());
                 if let Some(b) = backup {
                     println!("Previous settings backed up to {}", b.display());
@@ -1417,7 +1423,10 @@ fn main() -> Result<()> {
                     &out_file,
                     &profile,
                     cfg,
-                    audio::BatchOptions { recursive },
+                    audio::BatchOptions {
+                        recursive,
+                        quiet: csv,
+                    },
                 )?;
                 if csv {
                     print!("{}", summary.to_csv());
@@ -1444,8 +1453,32 @@ fn main() -> Result<()> {
                 } else {
                     out_file
                 };
-                audio::process_wav(&in_file, &effective_out, &profile, cfg)?;
-                features::mark_features_used(&profile_path, &used, now)?;
+                match audio::process_wav_with_options(&in_file, &effective_out, &profile, cfg, csv) {
+                    Ok(()) => {
+                        if csv {
+                            let summary = audio::BatchSummary {
+                                total: 1,
+                                succeeded: 1,
+                                failed: Vec::new(),
+                                processed: vec![(in_file.clone(), effective_out.clone())],
+                            };
+                            print!("{}", summary.to_csv());
+                        }
+                        features::mark_features_used(&profile_path, &used, now)?;
+                    }
+                    Err(e) => {
+                        if csv {
+                            let summary = audio::BatchSummary {
+                                total: 1,
+                                succeeded: 0,
+                                failed: vec![(in_file.clone(), format!("{:#}", e))],
+                                processed: Vec::new(),
+                            };
+                            print!("{}", summary.to_csv());
+                        }
+                        return Err(e);
+                    }
+                }
             }
         }
         Command::Calibrate => {
@@ -1471,19 +1504,24 @@ fn main() -> Result<()> {
                         let msg = update::check_blocking(&profile_path)?;
                         println!("{}", msg);
                     }
-                    // A running processor keeps the executable locked. Ask it
-                    // to quit and wait for its instance mutex before scheduling
-                    // the swap helper.
-                    let _processor_guard = stop_processor_for_update(&profile_path)?;
-                    if update::apply_pending_after_exit(&profile_path, true)? {
-                        let version = update::staged_update(&profile_path)
-                            .map(|s| s.version)
-                            .unwrap_or_default();
-                        println!("Installing update v{} and restarting Microphone Utilities...", version);
-                    } else {
+                    if !update::has_newer_staged_update(&profile_path) {
+                        // Nothing newer to install: leave any running processor alone.
                         println!("No newer update is ready to install.");
+                    } else {
+                        // A running processor keeps the executable locked. Ask it
+                        // to stop and wait for its instance mutex before scheduling
+                        // the swap helper.
+                        let _processor_guard = stop_processor_for_update(&profile_path)?;
+                        if update::apply_pending_after_exit(&profile_path, true)? {
+                            let version = update::staged_update(&profile_path)
+                                .map(|s| s.version)
+                                .unwrap_or_default();
+                            println!("Installing update v{} and restarting Microphone Utilities...", version);
+                        } else {
+                            println!("No newer update is ready to install.");
+                        }
+                        drop(_processor_guard);
                     }
-                    drop(_processor_guard);
                 }
                 UpdateAction::Status => {
                     print!("{}", update::format_status(&profile_path));
@@ -1558,7 +1596,7 @@ fn config_to_json(cfg: &Config) -> String {
             "  \"transient_suppression\": {},\n  \"true_peak_limiter\": {},\n  \"auto_update\": {},\n  \"update_mode\": \"{}\",\n",
             "  \"input\": {},\n  \"output\": {},\n  \"theme\": \"{}\",\n  \"accent\": \"{}\",\n  \"icon_accent\": \"{}\",\n",
             "  \"custom_bg\": \"{}\",\n  \"custom_card\": \"{}\",\n  \"close_to_tray\": {},\n  \"profile_name\": \"{}\",\n",
-            "  \"language\": \"{}\",\n  \"ml_enabled\": {},\n  \"ml_strength\": {:.2},\n  \"ml_model\": {},\n",
+            "  \"language\": \"{}\",\n  \"setup_choice\": \"{}\",\n  \"ml_enabled\": {},\n  \"ml_strength\": {:.2},\n  \"ml_model\": {},\n",
             "  \"neural_vad\": {},\n  \"vad_model\": {},\n  \"aec_enabled\": {},\n  \"aec_taps\": {},\n  \"loopback_reference\": {}\n}}"
         ),
         cfg.gain_db, cfg.target_dbfs, b(cfg.auto_level), cfg.isolation,
@@ -1570,7 +1608,8 @@ fn config_to_json(cfg: &Config) -> String {
         json_opt(&cfg.input), json_opt(&cfg.output), json_escape_text(&cfg.theme),
         json_escape_text(&cfg.accent), json_escape_text(&cfg.icon_accent),
         json_escape_text(&cfg.custom_bg), json_escape_text(&cfg.custom_card), b(cfg.close_to_tray),
-        json_escape_text(&cfg.profile_name), json_escape_text(&cfg.language), b(cfg.ml_enabled),
+        json_escape_text(&cfg.profile_name), json_escape_text(&cfg.language),
+        json_escape_text(&cfg.setup_choice), b(cfg.ml_enabled),
         cfg.ml_strength, json_opt(&cfg.ml_model), b(cfg.neural_vad), json_opt(&cfg.vad_model),
         b(cfg.aec_enabled), cfg.aec_taps, b(cfg.loopback_reference),
     )
@@ -2041,6 +2080,26 @@ fn print_info(profile_path: &std::path::Path, json: bool) {
     }
 }
 
+/// Classify the `.mu-install` marker text: the MSI writes `msi`; the setup
+/// EXE writes `<version>#<pid>-<nanos>`; bare `setup` is also accepted.
+fn classify_install_marker(kind: &str) -> &'static str {
+    let k = kind.trim();
+    let lower = k.to_ascii_lowercase();
+    if lower == "msi" || lower.starts_with("msi#") || lower.contains("#msi") {
+        "msi"
+    } else if lower == "setup"
+        || lower.starts_with("setup#")
+        || lower.contains("#setup")
+        || k.contains('#')
+    {
+        "setup"
+    } else if !k.is_empty() {
+        "installed"
+    } else {
+        "portable/development"
+    }
+}
+
 /// Read the `.mu-install` marker beside the executable (`msi`, `setup`, or portable).
 fn install_kind_marker(exe: &str) -> &'static str {
     let _ = exe;
@@ -2048,10 +2107,8 @@ fn install_kind_marker(exe: &str) -> &'static str {
         .ok()
         .and_then(|p| p.parent().map(|d| d.join(".mu-install")));
     match marker.and_then(|m| std::fs::read_to_string(m).ok()) {
-        Some(kind) if kind.contains("msi") => "msi",
-        Some(kind) if kind.contains("setup") => "setup",
-        Some(kind) if !kind.trim().is_empty() => "installed",
-        _ => "portable/development",
+        Some(kind) => classify_install_marker(&kind),
+        None => "portable/development",
     }
 }
 
@@ -2204,37 +2261,148 @@ fn activation_name(code: u8) -> &'static str {
     }
 }
 
-/// Synthetic speech-like feature frame for testing a model without audio.
-fn synth_model_feature() -> [f32; ml::ML_INPUTS] {
-    let mut bands = [1e-6f32; ml::ML_MASK_BANDS];
-    let f0 = 132.0f32;
-    for b in 0..ml::ML_MASK_BANDS {
-        let hz = 40.0 * (200.0f32).powf((b as f32 + 0.5) / ml::ML_MASK_BANDS as f32);
-        let mut p = 0.0f32;
-        for h in 1..40 {
-            let f = f0 * h as f32;
-            if f < hz * 0.72 || f > hz * 1.4 {
-                continue;
-            }
-            let f1 = (-((f - 500.0) / 140.0).powi(2)).exp();
-            let f2 = (-((f - 1500.0) / 260.0).powi(2)).exp() * 0.6;
-            p += (0.4 + f1 + f2) / h as f32;
-        }
-        bands[b] = p.max(1e-6);
+/// Deterministic pseudo-random source for the synthetic model-test signals.
+struct SynthRng(u32);
+impl SynthRng {
+    fn next_unit(&mut self) -> f64 {
+        self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (self.0 as f64 / u32::MAX as f64) * 2.0 - 1.0
     }
-    let mut feat = [0.0f32; ml::ML_INPUTS];
-    ml::build_features(&bands, -20.0, 0.2, 0.1, Some(140.0), 1.0, &mut feat);
-    feat
+}
+
+/// Deterministic synthetic vowel "a", matching the formant/pitch model in
+/// `scripts/generate_fixtures.py` (`speech("a", 101)`). No recordings.
+fn synth_speech_a(seconds: f32, rate: u32) -> Vec<f32> {
+    use std::f64::consts::PI;
+    let n = (rate as f32 * seconds).max(0.0) as usize;
+    let rate_f = rate.max(1) as f64;
+    let formants = [(700.0f64, 0.9f64, 90.0f64), (1220.0, 0.7, 110.0), (2600.0, 0.35, 160.0)];
+    let mut states = [[0.0f64; 2]; 3];
+    let mut rng = SynthRng(101);
+    let mut phase = 0.0f64;
+    let mut samples = Vec::with_capacity(n);
+    for i in 0..n {
+        let t = i as f64 / rate_f;
+        let f0 = 110.0 + 18.0 * (2.0 * PI * 0.6 * t).sin() + 4.0 * (2.0 * PI * 5.1 * t).sin();
+        phase += 2.0 * PI * f0 / rate_f;
+        let frac = (phase / (2.0 * PI)) % 1.0;
+        let glottal = if frac < 0.6 {
+            (-(frac * 9.0) * (frac * 9.0)).exp() - 0.15
+        } else {
+            0.0
+        };
+        let syllable = (2.0 * PI * 1.7 * t + 0.3).sin().max(0.0).powf(0.6);
+        let gate = if ((t * 3.1) as i64) % 4 != 3 { 1.0 } else { 0.05 };
+        let voiced = glottal * syllable * gate;
+        let mut s = 0.035 * voiced;
+        for (k, (fc, gain, bw)) in formants.iter().enumerate() {
+            let r = (-PI * bw / rate_f).exp();
+            let w = 2.0 * PI * fc / rate_f;
+            let a1 = 2.0 * r * w.cos();
+            let a2 = -r * r;
+            let y = (1.0 - r) * voiced + a1 * states[k][0] + a2 * states[k][1];
+            states[k][1] = states[k][0];
+            states[k][0] = y;
+            s += gain * 0.12 * y;
+        }
+        if gate > 0.5 && ((t * 7.0) as i64) % 3 == 0 {
+            s += 0.015 * rng.next_unit();
+        }
+        samples.push(s as f32);
+    }
+    let peak = samples.iter().fold(0.0f32, |m, &v| m.max(v.abs())).max(1e-9);
+    for v in &mut samples {
+        *v = *v / peak * 0.55;
+    }
+    samples
+}
+
+/// Deterministic pink-ish room noise (one-pole smoothed white noise) scaled to
+/// about -20 dBFS RMS, like `noise-room.wav` from the fixture generator.
+fn synth_room_noise(seconds: f32, rate: u32) -> Vec<f32> {
+    let n = (rate as f32 * seconds).max(0.0) as usize;
+    let mut rng = SynthRng(401);
+    let mut state = 0.0f32;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let white = rng.next_unit() as f32;
+        state += 0.25 * (white - state);
+        out.push(state);
+    }
+    let rms = (out.iter().map(|v| v * v).sum::<f32>() / n.max(1) as f32).sqrt().max(1e-9);
+    let scale = 0.1 / rms;
+    for v in &mut out {
+        *v *= scale;
+    }
+    out
+}
+
+/// Build the real model input features for a waveform using the same DSP
+/// feature extraction as the live processor (not hand-made band powers).
+fn dsp_model_frames(cfg: &Config, samples: &[f32], rate: u32) -> Vec<[f32; ml::ML_INPUTS]> {
+    let mut cfg = cfg.clone();
+    cfg.isolation = 0.0;
+    cfg.auto_level = false;
+    cfg.presence = false;
+    cfg.adaptive_noise_floor = false;
+    cfg.transient_suppression = false;
+    cfg.true_peak_limiter = false;
+    cfg.ml_enabled = true;
+    cfg.neural_vad = true;
+    cfg.ml_model = None;
+    cfg.vad_model = None;
+    let mut proc = dsp::Processor::new(cfg, VoiceProfile::default());
+    let fft = proc.fft_len();
+    let hop = proc.hop().max(1);
+    let mut out = vec![0.0f32; hop];
+    let mut frames = Vec::new();
+    let mut k = 0usize;
+    while k * hop + fft <= samples.len() {
+        proc.process_frame(&samples[k * hop..k * hop + fft], rate, &mut out);
+        frames.push(proc.ml_input);
+        k += 1;
+    }
+    frames
 }
 
 #[derive(Debug, Clone)]
 struct ModelProbe {
     source: String,
     header: MumlHeader,
-    outputs: Vec<f32>,
+    weight_outputs: Vec<f32>,
     voice_prob: Option<f32>,
     mask_mean: Option<f32>,
+    noise_voice_prob: Option<f32>,
+    noise_mask_mean: Option<f32>,
     vad: Option<f32>,
+    noise_vad: Option<f32>,
+    separated: bool,
+}
+
+fn mean_outputs(
+    net: &mut ml::NeuralNet,
+    frames: &[[f32; ml::ML_INPUTS]],
+    expected_outputs: usize,
+    source: &str,
+) -> Result<Vec<f32>> {
+    if frames.is_empty() {
+        anyhow::bail!("no feature frames extracted for {}", source);
+    }
+    let mut sum = vec![0.0f32; expected_outputs];
+    let mut outputs = vec![0.0f32; expected_outputs];
+    for feat in frames {
+        if !net.forward(feat, &mut outputs) {
+            anyhow::bail!("model inference failed for {}", source);
+        }
+        for (acc, v) in sum.iter_mut().zip(outputs.iter()) {
+            *acc += if v.is_finite() { *v } else { 0.0 };
+        }
+    }
+    let n = frames.len() as f32;
+    for v in &mut sum {
+        *v /= n;
+    }
+    Ok(sum)
 }
 
 fn probe_model(
@@ -2242,6 +2410,8 @@ fn probe_model(
     builtin: &[u8],
     expected_outputs: usize,
     label: &str,
+    speech_frames: &[[f32; ml::ML_INPUTS]],
+    noise_frames: &[[f32; ml::ML_INPUTS]],
 ) -> Result<ModelProbe> {
     let (bytes, source) = match path {
         Some(p) => (
@@ -2259,36 +2429,51 @@ fn probe_model(
     }
     let mut net = ml::NeuralNet::from_bytes(&bytes)
         .with_context(|| format!("failed to load {}", source))?;
-    let feat = synth_model_feature();
-    let mut outputs = vec![0.0f32; expected_outputs];
-    if !net.forward(&feat, &mut outputs) {
-        anyhow::bail!("model inference failed for {}", source);
-    }
+    let speech = mean_outputs(&mut net, speech_frames, expected_outputs, &source)?;
+    let noise = mean_outputs(&mut net, noise_frames, expected_outputs, &source)?;
     let mut probe = ModelProbe {
         source,
         header,
-        outputs: outputs.iter().map(|v| if v.is_finite() { *v } else { 0.0 }).collect(),
+        weight_outputs: speech.clone(),
         voice_prob: None,
         mask_mean: None,
+        noise_voice_prob: None,
+        noise_mask_mean: None,
         vad: None,
+        noise_vad: None,
+        separated: false,
     };
     if expected_outputs == ml::ML_MASK_BANDS + 1 {
-        let prob = probe.outputs[ml::ML_MASK_BANDS].clamp(0.0, 1.0);
-        let mask_mean = probe.outputs[..ml::ML_MASK_BANDS].iter().map(|v| v.clamp(0.0, 1.0)).sum::<f32>()
-            / ml::ML_MASK_BANDS as f32;
-        probe.voice_prob = Some(prob);
-        probe.mask_mean = Some(mask_mean);
+        let mask_mean = |o: &[f32]| {
+            o[..ml::ML_MASK_BANDS].iter().map(|v| v.clamp(0.0, 1.0)).sum::<f32>()
+                / ml::ML_MASK_BANDS as f32
+        };
+        let speech_p = speech[ml::ML_MASK_BANDS].clamp(0.0, 1.0);
+        let noise_p = noise[ml::ML_MASK_BANDS].clamp(0.0, 1.0);
+        let speech_m = mask_mean(&speech);
+        let noise_m = mask_mean(&noise);
+        probe.voice_prob = Some(speech_p);
+        probe.mask_mean = Some(speech_m);
+        probe.noise_voice_prob = Some(noise_p);
+        probe.noise_mask_mean = Some(noise_m);
+        // The speaker model must recognize synthetic speech and reject room noise.
+        probe.separated = speech_p > 0.55 && noise_p < 0.2 && speech_m > noise_m;
     } else if expected_outputs == 1 {
-        probe.vad = Some(probe.outputs[0].clamp(0.0, 1.0));
+        let speech_v = speech[0].clamp(0.0, 1.0);
+        let noise_v = noise[0].clamp(0.0, 1.0);
+        probe.vad = Some(speech_v);
+        probe.noise_vad = Some(noise_v);
+        probe.separated = speech_v > 0.5 && noise_v < 0.2;
     }
     Ok(probe)
 }
 
 fn model_probe_json(p: &ModelProbe) -> String {
     let mut out = format!(
-        "{{\"source\": \"{}\", \"layers\": {}, \"input\": {}, \"hidden\": {}, \"output\": {}, \"hidden_activation\": \"{}\", \"output_activation\": \"{}\", \"scale_hidden\": {:.6}, \"scale_out\": {:.6}",
+        "{{\"source\": \"{}\", \"layers\": {}, \"input\": {}, \"hidden\": {}, \"output\": {}, \"hidden_activation\": \"{}\", \"output_activation\": \"{}\", \"scale_hidden\": {:.6}, \"scale_out\": {:.6}, \"separated\": {}",
         json_escape_text(&p.source), p.header.layers, p.header.input, p.header.hidden, p.header.output,
-        activation_name(p.header.act_hidden), activation_name(p.header.act_out), p.header.scale_hidden, p.header.scale_out
+        activation_name(p.header.act_hidden), activation_name(p.header.act_out), p.header.scale_hidden, p.header.scale_out,
+        p.separated
     );
     if let Some(v) = p.voice_prob {
         out.push_str(&format!(", \"voice_prob\": {:.3}", v));
@@ -2296,8 +2481,17 @@ fn model_probe_json(p: &ModelProbe) -> String {
     if let Some(v) = p.mask_mean {
         out.push_str(&format!(", \"mask_mean\": {:.3}", v));
     }
+    if let Some(v) = p.noise_voice_prob {
+        out.push_str(&format!(", \"noise_voice_prob\": {:.3}", v));
+    }
+    if let Some(v) = p.noise_mask_mean {
+        out.push_str(&format!(", \"noise_mask_mean\": {:.3}", v));
+    }
     if let Some(v) = p.vad {
         out.push_str(&format!(", \"vad\": {:.3}", v));
+    }
+    if let Some(v) = p.noise_vad {
+        out.push_str(&format!(", \"noise_vad\": {:.3}", v));
     }
     out.push('}');
     out
@@ -2311,14 +2505,31 @@ fn print_model_probe(label: &str, p: &ModelProbe) {
         p.header.scale_hidden, p.header.scale_out
     );
     if let (Some(prob), Some(mask)) = (p.voice_prob, p.mask_mean) {
-        println!("    test: voice_prob={:.3} mask_mean={:.3}", prob, mask);
+        println!(
+            "    test speech: voice_prob={:.3} mask_mean={:.3}",
+            prob, mask
+        );
+        if let (Some(np), Some(nm)) = (p.noise_voice_prob, p.noise_mask_mean) {
+            println!(
+                "    test noise : voice_prob={:.3} mask_mean={:.3}",
+                np, nm
+            );
+        }
     }
     if let Some(vad) = p.vad {
-        println!("    test: vad={:.3}", vad);
+        println!("    test speech: vad={:.3}", vad);
+        if let Some(nv) = p.noise_vad {
+            println!("    test noise : vad={:.3}", nv);
+        }
     }
+    println!(
+        "    separation: {}",
+        if p.separated { "PASS" } else { "FAIL" }
+    );
 }
 
-/// `models info|test`: inspect model headers and test inference on a synthetic frame.
+/// `models info|test`: inspect model headers and test inference on real DSP features
+/// extracted from deterministic synthetic speech and room noise.
 fn run_models(profile_path: &std::path::Path, cli: &Cli, action: ModelAction) -> Result<()> {
     let mut cfg = Config::load(&config::settings_path(profile_path))?;
     cfg.apply_cli(cli);
@@ -2353,25 +2564,82 @@ fn run_models(profile_path: &std::path::Path, cli: &Cli, action: ModelAction) ->
                 if !vad_runtime.active() {
                     println!("    WARN: custom VAD model failed to load; the DSP VAD is used instead.");
                 }
-                println!("Run `microphone-utilities models test` to test inference on a synthetic speech-like frame.");
+                println!("Run `microphone-utilities models test` to test inference on real DSP features from synthetic speech and room noise.");
             }
         }
         ModelAction::Test { model, vad_model, json } => {
+            if !cfg!(feature = "ml") {
+                anyhow::bail!("models test needs the 'ml' feature (default) for DSP feature extraction; this build has no neural runtime");
+            }
             let speaker_path = model.as_deref();
             let vad_path = vad_model.as_deref();
-            let speaker = probe_model(speaker_path, ml::BUILTIN_SPEAKER_MODEL, ml::ML_MASK_BANDS + 1, "speaker")?;
-            let vad = probe_model(vad_path, ml::BUILTIN_VAD_MODEL, 1, "vad")?;
+            // Real DSP feature extraction on deterministic synthetic audio:
+            // 1.5 s of a synthetic vowel (same model as scripts/generate_fixtures.py)
+            // and 1.5 s of synthetic room noise, at the fixtures' 16 kHz rate.
+            let rate = 16_000u32;
+            let speech_sig = synth_speech_a(1.5, rate);
+            let noise_sig = synth_room_noise(1.5, rate);
+            let extractor_cfg = Config::default();
+            let speech_frames = dsp_model_frames(&extractor_cfg, &speech_sig, rate);
+            let noise_frames = dsp_model_frames(&extractor_cfg, &noise_sig, rate);
+            let speaker = probe_model(
+                speaker_path,
+                ml::BUILTIN_SPEAKER_MODEL,
+                ml::ML_MASK_BANDS + 1,
+                "speaker",
+                &speech_frames,
+                &noise_frames,
+            )?;
+            let vad = probe_model(
+                vad_path,
+                ml::BUILTIN_VAD_MODEL,
+                1,
+                "vad",
+                &speech_frames,
+                &noise_frames,
+            )?;
+            let mut failures: Vec<String> = Vec::new();
+            if !speaker.separated {
+                failures.push(format!(
+                    "speaker model did not separate synthetic speech from noise (speech voice_prob={:.3} mask_mean={:.3}, noise voice_prob={:.3} mask_mean={:.3})",
+                    speaker.voice_prob.unwrap_or(0.0),
+                    speaker.mask_mean.unwrap_or(0.0),
+                    speaker.noise_voice_prob.unwrap_or(0.0),
+                    speaker.noise_mask_mean.unwrap_or(0.0),
+                ));
+            }
+            if !vad.separated {
+                failures.push(format!(
+                    "VAD model did not separate synthetic speech from noise (speech vad={:.3}, noise vad={:.3})",
+                    vad.vad.unwrap_or(0.0),
+                    vad.noise_vad.unwrap_or(0.0),
+                ));
+            }
             if json {
+                let err = if failures.is_empty() {
+                    String::new()
+                } else {
+                    failures.join("; ")
+                };
                 println!(
-                    "{{\n  \"ok\": true,\n  \"speaker\": {},\n  \"vad\": {}\n}}",
+                    "{{\n  \"ok\": {},\n  \"frames_speech\": {},\n  \"frames_noise\": {},\n  \"speaker\": {},\n  \"vad\": {},\n  \"error\": \"{}\"\n}}",
+                    failures.is_empty(),
+                    speech_frames.len(),
+                    noise_frames.len(),
                     model_probe_json(&speaker),
-                    model_probe_json(&vad)
+                    model_probe_json(&vad),
+                    json_escape_text(&err)
                 );
             } else {
-                println!("Model test (synthetic speech-like feature frame):");
+                println!("Model test (real DSP features from 1.5 s synthetic speech and 1.5 s synthetic room noise at 16 kHz):");
                 print_model_probe("Speaker", &speaker);
                 print_model_probe("VAD", &vad);
-                println!("Both models loaded, passed checksum validation, and produced finite outputs.");
+            }
+            if !failures.is_empty() {
+                anyhow::bail!("model test failed: {}", failures.join("; "));
+            }
+            if !json {
+                println!("Both models loaded, passed checksum validation, and separated synthetic speech from noise.");
             }
         }
     }
@@ -2541,7 +2809,10 @@ fn run_doctor(profile_path: &std::path::Path, json: bool) -> Result<()> {
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
     let marker = exe_dir.as_ref().map(|d| d.join(".mu-install"));
     match marker.as_deref().map(std::fs::read_to_string) {
-        Some(Ok(kind)) if !kind.trim().is_empty() => doctor_push(&mut checks, "install", "PASS", format!("installed copy ({})", kind.trim())),
+        Some(Ok(kind)) if !kind.trim().is_empty() => {
+            let kind = classify_install_marker(&kind);
+            doctor_push(&mut checks, "install", "PASS", format!("installed copy ({})", kind));
+        }
         _ => doctor_push(&mut checks, "install", "WARN", "portable/development copy (no .mu-install marker beside the executable)".to_string()),
     }
     // 10. Updates.
@@ -2775,6 +3046,10 @@ fn run_processor_with(
             "Microphone Utilities is already running; use `microphone-utilities send status` to control it"
         )
     })?;
+    // A stop-request file left by an earlier run (for example Stop pressed
+    // while nothing was running) must not stop this new processor. The guard
+    // clears stale requests now and removes the file on exit.
+    let _stop_request = instance::StopRequestGuard::arm(&profile_path);
     if cli.log_file.is_some() {
         eprintln!("[Microphone Utilities] --log-file only applies with --daemon; foreground logs go to stderr.");
     }
@@ -3100,12 +3375,13 @@ fn stop_processor_for_update(profile_path: &std::path::Path) -> Result<Option<in
     if !instance::exists(instance::INSTANCE_MUTEX_NAME) {
         return Ok(None);
     }
-    let _ = ipc::request_command(
-        &["quit".to_string()],
-        &config::ipc_token_path(profile_path),
-        None,
-    );
-    for _ in 0..80 {
+    if let Err(e) = ipc::stop_processor(profile_path, std::time::Duration::from_secs(12)) {
+        anyhow::bail!(
+            "Microphone Utilities is still running and did not stop ({:#}); close it (or stop the processor) and run the update again",
+            e
+        );
+    }
+    for _ in 0..30 {
         if let Ok(Some(guard)) = instance::acquire(instance::INSTANCE_MUTEX_NAME) {
             return Ok(Some(guard));
         }
@@ -3192,6 +3468,11 @@ fn run_control_loop(
             state.running.store(false, Ordering::SeqCst);
             break;
         }
+        if crate::instance::stop_requested(&profile_path) {
+            eprintln!("[Microphone Utilities] stop requested by the app");
+            state.running.store(false, Ordering::SeqCst);
+            break;
+        }
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(msg) => match msg {
                 ControlMsg::Quit => {
@@ -3224,6 +3505,22 @@ fn run_control_loop(
                                         || new_cfg.aec_enabled != cur.aec_enabled
                                         || new_cfg.aec_taps != cur.aec_taps
                                 };
+                                // Enabling AEC/loopback through a live reload must
+                                // also start the WASAPI loopback capture thread.
+                                if (new_cfg.aec_enabled || new_cfg.loopback_reference)
+                                    && !state.loopback_started.swap(true, Ordering::SeqCst)
+                                {
+                                    if loopback::spawn_loopback(
+                                        state.far_end.clone(),
+                                        state.far_history.clone(),
+                                        state.input_rate.clone(),
+                                        state.loopback_stop.clone(),
+                                    )
+                                    .is_none()
+                                    {
+                                        state.loopback_started.store(false, Ordering::SeqCst);
+                                    }
+                                }
                                 if needs_restart {
                                     *state.pending_config.lock() = Some(new_cfg);
                                     state.audio_restart.store(true, Ordering::SeqCst);
@@ -3388,11 +3685,10 @@ fn run_control_loop(
                 );
                 let wants_ipc = tracker.state().is_installed("ipc-control");
                 if !wants_ipc && state.ipc_enabled.swap(false, Ordering::SeqCst) {
-                    // With live control removed the app can no longer stop the
-                    // processor. Stop it cleanly instead of leaving it running
-                    // without a stop control; the user can reinstall and start it.
-                    eprintln!("[Microphone Utilities] 'ipc-control' feature uninstalled; live IPC stopped and the processor will now stop. Reinstall live control and start it again.");
-                    state.running.store(false, Ordering::SeqCst);
+                    // Live IPC stops, but the processor keeps running: the app,
+                    // tray, updater, and uninstaller use the local stop-request
+                    // file, which does not need the optional IPC feature.
+                    eprintln!("[Microphone Utilities] 'ipc-control' feature uninstalled; live IPC stopped. The processor keeps running; Stop still works from the app and tray.");
                 }
                 apply_gates_live(&processor, tracker.state());
             }
@@ -3539,9 +3835,14 @@ fn run_control_loop(
                 .unwrap_or(true)
         {
             last_loopback_learn = Some(Instant::now());
-            let (enabled, rate) = {
+            let (enabled, rate, fft_len, hop) = {
                 let p = processor.lock();
-                (p.config.loopback_reference, state.input_rate.load(Ordering::Relaxed))
+                (
+                    p.config.loopback_reference,
+                    state.input_rate.load(Ordering::Relaxed),
+                    p.config.fft_len,
+                    p.config.hop,
+                )
             };
             if enabled && rate >= 8000 {
                 let samples = state.far_history.snapshot_latest((rate as usize * 2).min(96_000));
@@ -3552,7 +3853,7 @@ fn run_control_loop(
                     // waits on FFT work, then apply the frames under the lock
                     // to the live profile so a concurrent live label (or a
                     // profile switch) is never overwritten by a stale clone.
-                    let frames = loopback::collect_not_me_frames(&samples, rate, 90);
+                    let frames = loopback::collect_not_me_frames_with(&samples, rate, 90, fft_len, hop);
                     if !frames.is_empty() {
                         let updated = {
                             let mut p = processor.lock();
@@ -3855,15 +4156,40 @@ mod cli_tests {
         let last = bad.len() - 1;
         bad[last] ^= 0xff;
         assert!(parse_muml_header(&bad).is_err());
-        let probe = probe_model(None, ml::BUILTIN_SPEAKER_MODEL, ml::ML_MASK_BANDS + 1, "speaker").unwrap();
+        let rate = 16_000u32;
+        let speech = synth_speech_a(1.5, rate);
+        let noise = synth_room_noise(1.5, rate);
+        let cfg = Config::default();
+        let sf = dsp_model_frames(&cfg, &speech, rate);
+        let nf = dsp_model_frames(&cfg, &noise, rate);
+        assert!(sf.len() > 50 && nf.len() > 50, "DSP should extract frames: {} / {}", sf.len(), nf.len());
+        let probe = probe_model(
+            None,
+            ml::BUILTIN_SPEAKER_MODEL,
+            ml::ML_MASK_BANDS + 1,
+            "speaker",
+            &sf,
+            &nf,
+        )
+        .unwrap();
+        assert!(probe.separated, "built-in speaker model must separate synthetic speech from noise");
         let prob = probe.voice_prob.unwrap();
-        assert!((0.0..=1.0).contains(&prob));
+        assert!((0.55..=1.0).contains(&prob), "speech voice_prob {prob}");
         assert!((0.0..=1.0).contains(&probe.mask_mean.unwrap()));
+        assert!(probe.noise_voice_prob.unwrap() < 0.2);
         let json = model_probe_json(&probe);
         assert!(json.contains("\"voice_prob\"") && json.contains("\"layers\": 2"));
-        let vad = probe_model(None, ml::BUILTIN_VAD_MODEL, 1, "vad").unwrap();
+        assert!(json.contains("\"noise_voice_prob\"") && json.contains("\"separated\": true"));
+        let vad = probe_model(None, ml::BUILTIN_VAD_MODEL, 1, "vad", &sf, &nf).unwrap();
+        assert!(vad.separated, "built-in VAD must separate synthetic speech from noise");
         assert!((0.0..=1.0).contains(&vad.vad.unwrap()));
-        assert!(probe_model(None, ml::BUILTIN_VAD_MODEL, ml::ML_MASK_BANDS + 1, "speaker").is_err());
+        assert!(probe_model(None, ml::BUILTIN_VAD_MODEL, ml::ML_MASK_BANDS + 1, "speaker", &sf, &nf).is_err());
+        // Install-kind marker classification: setup EXE writes `<version>#<pid>-<nanos>`.
+        assert_eq!(classify_install_marker("msi"), "msi");
+        assert_eq!(classify_install_marker("1.2.3#4242-123456789"), "setup");
+        assert_eq!(classify_install_marker("setup"), "setup");
+        assert_eq!(classify_install_marker("other"), "installed");
+        assert_eq!(classify_install_marker("  "), "portable/development");
     }
 
     #[test]

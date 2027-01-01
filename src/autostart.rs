@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 pub const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 pub const RUN_VALUE: &str = "Microphone Utilities";
 const HIDDEN_LAUNCHER_FILE: &str = "autostart-hidden.vbs";
+/// Remembers the chosen logon mode so a deleted or damaged VBS wrapper is
+/// recreated with the same mode instead of silently downgrading Tray to Core.
+const MODE_MARKER_FILE: &str = "autostart-mode.txt";
 
 /// What the per-user logon entry starts. Both modes stay in the background and
 /// never open the app window; `Tray` also shows the lightweight tray helper.
@@ -45,12 +48,26 @@ pub fn mode_from_command(command: &str) -> StartupMode {
     }
 }
 
+fn config_dir_path() -> Result<PathBuf> {
+    let dirs = directories::ProjectDirs::from("dev", "Microphone Utilities", "Microphone Utilities")
+        .ok_or_else(|| anyhow!("could not resolve config directory for hidden launcher"))?;
+    Ok(dirs.config_dir().to_path_buf())
+}
+
 /// Path of the generated VBS wrapper that launches the daemon with a hidden
 /// window. Kept in the user's config directory (independent of `--profile`).
 pub fn hidden_launcher_path() -> Result<PathBuf> {
-    let dirs = directories::ProjectDirs::from("dev", "Microphone Utilities", "Microphone Utilities")
-        .ok_or_else(|| anyhow!("could not resolve config directory for hidden launcher"))?;
-    Ok(dirs.config_dir().join(HIDDEN_LAUNCHER_FILE))
+    Ok(config_dir_path()?.join(HIDDEN_LAUNCHER_FILE))
+}
+
+fn mode_marker_path() -> Result<PathBuf> {
+    Ok(config_dir_path()?.join(MODE_MARKER_FILE))
+}
+
+fn marker_mode() -> Option<StartupMode> {
+    let path = mode_marker_path().ok()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    StartupMode::from_id(&text)
 }
 
 /// VBScript that runs `command` with window style 0 (hidden) and returns
@@ -221,6 +238,15 @@ fn strip_launch_args(args: &[String], strip_autostart_flags: bool, strip_log_fil
                     | "--tray-helper"
             )
         {
+            i += 1;
+            continue;
+        }
+        // A GUI launched by the tray helper uses `<exe> --profile P ui`.
+        // Never copy that `ui`/`run` subcommand into the logon command: with
+        // `--daemon` present, `ui` would open the app window at logon instead
+        // of starting the headless processor. Bare tokens only: option values
+        // are already consumed by `expect_value` above.
+        if strip_autostart_flags && matches!(a.as_str(), "ui" | "run") {
             i += 1;
             continue;
         }
@@ -733,10 +759,15 @@ pub fn current_mode() -> Option<StartupMode> {
         .ok()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .unwrap_or_default();
-    if script.is_empty() {
-        None
+    let lower_script = script.to_ascii_lowercase();
+    if lower_script.contains("--tray-helper") {
+        Some(StartupMode::Tray)
+    } else if lower_script.contains("--daemon") {
+        Some(StartupMode::Core)
     } else {
-        Some(mode_from_command(&script))
+        // Script missing or corrupt: recover the saved mode, or nothing when
+        // this is a fresh entry that never had a marker.
+        marker_mode()
     }
 }
 
@@ -761,7 +792,9 @@ pub fn heal_if_installed() -> Result<bool> {
             .context("failed to locate current executable for auto-start self-heal")?
             .to_string_lossy()
             .into_owned();
-        let mode = current_mode().unwrap_or(StartupMode::Core);
+        let mode = current_mode()
+            .or_else(marker_mode)
+            .unwrap_or(StartupMode::Core);
         let direct_cmd = launch_command_for(mode)?;
         let expected = vbs_script(&direct_cmd);
         let path = hidden_launcher_path()?;
@@ -806,6 +839,9 @@ pub fn install_mode(mode: StartupMode) -> Result<()> {
             }
         };
         set_run_value(&cmd)?;
+        if let Ok(path) = mode_marker_path() {
+            let _ = crate::config::write_atomic(&path, mode.id());
+        }
         println!("Installed per-user logon auto-start entry '{}' ({})", RUN_VALUE, mode.id());
         println!("  {}", cmd);
         if let Some(path) = hidden_script {
@@ -844,6 +880,9 @@ fn uninstall_impl(verbose: bool) -> Result<()> {
             if std::fs::remove_file(&path).is_ok() {
                 removed_script = true;
             }
+        }
+        if let Ok(path) = mode_marker_path() {
+            let _ = std::fs::remove_file(path);
         }
         if verbose {
             if !had_registry_entry {
@@ -967,6 +1006,20 @@ mod tests {
                 "--stats"
             ]
         );
+    }
+
+    #[test]
+    fn launch_args_drop_ui_subcommand_but_keep_option_values() {
+        let args: Vec<String> = ["--profile", "ui", "ui"].iter().map(|s| s.to_string()).collect();
+        // `--profile ui` keeps its value; only the bare `ui` subcommand is dropped.
+        let logon = strip_launch_args(&args, true, false);
+        assert_eq!(logon, vec!["--profile", "ui"]);
+        let args: Vec<String> = ["--profile", "C:\\Data\\P", "ui"].iter().map(|s| s.to_string()).collect();
+        let logon = strip_launch_args(&args, true, false);
+        assert_eq!(logon, vec!["--profile", "C:\\Data\\P"]);
+        // The detach path keeps the subcommand so the child runs what was asked.
+        let detached = strip_launch_args(&args, false, true);
+        assert_eq!(detached, vec!["--profile", "C:\\Data\\P", "ui"]);
     }
 
     #[test]

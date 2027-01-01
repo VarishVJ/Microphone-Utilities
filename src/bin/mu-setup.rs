@@ -1350,7 +1350,7 @@ fn uninstall_ps1_script(install_dir: &Path, marker_text: &str) -> String {
     let dir = ps_escape(&install_dir.to_string_lossy());
     let marker = ps_escape(marker_text.trim());
     let cleanup = format!(
-        "Start-Sleep -Milliseconds 2500; $d = '{dir}'; for ($i = 0; $i -lt 60; $i++) {{ if (-not (Test-Path -LiteralPath $d)) {{ break }}; $m = Get-Content -LiteralPath (Join-Path $d '.mu-install') -Raw -ErrorAction SilentlyContinue; if ($null -eq $m -or $m.Trim() -ne '{marker}') {{ break }}; Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500 }}"
+        "Start-Sleep -Milliseconds 2500; $d = '{dir}'; Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {{ $_.ExecutablePath -and $_.ExecutablePath.StartsWith($d + '\\', [System.StringComparison]::OrdinalIgnoreCase) }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}; Start-Sleep -Milliseconds 400; for ($i = 0; $i -lt 60; $i++) {{ if (-not (Test-Path -LiteralPath $d)) {{ break }}; $m = Get-Content -LiteralPath (Join-Path $d '.mu-install') -Raw -ErrorAction SilentlyContinue; if ($null -eq $m -or $m.Trim() -ne '{marker}') {{ break }}; Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500 }}"
     );
     format!(
         "$ErrorActionPreference = 'SilentlyContinue'\r\n\

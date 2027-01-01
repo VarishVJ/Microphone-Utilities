@@ -5,7 +5,8 @@
 //! automatically if the process crashes, so there is no stale lock file to
 //! clean up. On other platforms it is a no-op for now.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use std::path::{Path, PathBuf};
 
 pub const INSTANCE_MUTEX_NAME: &str = "Local\\Microphone Utilities live processor";
 pub const FEATURE_STATE_LOCK_NAME: &str = "Local\\Microphone Utilities feature state";
@@ -80,6 +81,52 @@ pub fn exists(name: &str) -> bool {
 #[cfg_attr(not(all(windows, feature = "gui")), allow(dead_code))]
 pub fn exists(_name: &str) -> bool {
     false
+}
+
+/// Stop-request file beside the profile/settings. A running processor polls
+/// this file, so the app, tray, updater, and uninstaller can stop it even when
+/// the optional `ipc-control` feature is not installed and no IPC listener is
+/// running. This is a local signal only; it cannot change any setting.
+pub fn stop_request_path(profile_path: &Path) -> PathBuf {
+    profile_path.with_file_name("processor.stop")
+}
+
+/// Ask the running processor to stop. The processor exits within its next
+/// control-loop tick (about 250 ms) and clears this file on the way out.
+pub fn request_stop(profile_path: &Path) -> Result<()> {
+    let path = stop_request_path(profile_path);
+    let text = format!("pid={}\n", std::process::id());
+    std::fs::write(&path, text)
+        .with_context(|| format!("failed to write stop request {}", path.display()))
+}
+
+pub fn clear_stop_request(profile_path: &Path) {
+    let _ = std::fs::remove_file(stop_request_path(profile_path));
+}
+
+pub fn stop_requested(profile_path: &Path) -> bool {
+    stop_request_path(profile_path).exists()
+}
+
+/// Clears a stale stop request when the processor acquires the single-instance
+/// guard and removes the request again when the processor exits (normal exit,
+/// panic, or early return).
+pub struct StopRequestGuard {
+    path: PathBuf,
+}
+
+impl StopRequestGuard {
+    pub fn arm(profile_path: &Path) -> Self {
+        let path = stop_request_path(profile_path);
+        let _ = std::fs::remove_file(&path);
+        Self { path }
+    }
+}
+
+impl Drop for StopRequestGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 /// Short-lived cross-process lock for read-modify-write updates to shared state
@@ -178,5 +225,26 @@ mod tests {
         assert!(lock.is_some());
         let _second_lock = lock_wait(name, 0).unwrap();
         assert!(lock.is_some());
+    }
+
+    #[test]
+    fn stop_request_file_round_trips_and_arm_clears_stale_requests() {
+        let dir = std::env::temp_dir().join(format!("mu_stop_request_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let profile = dir.join("profile.toml");
+        assert!(!stop_requested(&profile));
+        request_stop(&profile).unwrap();
+        assert!(stop_requested(&profile));
+        assert!(std::fs::read_to_string(stop_request_path(&profile)).unwrap().contains("pid="));
+        // A new processor clears a stale request, then removes its own on drop.
+        {
+            let _guard = StopRequestGuard::arm(&profile);
+            assert!(!stop_requested(&profile));
+            request_stop(&profile).unwrap();
+            assert!(stop_requested(&profile));
+        }
+        assert!(!stop_requested(&profile));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

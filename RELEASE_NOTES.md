@@ -1,3 +1,88 @@
+# Microphone Utilities v1.2.3
+
+**v1.2.3 is a correctness and reliability release. It fixes many paths that were broken in v1.2.2 and earlier: stopping the processor without `ipc-control`, the portable ZIP update checksum re-check, setup EXE install-kind reporting, autostart mode, uninstall cleanup, enrollment geometry, settings cleanup, CSV output, the models test, NOT ME scoring, and the offline start fade. The update safety checks and the checksum files are kept, and the version/docs/test counts are consistent again.**
+
+## Install
+
+1. Download **`microphone-utilities-v1.2.3-windows-x64-setup.exe`** for the self-extracting windowed setup (install folder, Start Menu/Desktop shortcuts, Start with Windows mode, generated uninstallers). The install is per-user and needs no administrator rights.
+2. Or download **`microphone-utilities-v1.2.3-windows-x64.msi`** from the assets below and double-click it. The MSI is **per-user**, installs under `%LOCALAPPDATA%\Programs\Microphone Utilities`, and creates a Start Menu shortcut plus an optional Desktop shortcut.
+3. Or download **`microphone-utilities-v1.2.3-windows-x64.zip`** and extract it anywhere for a portable copy with no install.
+4. Open **Microphone Utilities**. On first launch it asks for your setup: **Full app**, **Tray only**, or **Background processor only**. **Tray only** and **Background processor only** start the background processor immediately. You can change this later with **Change setup...** on the Features page; keys 1/2/3 also choose the option.
+
+Upgrading from v1.2.2 is automatic: the MSI or setup EXE replaces the older installed version and keeps your voice profile, settings, feature state, and noise profiles in `%APPDATA%`. If you use the portable ZIP, replace the EXE in its folder yourself.
+
+## What was broken and why (defects fixed in v1.2.3)
+
+- **Stop, Restart, update, and uninstall did not work when `ipc-control` was not installed.** Every stop path sent an IPC `quit` command, but IPC is an optional feature. With it off or removed there was no working stop path, so the tray/GUI Stop button failed and update/uninstall could fail or time out waiting for the processor to exit. **Fix:** all of them now use one shared helper (`ipc::stop_processor`): it tries IPC `quit` when available, always writes a local `processor.stop` request file beside the profile, and waits for the single-instance mutex. The processor control loop checks that file each tick (about 250 ms) and exits. Removing `ipc-control` now stops only live IPC control; the processor keeps running.
+- **The portable ZIP updater could fail its own pre-swap checksum check.** The updater stored the downloaded ZIP's SHA-256 in `pending.json`, but the swap helper re-hashed the extracted `microphone-utilities.exe` before replacing the app. The two hashes could never match, so a portable update could download correctly and then be rejected (or compare the wrong thing). **Fix:** the updater now verifies the extracted EXE against the ZIP's inner `SHA256SUMS.txt` when present and stores the EXE's own SHA-256 in `pending.json`; the helper still re-hashes the staged EXE before the swap. The old staged `.exe`/`.msi` files are now cleaned up, and legacy `pending.json` entries with an empty `kind` are correctly recognized as MSI from the `.msi` file name.
+- **`update install` stopped the processor even when there was no newer staged update, and a failed GUI stop gave up until restart.** The old GUI set `update_close_scheduled` after a stop failure, so automatic installs stopped trying until the app restarted. **Fix:** `update install` skips the stop step when nothing newer is staged; after a failed processor-stop attempt the GUI waits 5 s (`update_retry_after`) before retrying instead of giving up. A later scheduling error still shows once until the next manual **Install update now**.
+- **Setup EXE copies were mislabeled by `info`.** The updater and doctor already treated any non-empty `.mu-install` marker as installed, so this was a classification bug, not a failed update check: the setup stub writes `<version>#<pid>-<nanos>` in `.mu-install`, but `classify_install_marker` only accepted an exact `"setup"` or `"msi"`, so `info` reported the generic `installed` kind instead of `setup`. **Fix:** `classify_install_marker` accepts the `<version>#...` marker and maps it to `setup`; doctor now reuses the same classifier. The uninstall cleanup script and the setup stub's fallback cleanup also stop processes whose executable path is inside the install folder, so files are not left locked.
+- **Autostart could launch the wrong mode or forget its mode.** Forwarded bare `ui`/`run` arguments could survive into the hidden launcher and open a window instead of running background; a damaged/missing VBS wrapper lost whether the user chose Core or Tray. **Fix:** `launch_parts` strips bare `ui`/`run`; `autostart-mode.txt` is written/removed on install/uninstall and used as a fallback by `current_mode`.
+- **Enrollment and labeling ignored the configured FFT/hop geometry.** `enroll`, `label`, and live loopback learning used the default 1024/256 geometry instead of the user's `fft_len`/`hop`, so a profile could mismatch live audio at Low or Ultra latency. **Fix:** they take `&Config` (`audio::enroll(..., &cfg, ...)`, `learn_from_wav_with_config`, loopback frames use configured `fft_len`/`hop`).
+- **Settings export and `--reset` kept unknown keys**, `settings --json --check` did not print JSON, `bench` still ran after `offline-processing` was uninstalled, and `process --csv` mixed progress/output text into stdout for single files and folders. **Fix:** `Config::write_clean` drops unknown keys on reset/export (smoke-checked: `future_key` appears 0 times), `--json --check` prints the check lines then JSON, `bench` is gated by `offline-processing`, and `--csv` writes only CSV rows to stdout.
+- **`models test` did not test the models on real audio features.** It built a synthetic band-power frame and reported OK even if the model would fail on speech/noise; `models info` also said it tested a "synthetic speech-like frame". **Fix:** the test now runs the real DSP feature extraction on deterministic 1.5 s, 16 kHz synthetic speech and room-noise signals and fails if separation thresholds are not met. Measured: speaker voice probability 0.706 (speech) vs 0.113 (noise), mean mask 0.654 vs 0.142; VAD 0.673 vs 0.114; 90 frames each; JSON `separated: true`, `ok: true`.
+- **NOT ME scoring did not use the not-me reference sharply enough.** The old spectral score treated own-voice fit and not-me evidence in a way that left a labeled other voice/TV too close to the decision boundary. The old with-not-me formula compared `x_not - x_me - 0.25` with slope 3 and did not multiply by the own-voice fit, so a labeled other voice/TV could still score generously. **Fix:** with not-me data, `spectral = sigmoid((1.5 - x_me)/0.24) * sigmoid((x_not - x_me + 0.05) * 8.0)` and band likeness uses `sigmoid((llr + 0.2) * 3.0)`. On the synthetic fixtures, a profile trained on Voice A with NOT ME data now scores own voice median 0.807 (p10 0.387, p90 0.920) and TV median 0.040 (p10 0.005, p90 0.486), quality 81/100 "excellent" (self 0.99, not-me 0.01); regression test `not_me_labels_keep_own_voice_high_and_reject_other_voice` added.
+- **Offline WAV output faded in at the start.** The `fft_len - hop` pre-roll was real zero padding processed through the normal analysis path, which polluted the adaptive noise floor and profile state before the first real speech frame, so the opening frames were ducked. **Fix:** offline `process` and `bench` zero the pre-roll and process discarded boundary frames with `Processor::process_frame_preroll`, which uses the synthesis path (overlap-add + limiter) then restores all adaptive analysis state (noise floor, RMS window, band gates, smoothing, pitch hold, profile/ML state, frame counters). Regression test `process_wav_does_not_fade_in_the_start` added.
+- **IPC, debug capture, loopback, and GUI edge cases:** `SwitchProfile` replied `ok` even when the named profile failed to load (now validated with `profiles::load_named` before replying); error-prefixed replies were treated as success (now errors); `ReloadSettings` did not start loopback when newly enabled (now spawns it); debug raw WAVs captured post-AEC audio instead of the raw microphone (now a pre-AEC `raw_accum` buffer); the loopback bit-depth log used the wrong value (now `state.bits`); legacy shortcut migration ran on every window open (now once via `legacy-shortcuts.migrated` with a bounded child wait); stale stop requests are cleared when a processor starts (`StopRequestGuard`), and the tray helper exits after `tray-ui` is uninstalled.
+- **Stale docs, counts, and version text.** Doctor has 16 checks total, but the 16th (`ipc-live`) runs only when `ipc.token` exists (15 printed otherwise); docs now say so. The stale "8 s" debug-ring text was checked against the code (20 s ring) and docs/CLI wording for `models test` was corrected. Version numbers are bumped together in `Cargo.toml`, `Cargo.lock`, the WiX project, README assets/commands, this file, the issue template, and the web preview (`1.2.3`, next `1.2.4`). Test counts updated to 161 main + 11 setup (4 ignored).
+
+## Update safety checks (in plain words)
+
+1. **Downloads are HTTPS-only.** The updater runs `curl.exe` with `--fail`, a maximum file size, and an HTTPS GitHub release URL.
+2. **The checksum file is required.** It downloads the release's `SHA256SUMS.txt` and requires a matching SHA-256 line for the exact asset name; a missing line or missing file stops the update.
+3. **The downloaded file is hashed before staging.** PowerShell `Get-FileHash` computes the downloaded ZIP or MSI hash and compares it with `SHA256SUMS.txt`; a mismatch discards the download.
+4. **The portable ZIP has a second check inside.** When the ZIP contains `SHA256SUMS.txt` (our release ZIPs do), the extracted `microphone-utilities.exe` is also hashed and compared with that inner file before staging.
+5. **The staged file's own hash is saved.** `pending.json` stores the SHA-256 of the actual staged payload: the extracted EXE for a portable ZIP (not the ZIP hash) or the MSI for an installed copy.
+6. **The swap helper re-checks right before the swap.** Before running `msiexec` or copying the EXE, the hidden PowerShell helper hashes the staged file again and compares it with the stored hash. On a mismatch it logs `staged update checksum mismatch`, deletes the staged file and `pending.json`, releases the lock, and exits without installing anything. This catches tampering or bit rot after the download check.
+7. **The swap waits and retries.** The helper waits for running Microphone Utilities processes to exit and retries the copy if the file is still busy. MSI exit codes 0, 3010, and 1641 count as success.
+8. **Old staged files are removed** after a successful stage so stale EXE/MSI files cannot be picked up later.
+9. **Nothing above was removed.** The checksum check, the inner ZIP check, the pre-swap re-check, and the publishing of `SHA256SUMS.txt` plus one `.sha256` per asset all remain.
+
+## Verification (actual results from this release cycle)
+
+- **Linux tests:** `cargo test --locked` passed: **161 main tests + 11 `mu-setup` tests, 0 failed, 4 ignored diagnostic tests**.
+- **Windows cross-target check:** `cargo check --locked --target x86_64-pc-windows-gnu --features tray --bins --tests` passed (compile check only; includes the Windows GUI/tray/setup code paths).
+- **Training check:** `python3 scripts/train_ai_models.py --check` passed.
+- **Web preview syntax:** `node --check web-test/*.js` passed; preview version constants/title/self-test expectations updated to 1.2.3 / 1.2.4.
+- **Models test:** speaker speech `voice_prob=0.706`, `mask_mean=0.654`; noise `voice_prob=0.113`, `mask_mean=0.142`; VAD speech `0.673`, noise `0.114`; 90 speech and 90 noise frames; JSON `separated: true`, `ok: true`.
+- **Profile scoring with NOT ME:** own voice median 0.807 (p10 0.387, p90 0.920); TV median 0.040 (p10 0.005, p90 0.486); quality 81/100 "excellent" (self 0.99, not-me 0.01).
+- **Benchmark (`bench --dir fixtures --json`, debug build):** `speech-a-room` generic ΔSI-SDR +2.40 dB, ΔSNR +2.53 dB, STOI 0.836; enrolled +1.03 dB, +1.72 dB, 0.832. `speech-a-white` generic +1.98 dB, +2.09 dB, 0.921; enrolled +0.68 dB, +1.25 dB, 0.918. `speech-b-tv` generic +0.79 dB, +1.67 dB, 0.660; enrolled +1.41 dB, +2.55 dB, 0.679. Noise-only suppression 10.22 dB (room) and 3.32 dB (TV). Frame cost 415-481 µs/frame (~2.6-3.1% of one core).
+- **CLI smoke checks:** `info` reports portable/development; `settings --json --check` prints PASS + JSON including `setup_choice`; `--reset` and `--export` drop unknown `future_key` (0 hits); `process --csv` prints clean CSV rows for a single file and a folder; `bench` fails with a clear feature-not-installed error when `offline-processing` is uninstalled; `doctor` reports 12 passed / 3 warnings / 0 failed (15 checks without a token; the 16th `ipc-live` check appears when `ipc.token` exists); `models test` prints PASS with separation values above; `profile score` shows own median 0.807 vs TV 0.040.
+- **Not verified here (no native Windows runtime in this environment):** the native Windows GUI window, tray icon/menu, MSI and setup wizard visuals, WASAPI audio, Start with Windows on a real logon, the PowerShell update swap helper, and the release-workflow Windows smoke tests were not run interactively here. They are compile-checked for Windows and covered by unit tests where possible; the release workflow runs the MSI and setup EXE smoke tests on Windows. Check the GitHub release assets and checksums after the workflow finishes.
+
+## Verify downloads
+
+```powershell
+Get-FileHash .\microphone-utilities-v1.2.3-windows-x64-setup.exe -Algorithm SHA256
+Get-FileHash .\microphone-utilities-v1.2.3-windows-x64.msi -Algorithm SHA256
+Get-FileHash .\microphone-utilities-v1.2.3-windows-x64.zip -Algorithm SHA256
+```
+
+Compare the values with `microphone-utilities-v1.2.3-windows-x64-setup.exe.sha256`, `microphone-utilities-v1.2.3-windows-x64.msi.sha256`, `microphone-utilities-v1.2.3-windows-x64.zip.sha256`, or `SHA256SUMS.txt`.
+
+## Silent install examples
+
+```powershell
+# Setup EXE (per-user, silent)
+.\microphone-utilities-v1.2.3-windows-x64-setup.exe /S /DIR="$env:LOCALAPPDATA\Programs\Microphone Utilities" /STARTUP=core /NODESKTOP
+
+# MSI (per-user, silent)
+msiexec /i .\microphone-utilities-v1.2.3-windows-x64.msi /qn /norestart
+msiexec /i .\microphone-utilities-v1.2.3-windows-x64.msi /qn /norestart INSTALLFOLDER="D:\Apps\Microphone Utilities" DESKTOP_SHORTCUT=1
+msiexec /x .\microphone-utilities-v1.2.3-windows-x64.msi /qn /norestart
+```
+
+## Assets
+
+| Asset | Purpose |
+| --- | --- |
+| `microphone-utilities-v1.2.3-windows-x64-setup.exe` | Self-extracting windowed setup EXE (per-user install, shortcuts, Start with Windows mode, generated uninstallers, silent flags). |
+| `microphone-utilities-v1.2.3-windows-x64.msi` | Per-user WiX v7 MSI installer. Also used by the built-in updater for installed copies. |
+| `microphone-utilities-v1.2.3-windows-x64.zip` | Portable full app (window + tray) with README, LICENSE, THIRD_PARTY.md, and inner checksums. |
+| `microphone-utilities-v1.2.3-windows-x64-setup.exe.sha256`, `microphone-utilities-v1.2.3-windows-x64.msi.sha256`, `microphone-utilities-v1.2.3-windows-x64.zip.sha256`, `SHA256SUMS.txt` | Per-asset and combined SHA-256 checksums. |
+
+---
+
 # Microphone Utilities v1.2.2
 
 **v1.2.2 is the neural and core-process reliability release, with the setup EXE back and 100+ additional improvements.** It retrains both neural models on real DSP features from the fixtures, makes the neural stages safe for your own voice, fixes the background processor start path (first-run Tray/Background choices now start it immediately), restores the self-extracting `setup.exe`, and adds many CLI, DSP, audio, diagnostics, GUI, and packaging improvements.

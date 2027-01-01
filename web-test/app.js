@@ -1,5 +1,5 @@
 /*
- * Test-only visual prototype for the native Microphone Utilities GUI (v1.2.0).
+ * Test-only visual prototype for the native Microphone Utilities GUI (v1.2.3 demo; v1.2.0 design baseline).
  * This file is NOT shipped in the app or installers. It mirrors the native
  * layout, colors, typography, themes, icons, scrollbar, tooltips, Settings,
  * Updates, Features, Recommendations, Calibration, Windows accent, profiles,
@@ -27,8 +27,8 @@ const ICONS = {
 const TIP_TEXT =
   'Pick a virtual audio cable input (for example VB-CABLE) as the output so apps can use the cleaned microphone.';
 
-const APP_VERSION = '1.2.0';
-const NEXT_VERSION = '1.2.1';
+const APP_VERSION = '1.2.3';
+const NEXT_VERSION = '1.2.4';
 
 const TABS = [
   { id: 'home', label: 'Home', icon: 'home', group: 'workspace' },

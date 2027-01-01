@@ -10,9 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
-#[cfg(windows)]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Localhost-only control port used on non-Windows platforms and as a fallback
 /// when the Windows named pipe cannot be created.
@@ -215,7 +213,7 @@ fn handle_lines(
     if !cmd_raw.is_empty() {
         state.ipc_used.store(true, Ordering::SeqCst);
     }
-    let response = if cmd == "ping" {
+    let mut response = if cmd == "ping" {
         format!("pong version={}", env!("CARGO_PKG_VERSION"))
     } else if cmd == "version" {
         format!("version={}", env!("CARGO_PKG_VERSION"))
@@ -315,9 +313,20 @@ fn handle_lines(
         names.sort();
         format!("profiles={}", names.join(","))
     } else if let Some(msg) = parse_command(cmd_raw) {
-        match tx.send(msg) {
-            Ok(_) => "ok".into(),
-            Err(_) => "control channel closed".into(),
+        // Validate named-profile switches before queueing so a missing profile
+        // is reported as an error instead of a false "ok".
+        let invalid_profile = match &msg {
+            ControlMsg::SwitchProfile(name) => crate::profiles::load_named(&state.profile_path, name)
+                .err()
+                .map(|e| format!("error: {:#}", e)),
+            _ => None,
+        };
+        match invalid_profile {
+            Some(err) => err,
+            None => match tx.send(msg) {
+                Ok(_) => "ok".into(),
+                Err(_) => "control channel closed".into(),
+            },
         }
     } else {
         "unknown command (try `help`: me, not-me, label me|not-me, bypass [on|off], gain N, isolation N, auto-level on|off, presence on|off, presence-strength N, noise-reset, noise-status, profile NAME, profile-save NAME, profiles, features-list, latency, ping, version, reload, status, quit)".into()
@@ -410,10 +419,51 @@ fn finish_response(command: &str, line: String) -> Result<String> {
     if line.starts_with("unknown command")
         || line.starts_with("auth failed")
         || line.starts_with("control channel closed")
+        || line.starts_with("error:")
     {
         return Err(anyhow!("IPC command '{}' failed: {}", command, line));
     }
     Ok(line)
+}
+
+/// Stop a running processor and wait for it to release the single-instance
+/// mutex. The authenticated IPC `quit` command is tried first; a stop-request
+/// file is always written as well, so Stop also works when the optional
+/// `ipc-control` feature is not installed and no IPC listener is running.
+/// Returns `Ok(())` when no processor is running or it exited in time.
+pub fn stop_processor(profile_path: &Path, timeout: Duration) -> Result<()> {
+    #[cfg(windows)]
+    if !crate::instance::exists(crate::instance::INSTANCE_MUTEX_NAME) {
+        crate::instance::clear_stop_request(profile_path);
+        return Ok(());
+    }
+    let token = crate::config::ipc_token_path(profile_path);
+    let _ = request_command(&["quit".to_string()], &token, None);
+    crate::instance::request_stop(profile_path)?;
+    #[cfg(windows)]
+    {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline
+            && crate::instance::exists(crate::instance::INSTANCE_MUTEX_NAME)
+        {
+            thread::sleep(Duration::from_millis(100));
+        }
+        if crate::instance::exists(crate::instance::INSTANCE_MUTEX_NAME) {
+            return Err(anyhow!(
+                "the processor did not stop within {} s",
+                timeout.as_secs()
+            ));
+        }
+        crate::instance::clear_stop_request(profile_path);
+    }
+    #[cfg(not(windows))]
+    {
+        // Unix has no cross-process named mutex to wait on. The stop-request
+        // file is polled by the running processor's control loop; a stale file
+        // is harmless because StopRequestGuard clears it when a processor starts.
+        let _ = timeout;
+    }
+    Ok(())
 }
 
 fn tcp_request(token: &str, command: &str) -> Result<String> {
@@ -964,6 +1014,13 @@ mod tests {
     }
 
     #[test]
+    fn finish_response_treats_error_prefix_as_failure() {
+        assert!(finish_response("profile use", "ok".to_string()).is_ok());
+        assert!(finish_response("profile use", "error: unknown profile 'nosuch'".to_string()).is_err());
+        assert!(finish_response("status", "unknown command".to_string()).is_err());
+    }
+
+    #[test]
     fn parses_status_response_line() {
         let line = "bypass=false voice_prob=0.87 rms_dbfs=-21.5 gain_db=6.0 target_dbfs=-16.0 auto_level=true isolation=0.92 presence=true frames=589 dsp_us=25.0 lat_ms=52 buf=2656/96000 peak_buf=2740 underruns=1";
         let st = parse_status_line(line).unwrap();
@@ -1075,5 +1132,18 @@ mod tests {
         assert!(finish_response("me", "ok".into()).is_ok());
         assert!(finish_response("x", "unknown command (try: me)".into()).is_err());
         assert!(finish_response("x", "auth failed".into()).is_err());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn stop_processor_writes_stop_request_without_windows_mutex() {
+        let dir = std::env::temp_dir().join(format!("mu_ipc_stop_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let profile = dir.join("profile.toml");
+        stop_processor(&profile, Duration::from_millis(10)).unwrap();
+        assert!(crate::instance::stop_requested(&profile));
+        crate::instance::clear_stop_request(&profile);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

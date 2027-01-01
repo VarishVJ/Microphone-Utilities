@@ -126,14 +126,32 @@ pub fn collect_not_me_frames(
     sample_rate: u32,
     max_frames: u64,
 ) -> Vec<(Vec<f32>, Option<f32>)> {
+    let default = Config::default();
+    collect_not_me_frames_with(samples, sample_rate, max_frames, default.fft_len, default.hop)
+}
+
+/// Like [`collect_not_me_frames`], but extracts features with the configured
+/// FFT geometry so they match the frames the live processor extracts.
+pub fn collect_not_me_frames_with(
+    samples: &[f32],
+    sample_rate: u32,
+    max_frames: u64,
+    fft_len: usize,
+    hop: usize,
+) -> Vec<(Vec<f32>, Option<f32>)> {
     let mut frames = Vec::new();
     if samples.is_empty() || max_frames == 0 || sample_rate < 8000 {
         return frames;
     }
-    let mut proc = Processor::new(Config::default(), VoiceProfile::default());
+    let cfg = Config {
+        fft_len,
+        hop,
+        ..Config::default()
+    };
+    let mut proc = Processor::new(cfg, VoiceProfile::default());
     let fft_len = proc.fft_len();
     let hop = proc.hop();
-    if samples.len() < fft_len {
+    if samples.len() < fft_len || hop == 0 {
         return frames;
     }
     let mut i = 0usize;
@@ -517,7 +535,11 @@ mod win {
                 "[Microphone Utilities] WASAPI loopback reference started ({} Hz, {} ch, {}).",
                 state.rate,
                 state.channels,
-                if state.is_float { "float32" } else { "i16" }
+                if state.is_float {
+                    "float32".to_string()
+                } else {
+                    format!("{}-bit PCM", state.bits)
+                }
             );
             let mut resampler: Option<Resampler> = None;
             let mut resampler_target_rate = 0u32;

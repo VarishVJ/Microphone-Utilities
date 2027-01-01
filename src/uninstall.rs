@@ -53,6 +53,9 @@ pub fn cleanup_script(install_dir: &Path, wait_pid: u32, script_path: &Path) -> 
     ));
     s.push_str("for ($i = 0; $i -lt 240; $i++) {\r\n");
     s.push_str("  if (-not (Test-Path -LiteralPath $dir)) { break }\r\n");
+    // Stop leftover app processes (window/tray helper) that still run from the
+    // install folder, so Windows can release their files before removal.
+    s.push_str("  Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($dir + '\\', [System.StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue };\r\n");
     // Stop when the folder no longer holds the same installation (for example
     // a reinstall happened while cleanup was waiting).
     s.push_str("  $current = (Get-Content -LiteralPath (Join-Path $dir '.mu-install') -Raw -ErrorAction SilentlyContinue);\r\n");
@@ -258,11 +261,7 @@ pub fn run(profile_path: &Path, mode: RemoveMode) -> Result<()> {
                 return Ok(());
             }
             // Stop the live processor and wait for its mutex before MSI removal.
-            let _ = crate::ipc::send_command(
-                &["quit".to_string()],
-                &crate::config::ipc_token_path(profile_path),
-                None,
-            );
+            let _ = crate::ipc::stop_processor(profile_path, std::time::Duration::from_secs(8));
             let mut guard = None;
             for _ in 0..50 {
                 if let Ok(Some(g)) = crate::instance::acquire(crate::instance::INSTANCE_MUTEX_NAME) {
@@ -318,13 +317,10 @@ pub fn run(profile_path: &Path, mode: RemoveMode) -> Result<()> {
         };
         let remove_files = mode == RemoveMode::Remove && installed;
 
-        // Ask a running live processor to quit, then wait for the single-instance
-        // mutex so its exit save can finish before files are removed.
-        let _ = crate::ipc::send_command(
-            &["quit".to_string()],
-            &crate::config::ipc_token_path(profile_path),
-            None,
-        );
+        // Ask a running live processor to stop (IPC quit plus the local
+        // stop-request file), then wait for the single-instance mutex so its
+        // exit save can finish before files are removed.
+        let _ = crate::ipc::stop_processor(profile_path, std::time::Duration::from_secs(8));
         let mut guard = None;
         for _ in 0..50 {
             if let Ok(Some(g)) = crate::instance::acquire(crate::instance::INSTANCE_MUTEX_NAME) {
@@ -426,6 +422,8 @@ mod tests {
         assert!(script.contains("$waitPid = 4242"));
         assert!(script.contains("O''Brien"));
         assert!(script.contains("Remove-Item -LiteralPath $dir -Recurse -Force"));
+        assert!(script.contains("Win32_Process"));
+        assert!(script.contains("Stop-Process"));
         assert!(script.contains(r"'C:\Temp\mu-uninstall.ps1'"));
         assert!(script.contains("for ($i = 0; $i -lt 900; $i++)"));
         assert!(script.contains("for ($i = 0; $i -lt 240; $i++)"));

@@ -2,6 +2,38 @@
 
 Tracking board for **Microphone Utilities**. See [README.md](README.md) for usage and [AGENTS.md](AGENTS.md) for agent notes, architecture, invariants, and verification recipes.
 
+## v1.2.3 correctness and release-honesty fixes (complete; publish tracked below)
+
+v1.2.3 fixes broken stop/update/uninstall/setup paths, updater checksum staging, enrollment geometry, settings/CSV/CLI behavior, the models test, NOT ME scoring, and the offline start fade. It also brings all version numbers, counts, docs, and the web preview to 1.2.3 and updates AGENTS.md and docs/RELEASE_CHECKLIST.md. All code items are implemented and checked; the GitHub release publish item is marked when the workflow completes.
+
+### Stop, update, uninstall, setup, autostart
+
+- [x] **Unified stop without `ipc-control`:** `processor.stop` request file beside the profile, polled by the control loop; `ipc::stop_processor` tries IPC quit + writes the stop file + waits for the mutex; GUI, tray, updater, uninstaller, and setup use it; `StopRequestGuard` clears stale requests. Removing `ipc-control` keeps the processor running.
+- [x] **Portable ZIP updater hash fixed:** verifies the ZIP, verifies the extracted EXE against the inner `SHA256SUMS.txt` when present, stores the EXE's own SHA-256 in `pending.json` (not the ZIP hash), and keeps the pre-swap re-check in the PowerShell helper.
+- [x] **Updater cleanup and metadata:** old staged `.exe`/`.msi` files are removed after a successful stage; `is_msi` accepts `.msi` file names for legacy entries; `update install` skips stopping the processor when no newer staged update exists; failed GUI processor-stop attempts use 5 s retry backoff (scheduling errors show once until manual Install update now).
+- [x] **Setup EXE install-kind reporting:** `.mu-install` marker `<version>#<pid>-<nanos>` classifies as `setup`; `info` reports `setup` instead of generic `installed` (updater/doctor already treated any non-empty marker as installed; doctor now reuses the classifier).
+- [x] **Uninstall cleanup:** uninstall cleanup script and setup fallback kill processes whose `ExecutablePath` starts with the install dir.
+- [x] **Autostart fixes:** launch args strip bare `ui`/`run`; `autostart-mode.txt` marker is written/removed and used as `current_mode` fallback.
+- [x] **Tray/GUI fixes:** tray Start/Stop/Restart work without IPC; tray helper exits after `tray-ui` is uninstalled; legacy shortcut migration runs once (`legacy-shortcuts.migrated`) with a bounded child wait; diagnostics test version strings updated.
+
+### Audio, profile, models, IPC
+
+- [x] **Enrollment/label geometry:** `audio::enroll`, `learn_from_wav_with_config`, and live loopback learning use the configured `fft_len`/`hop`.
+- [x] **NOT ME scoring:** relative not-me term `sigmoid((1.5 - x_me)/0.24) * sigmoid((x_not - x_me + 0.05) * 8.0)` and band-likeness not-me term `sigmoid((llr + 0.2) * 3.0)`; regression test `not_me_labels_keep_own_voice_high_and_reject_other_voice`; own median 0.807 vs TV 0.040, quality 81/100.
+- [x] **Offline pre-roll fade fixed:** zero pre-roll for `process`/`bench`; `Processor::process_frame_preroll` runs the synthesis path for boundary frames and restores adaptive analysis state; regression test `process_wav_does_not_fade_in_the_start`; bench tests updated.
+- [x] **Models test rewritten:** real DSP features from deterministic synthetic speech and room noise with separation assertions; `models info` wording updated; output values 0.706/0.654 vs 0.113/0.142 (speaker) and 0.673 vs 0.114 (VAD), 90 frames each.
+- [x] **IPC fixes:** `SwitchProfile` validates target with `profiles::load_named`; `finish_response` errors on `error:` replies; `ReloadSettings` spawns loopback when newly enabled.
+- [x] **Debug capture/loopback:** pre-AEC `raw_accum` feeds debug raw WAVs; loopback bit-depth log uses `state.bits`.
+
+### CLI, settings, docs, versions, tests
+
+- [x] **Settings cleanup:** `Config::write_clean` used by `settings --reset` and `--export` (unknown keys dropped; `future_key` 0 hits); `settings --json --check` prints checks and JSON.
+- [x] **CLI gating/output:** `bench` requires `offline-processing`; `process --csv` quiet single-file and folder CSV rows only.
+- [x] **Version consistency:** Cargo.toml/Cargo.lock/installer project/README/RELEASE_NOTES/issue template/web preview/docs/scripts at 1.2.3; web preview demo 1.2.3 with next 1.2.4 and self-test expectations updated.
+- [x] **Docs consistency:** AGENTS.md v1.2.3 addendum; docs/RELEASE_CHECKLIST.md expanded with version-bump, updater-safety, checksum-publishing, and Windows-runtime checks; README doctor (15 normally / 16th `ipc-live` when token exists), models test, stop-without-IPC, and updater checksum wording; docs/AUDIO_QUALITY.md refreshed v1.2.3 numbers; docs/KNOWN_LIMITATIONS.md updated; TODO.md updated.
+- [x] **Checks:** Linux `cargo test --locked` = 161 main + 11 setup passed, 0 failed, 4 ignored; Windows cross-target `cargo check --locked --target x86_64-pc-windows-gnu --features tray --bins --tests` passed; `python3 scripts/train_ai_models.py --check` passed; `node --check web-test/*.js` passed; CLI smoke checks passed (`info`, `settings --json --check`, `settings --reset`/`--export`, `process --csv`, `models test`, `profile score`, `bench` gate, `doctor` 12 passed/3 warnings/0 failed); bench numbers refreshed; ignored `debug_isolation_contrast` passed.
+- [ ] **Publish:** push `main`; release workflow builds and smoke-tests setup EXE, MSI, ZIP, three `.sha256` files, and `SHA256SUMS.txt`, then publishes v1.2.3. Verify all 7 assets and recompute SHA-256 hashes against the published checksum files.
+
 ## v1.2.2 neural fixes, core-process fixes, setup EXE, and 100+ improvements (complete)
 
 v1.2.2 fixes the two broken areas reported by users — the neural isolation/VAD stages and the core background processor start path — restores the self-extracting `setup.exe` alongside the MSI and portable ZIP, retrains both neural models on real DSP fixture features, and adds a large batch of CLI, DSP, audio, GUI, packaging, and diagnostics improvements. All items below are implemented; the publish item is marked when the release workflow completes.
@@ -46,13 +78,13 @@ v1.2.2 fixes the two broken areas reported by users — the neural isolation/VAD
 - [x] **New `noise status [--json]` command lists saved per-device noise floors with the active key, learned bands, EMA and age.**
 - [x] **New `noise reset [--all] [--json]` command removes the active or all saved noise floors, backs up the store, and explains the live IPC reset.**
 - [x] **New `models info [--json]` command shows runtime source/active state and built-in model dimensions, activations and scales.**
-- [x] **New `models test [--model FILE] [--vad-model FILE] [--json]` command validates model checksum/header and runs inference on a synthetic speech-like frame.**
+- [x] **New `models test [--model FILE] [--vad-model FILE] [--json]` command validates model checksum/header and runs inference on real DSP features (rewritten in v1.2.3; see above).**
 - [x] **New `info [--json]` command prints version, OS/arch, compiled capabilities, install kind, executable and data paths.**
 - [x] **`doctor` adds a `daemon-log` check (size and recent error lines).**
 - [x] **`doctor` adds a `profile-dir` writability check.**
 - [x] **`doctor` adds a `latency` geometry check (FFT, hop, overlap, lookahead).**
 - [x] **`doctor` adds an `autostart` state check (core/tray/off).**
-- [x] **`doctor` adds a live IPC `ping` probe when a token exists.**
+- [x] **`doctor` adds a live IPC `ping` probe when a token exists (16th check; 15 checks print without a token).**
 - [x] **Doctor debug-capture check now reports snippet count and bytes through `diagnostics::debug_snippet_summary`.**
 - [x] **`settings --path` prints all settings, profile, features, noise, token and debug paths.**
 - [x] **`settings --export FILE` writes validated effective settings.**

@@ -840,6 +840,9 @@ struct TrayHelperApp {
     last_feature_refresh: Instant,
     last_poll: Instant,
     last_snapshot: Option<HelperSnapshot>,
+    /// False once the optional tray-ui feature is uninstalled; the event loop
+    /// then exits so no invisible helper stays running.
+    tray_ui_installed: bool,
 }
 
 impl TrayHelperApp {
@@ -917,6 +920,7 @@ impl TrayHelperApp {
         let now = features::now_unix();
         match features::FeatureState::load_or_default(&self.profile_path, now) {
             Ok(state) => {
+                self.tray_ui_installed = state.is_installed("tray-ui");
                 let flags = helper_flags(&state, now);
                 if force || flags != self.flags {
                     self.flags = flags;
@@ -1002,14 +1006,10 @@ impl TrayHelperApp {
         HelperSnapshot {
             status_text,
             start_text: if running { tr("tray.stop") } else { tr("tray.start") }.to_string(),
-            // Starting the core without live control would leave it running
-            // with no way for the tray to stop or control it.
-            start_enabled: if running {
-                control
-            } else {
-                self.flags.ipc_installed
-            },
-            restart_enabled: running && control,
+            // Start and Stop work with or without live IPC control: Stop uses
+            // the local stop-request file.
+            start_enabled: true,
+            restart_enabled: running,
             controls_enabled: control,
             auto_level_enabled: control && self.flags.auto_level_installed,
             presence_enabled: control && self.flags.presence_installed,
@@ -1075,15 +1075,8 @@ impl TrayHelperApp {
         if !instance::exists(instance::INSTANCE_MUTEX_NAME) {
             return;
         }
-        if self.flags.ipc_installed {
-            let token = config::ipc_token_path(&self.profile_path);
-            let _ = ipc::request_command(&["quit".to_string()], &token, None);
-        }
-        let deadline = Instant::now() + Duration::from_millis(1800);
-        while Instant::now() < deadline
-            && instance::exists(instance::INSTANCE_MUTEX_NAME)
-        {
-            std::thread::sleep(Duration::from_millis(80));
+        if let Err(e) = ipc::stop_processor(&self.profile_path, Duration::from_secs(4)) {
+            eprintln!("[Microphone Utilities] tray helper could not stop the processor: {:#}", e);
         }
     }
 
@@ -1099,10 +1092,8 @@ impl TrayHelperApp {
     fn toggle_processor(&mut self) {
         if self.running {
             self.stop_core_and_wait();
-        } else if self.flags.ipc_installed {
-            if let Err(e) = spawn_core_daemon(&self.profile_path, false, None) {
-                eprintln!("[Microphone Utilities] tray helper could not start the processor: {:#}", e);
-            }
+        } else if let Err(e) = spawn_core_daemon(&self.profile_path, false, None) {
+            eprintln!("[Microphone Utilities] tray helper could not start the processor: {:#}", e);
         }
         self.last_poll = Instant::now() - Duration::from_secs(1);
         self.last_snapshot = None;
@@ -1154,6 +1145,11 @@ impl ApplicationHandler<UserEvent> for TrayHelperApp {
             Instant::now() + Duration::from_millis(200),
         ));
         self.refresh_flags(false);
+        if !self.tray_ui_installed {
+            // The tray-ui feature was uninstalled while the helper was running.
+            event_loop.exit();
+            return;
+        }
         self.poll_status(false);
         self.apply_snapshot(false);
         self.refresh_profiles_menu(false);
@@ -1444,6 +1440,7 @@ pub fn run_tray_helper(
         last_feature_refresh: Instant::now(),
         last_poll: Instant::now() - Duration::from_secs(1),
         last_snapshot: None,
+        tray_ui_installed: true,
     };
     app.poll_status(true);
     app.apply_snapshot(true);

@@ -195,11 +195,18 @@ fn legacy_shortcut_migration_script() -> &'static str {
     "$ErrorActionPreference='SilentlyContinue'; $w=New-Object -ComObject WScript.Shell; foreach ($f in @((Join-Path ([Environment]::GetFolderPath('Programs')) 'Microphone Utilities.lnk'), (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Microphone Utilities.lnk'))) { if (Test-Path -LiteralPath $f) { $s=$w.CreateShortcut($f); if ($s.Arguments -match '(^|\\s)--(mode\\s+tray|tray-helper)') { $s.Arguments=''; $s.Save() } } }"
 }
 
-fn migrate_legacy_shortcuts() {
+fn migrate_legacy_shortcuts(profile_path: &std::path::Path) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // Run the PowerShell shortcut rewrite at most once per data folder.
+        // It is a migration for old `--mode tray` shortcuts, not a per-launch
+        // step; spawning PowerShell on every window open slowed startup.
+        let marker = profile_path.with_file_name("legacy-shortcuts.migrated");
+        if marker.exists() {
+            return;
+        }
         let mut cmd = Command::new("powershell");
         cmd.args([
             "-NoProfile",
@@ -209,8 +216,30 @@ fn migrate_legacy_shortcuts() {
             "-Command",
             legacy_shortcut_migration_script(),
         ]);
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
         cmd.creation_flags(CREATE_NO_WINDOW);
-        let _ = cmd.output();
+        if let Ok(mut child) = cmd.spawn() {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                    Err(_) => break,
+                }
+            }
+            let _ = child.try_wait();
+            if child.try_wait().ok().flatten().is_none() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        let _ = std::fs::write(&marker, b"done");
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = profile_path;
     }
 }
 
@@ -219,7 +248,7 @@ pub fn run(profile_path: PathBuf) -> Result<()> {
         focus_existing_window();
         return Ok(());
     };
-    migrate_legacy_shortcuts();
+    migrate_legacy_shortcuts(&profile_path);
     let initial_cfg = Config::load(&config::settings_path(&profile_path)).unwrap_or_default();
     let initial_icon_hex = crate::app_icon::resolve_icon_hex(&initial_cfg);
     let options = eframe::NativeOptions {
@@ -1275,6 +1304,9 @@ struct GuiApp {
     status_result: Arc<Mutex<Option<Result<String, String>>>>,
     last_gui_update_check: Instant,
     update_close_scheduled: bool,
+    /// Earliest time to retry an automatic immediate update install after a
+    /// failure (so a still-stopping processor does not block every frame).
+    update_retry_after: Option<Instant>,
     /// Set by the "Install update now" button: install the staged update as
     /// soon as possible regardless of the selected timing.
     install_update_now: bool,
@@ -1374,6 +1406,7 @@ impl GuiApp {
             status_result: Arc::new(Mutex::new(None)),
             last_gui_update_check: Instant::now() - Duration::from_secs(60),
             update_close_scheduled: false,
+            update_retry_after: None,
             install_update_now: false,
         };
         app.refresh_devices();
@@ -1752,7 +1785,7 @@ impl GuiApp {
         if !self.state.is_installed("ipc-control") {
             self.live_status = None;
             self.live_message = Some(
-                "The processor is running. Install 'Live IPC control' in Features to see telemetry and stop it from this app."
+                "The processor is running. Install 'Live IPC control' in Features to see live telemetry and live controls. Stop still works without it."
                     .to_string(),
             );
             return;
@@ -1942,24 +1975,14 @@ impl GuiApp {
         if !self.live_running && !core_running {
             return Ok(());
         }
-        if !self.state.is_installed("ipc-control") {
-            return Err(anyhow!(
-                "The processor is still running. Stop it on the Home page before installing the update."
-            ));
-        }
-        let token = config::ipc_token_path(&self.profile_path);
-        let _ = ipc::request_command(&["quit".to_string()], &token, None);
-        let deadline = Instant::now() + Duration::from_secs(8);
-        while Instant::now() < deadline
-            && crate::instance::exists(crate::instance::INSTANCE_MUTEX_NAME)
-        {
-            std::thread::sleep(Duration::from_millis(120));
-        }
-        if crate::instance::exists(crate::instance::INSTANCE_MUTEX_NAME) {
-            return Err(anyhow!(
-                "The processor is still shutting down. Try installing the update again in a moment."
-            ));
-        }
+        // Works with or without the optional ipc-control feature: the helper
+        // tries IPC quit and also writes the local stop-request file.
+        ipc::stop_processor(&self.profile_path, Duration::from_secs(12)).map_err(|e| {
+            anyhow!(
+                "The processor is still shutting down. Try installing the update again in a moment. ({:#})",
+                e
+            )
+        })?;
         self.live_running = false;
         Ok(())
     }
@@ -1969,6 +1992,9 @@ impl GuiApp {
     /// and report failures as an error banner.
     fn try_install_now(&mut self, ctx: &egui::Context) {
         if self.update_close_scheduled {
+            return;
+        }
+        if self.update_retry_after.is_some_and(|t| Instant::now() < t) {
             return;
         }
         if !self.state.is_installed("auto-update") || self.update.pending_version.is_none() {
@@ -1984,7 +2010,8 @@ impl GuiApp {
             return;
         }
         if let Err(e) = self.stop_processor_for_update() {
-            self.update_close_scheduled = true;
+            // Keep trying on a short back-off instead of giving up until restart.
+            self.update_retry_after = Some(Instant::now() + Duration::from_secs(5));
             self.error = Some(format!("Could not install update: {:#}", e));
             self.status = None;
             return;
@@ -1994,6 +2021,7 @@ impl GuiApp {
             Ok(true) => {
                 self.update_close_scheduled = true;
                 self.install_update_now = false;
+                self.update_retry_after = None;
                 self.stop_monitor_silent();
                 self.allow_close = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -2275,7 +2303,7 @@ impl GuiApp {
                     let settings_path = config::settings_path(&profile_path);
                     let cfg = Config::load(&settings_path)?;
                     let mut profile = VoiceProfile::load_or_default(&profile_path)?;
-                    crate::audio::enroll(cfg.input.as_deref(), &mut profile, seconds, None)?;
+                    crate::audio::enroll(cfg.input.as_deref(), &cfg, &mut profile, seconds, None)?;
                     profile.save(&profile_path)?;
                     features::mark_features_used(
                         &profile_path,
@@ -2421,6 +2449,7 @@ impl GuiApp {
                 }
                 self.install_update_now = true;
                 self.update_close_scheduled = false;
+                self.update_retry_after = None;
                 Ok("Installing update...".to_string())
             })(),
             Action::SetAccent(hex) => self
@@ -3438,17 +3467,13 @@ impl GuiApp {
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    let can_stop = self.live_running
-                        && self.state.is_installed("ipc-control");
+                    let can_stop = self.live_running;
                     // The audio processor can start without Live IPC control; IPC
-                    // only adds live telemetry and Stop from this window.
+                    // only adds live telemetry and live controls. Stop uses the
+                    // local stop-request file when IPC is unavailable.
                     let can_start = !self.live_running && self.enroll.is_none();
                     if secondary_button(ui, p, i18n::t(&lang, "common.stop"), can_stop)
-                        .on_hover_text(if self.state.is_installed("ipc-control") {
-                            "Stop the background processor."
-                        } else {
-                            "Install 'Live IPC control' to stop the processor here."
-                        })
+                        .on_hover_text("Stop the background processor.")
                         .clicked()
                     {
                         actions.push(Action::StopProcessor);
@@ -6962,24 +6987,12 @@ fn run_stop_processor(profile_path: &Path) -> Result<String> {
     if !crate::instance::exists(crate::instance::INSTANCE_MUTEX_NAME) {
         return Ok("The processor is not running.".to_string());
     }
-    let token = config::ipc_token_path(profile_path);
-    ipc::request_command(&["quit".to_string()], &token, None).map_err(|e| {
-        anyhow!(
-            "Could not stop the processor: {:#}. If 'Live IPC control' is uninstalled, reinstall it in Features and try again.",
-            e
-        )
+    // Works with or without the optional ipc-control feature: tries IPC quit
+    // and also writes the local stop-request file.
+    ipc::stop_processor(profile_path, Duration::from_secs(6)).map_err(|e| {
+        anyhow!("Could not stop the processor: {:#}. Try Stop again in a moment.", e)
     })?;
-    let deadline = Instant::now() + Duration::from_secs(4);
-    while Instant::now() < deadline && crate::instance::exists(crate::instance::INSTANCE_MUTEX_NAME) {
-        std::thread::sleep(Duration::from_millis(120));
-    }
-    if crate::instance::exists(crate::instance::INSTANCE_MUTEX_NAME) {
-        Err(anyhow!(
-            "The processor is still shutting down. Try Stop again in a moment."
-        ))
-    } else {
-        Ok("Processor stopped.".to_string())
-    }
+    Ok("Processor stopped.".to_string())
 }
 
 fn read_log_tail(path: &Path) -> String {
@@ -7922,13 +7935,13 @@ mod tests {
         let state = FeatureState::default();
         let text = diagnostics_summary(
             &cfg,
-            "1.2.2",
+            "1.2.3",
             true,
             true,
             Some((82, "good")),
             &state,
         );
-        assert!(text.contains("version: 1.2.2"));
+        assert!(text.contains("version: 1.2.3"));
         assert!(text.contains("processor_running: true"));
         assert!(text.contains("profile_quality: 82/100 (good)"));
         assert!(text.contains("isolation: 0.75"));

@@ -10,7 +10,7 @@ param(
     [string]$OutputDir = ""
 )
 
-# Packages the three v1.2.2 release assets:
+# Packages the three v1.2.3 release assets:
 #   microphone-utilities-v<version>-windows-x64-setup.exe (self-extracting installer)
 #   microphone-utilities-v<version>-windows-x64.msi       (WiX installer)
 #   microphone-utilities-v<version>-windows-x64.zip       (portable full app: window + tray)
@@ -21,7 +21,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 if ($Version -notmatch '^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$') {
-    throw "Invalid -Version '$Version': expected semantic version like 1.2.2"
+    throw "Invalid -Version '$Version': expected semantic version like 1.2.3"
 }
 
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {

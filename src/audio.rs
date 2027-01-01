@@ -261,7 +261,13 @@ pub fn open_capture(input: Option<&str>, capacity_frames: usize) -> Result<(cpal
     Ok((stream, captured, sample_rate, name))
 }
 
-pub fn enroll(input: Option<&str>, profile: &mut VoiceProfile, seconds: u32, sample_out: Option<PathBuf>) -> Result<()> {
+pub fn enroll(
+    input: Option<&str>,
+    cfg: &Config,
+    profile: &mut VoiceProfile,
+    seconds: u32,
+    sample_out: Option<PathBuf>,
+) -> Result<()> {
     // Guard against a 0-second or many-hour capture request.
     let seconds = seconds.clamp(1, 300);
     println!("Enrolling from default/best input device...");
@@ -286,7 +292,8 @@ pub fn enroll(input: Option<&str>, profile: &mut VoiceProfile, seconds: u32, sam
         println!("Saved sample to {}", out.display());
     }
 
-    let mut proc = Processor::new(Config::default(), profile.clone());
+    // Use the configured FFT geometry so enrolled features match live ones.
+    let mut proc = Processor::new(cfg.clone(), profile.clone());
     let frame = proc.fft_len();
     let hop = proc.hop();
     let mut i = 0usize;
@@ -540,6 +547,9 @@ pub struct BatchSummary {
 pub struct BatchOptions {
     /// Walk sub-folders (output files keep their relative folder structure).
     pub recursive: bool,
+    /// Suppress per-file progress lines on stdout (used with `--csv` so output
+    /// is machine-readable).
+    pub quiet: bool,
 }
 
 impl BatchSummary {
@@ -701,8 +711,10 @@ pub fn process_wav_directory_with(
             continue;
         }
         let target = unique_batch_output_path(&target_dir, file);
-        println!("[{}/{}] {}", idx + 1, total, file.file_name().unwrap_or_default().to_string_lossy());
-        match process_wav(file, &target, profile, config.clone()) {
+        if !options.quiet {
+            println!("[{}/{}] {}", idx + 1, total, file.file_name().unwrap_or_default().to_string_lossy());
+        }
+        match process_wav_with_options(file, &target, profile, config.clone(), options.quiet) {
             Ok(()) => {
                 summary.succeeded += 1;
                 summary.processed.push((file.clone(), target));
@@ -722,6 +734,18 @@ pub fn process_wav(
     out_path: &PathBuf,
     profile: &VoiceProfile,
     config: Config,
+) -> Result<()> {
+    process_wav_with_options(in_path, out_path, profile, config, false)
+}
+
+/// Like [`process_wav`], with an option to suppress the progress line (used
+/// by `process --csv` so stdout stays valid CSV).
+pub fn process_wav_with_options(
+    in_path: &PathBuf,
+    out_path: &PathBuf,
+    profile: &VoiceProfile,
+    config: Config,
+    quiet: bool,
 ) -> Result<()> {
     let (mono, in_rate) = read_wav_mono(in_path)?;
     const WORK_RATE: u32 = 48000;
@@ -752,18 +776,33 @@ pub fn process_wav(
 
     let mut input = vec![0.0f32; fft_len];
     let mut out_hop = vec![0.0f32; hop];
-    let mut processed: Vec<f32> = Vec::with_capacity(work.len() + hop);
 
-    // Zero-pad the final partial frame so the whole input tail is processed.
+    // Pre-roll with `fft_len - hop` zeros so the overlap-add pipeline is warmed
+    // up before the first real sample. Without this the first `fft_len - hop`
+    // output samples fade in from silence (768 samples at the default 1024/256).
+    // The warm-up samples are dropped again, and the last partial frame is
+    // zero-padded so the whole input tail is processed.
+    let warmup = fft_len.saturating_sub(hop);
+    let mut padded = Vec::with_capacity(warmup + work.len());
+    padded.resize(warmup, 0.0f32);
+    padded.extend_from_slice(&work);
+    let mut processed: Vec<f32> = Vec::with_capacity(padded.len() + hop);
     let mut i = 0usize;
-    while i < work.len() {
-        let n = (work.len() - i).min(fft_len);
-        input[..n].copy_from_slice(&work[i..i + n]);
+    while i < padded.len() {
+        let n = (padded.len() - i).min(fft_len);
+        input[..n].copy_from_slice(&padded[i..i + n]);
         input[n..].fill(0.0);
-        proc.process_frame(&input, WORK_RATE, &mut out_hop);
+        if i < warmup {
+            // Zero-padded boundary frame: warm the overlap-add only, without
+            // letting the artificial silence skew noise-floor learning.
+            proc.process_frame_preroll(&input, WORK_RATE, &mut out_hop);
+        } else {
+            proc.process_frame(&input, WORK_RATE, &mut out_hop);
+        }
         processed.extend_from_slice(&out_hop);
         i += hop;
     }
+    processed.drain(0..warmup.min(processed.len()));
     processed.truncate(work.len());
 
     let mut back = Resampler::new(WORK_RATE, in_rate);
@@ -773,11 +812,13 @@ pub fn process_wav(
     output.truncate(mono.len());
     write_wav_mono(out_path, in_rate, &output)?;
 
-    println!(
-        "Processed {} -> {} ({} Hz, {} frames, avg {:.1} us/frame, last voice_prob={:.2})",
-        in_path.display(), out_path.display(), in_rate,
-        proc.frames_processed, proc.avg_processing_us, proc.last_voice_prob
-    );
+    if !quiet {
+        println!(
+            "Processed {} -> {} ({} Hz, {} frames, avg {:.1} us/frame, last voice_prob={:.2})",
+            in_path.display(), out_path.display(), in_rate,
+            proc.frames_processed, proc.avg_processing_us, proc.last_voice_prob
+        );
+    }
     Ok(())
 }
 
@@ -871,6 +912,9 @@ impl AudioRing {
 /// All per-stream scratch state for the input callback; allocated once before streaming.
 struct InputChain {
     in_accum: Vec<f32>,
+    /// Pre-AEC mono samples kept in step with `in_accum`, so debug capture's
+    /// `*-raw.wav` really is the raw microphone signal.
+    raw_accum: Vec<f32>,
     frame_buf: Vec<f32>,
     hop_out: Vec<f32>,
     scratch: Vec<f32>,
@@ -1222,6 +1266,7 @@ fn run_live_once(
         + 16;
     let mut chain = InputChain {
         in_accum: Vec::with_capacity(fft_len + 1),
+        raw_accum: Vec::with_capacity(fft_len + 1),
         frame_buf: vec![0.0; fft_len],
         hop_out: vec![0.0; hop],
         scratch: Vec::with_capacity(scratch_cap),
@@ -1475,7 +1520,7 @@ fn handle_input<I: Iterator<Item = f32>>(
         if chain.partial_ch < ch {
             continue;
         }
-        let mono = chain.partial_sum / ch as f32;
+        let raw_mono = chain.partial_sum / ch as f32;
         chain.partial_sum = 0.0;
         chain.partial_ch = 0;
         state.telemetry.in_frames.fetch_add(1, Ordering::Relaxed);
@@ -1494,16 +1539,18 @@ fn handle_input<I: Iterator<Item = f32>>(
             }
             let reference = chain.ref_buf[chain.ref_pos];
             chain.ref_pos += 1;
-            let cleaned = aec.process_sample(mono, reference);
+            let cleaned = aec.process_sample(raw_mono, reference);
             if bypass_now {
-                mono
+                raw_mono
             } else {
                 cleaned
             }
         } else {
-            mono
+            raw_mono
         };
         chain.in_accum.push(mono);
+        // Keep the pre-AEC signal so debug-capture raw WAVs are the real mic input.
+        chain.raw_accum.push(raw_mono);
 
         if chain.in_accum.len() == fft_len {
             let bypass = state.bypass.load(Ordering::Relaxed);
@@ -1525,9 +1572,10 @@ fn handle_input<I: Iterator<Item = f32>>(
             if let Some(aec) = chain.aec.as_ref() {
                 state.aec_erle_db.store(aec.erle_db().to_bits(), Ordering::Relaxed);
             }
-            // Opt-in debug capture: copy the raw/processed hop into in-memory rings.
+            // Opt-in debug capture: copy the raw (pre-AEC) / processed hop into
+            // in-memory rings.
             if let Some(debug) = state.debug.lock().as_ref() {
-                debug.push_hop(&chain.in_accum[..hop], &chain.hop_out);
+                debug.push_hop(&chain.raw_accum[..hop], &chain.hop_out);
             }
             let occupied = state.telemetry.buffered_frames.load(Ordering::Relaxed);
             chain.resampler.set_drift_correction(occupied, chain.target_frames);
@@ -1535,6 +1583,7 @@ fn handle_input<I: Iterator<Item = f32>>(
             chain.resampler.push(&chain.hop_out, &mut chain.scratch);
             push_processed_to_rb(&chain.scratch, out_channels, ring, proc, &mut chain.spatial, bypass, &state.telemetry);
             chain.in_accum.drain(..hop);
+            chain.raw_accum.drain(..hop);
         }
     }
 }
@@ -1725,6 +1774,45 @@ mod tests {
     }
 
     #[test]
+    fn process_wav_does_not_fade_in_the_start() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let in_path = dir.join(format!("mu_process_wav_start_in_{pid}.wav"));
+        let out_path = dir.join(format!("mu_process_wav_start_out_{pid}.wav"));
+        let rate = 48000u32;
+        let n = rate as usize / 2;
+        let input: Vec<f32> = (0..n)
+            .map(|i| 0.2 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / rate as f32).cos())
+            .collect();
+        write_wav_mono(&in_path, rate, &input).unwrap();
+        let cfg = Config {
+            isolation: 0.0,
+            auto_level: false,
+            presence: false,
+            gain_db: 0.0,
+            adaptive_noise_floor: false,
+            transient_suppression: false,
+            true_peak_limiter: false,
+            fft_len: 512,
+            hop: 128,
+            ..Config::default()
+        };
+        process_wav(&in_path, &out_path, &VoiceProfile::default(), cfg).unwrap();
+        let (output, _) = read_wav_mono(&out_path).unwrap();
+        let _ = std::fs::remove_file(&in_path);
+        let _ = std::fs::remove_file(&out_path);
+        let rms = |s: &[f32]| (s.iter().map(|x| x * x).sum::<f32>() / s.len().max(1) as f32).sqrt();
+        // Old code had no pre-roll: the first fft_len-hop (384) samples faded
+        // in from silence. With the zero pre-roll the start stays at full level.
+        let start_out = rms(&output[..512]);
+        let start_in = rms(&input[..512]);
+        assert!(
+            start_out > 0.85 * start_in,
+            "first 512 samples faded in: output RMS {start_out:.4} vs input {start_in:.4}"
+        );
+    }
+
+    #[test]
     fn process_wav_resamples_without_truncating_rate_or_tail() {
         let dir = std::env::temp_dir();
         let pid = std::process::id();
@@ -1868,6 +1956,7 @@ mod tests {
         let ring = Arc::new(Mutex::new(AudioRing::new(2, 48_000)));
         let mut chain = InputChain {
             in_accum: Vec::with_capacity(fft_len + 1),
+            raw_accum: Vec::with_capacity(fft_len + 1),
             frame_buf: vec![0.0; fft_len],
             hop_out: vec![0.0; hop],
             scratch: Vec::with_capacity(512),
@@ -1987,7 +2076,7 @@ mod tests {
             &out_dir,
             &profile,
             cfg.clone(),
-            BatchOptions { recursive: true },
+            BatchOptions { recursive: true, quiet: false },
         )
         .unwrap();
         assert_eq!(summary.total, 2, "output folder must be skipped");
@@ -2007,7 +2096,7 @@ mod tests {
             &out_dir,
             &profile,
             cfg,
-            BatchOptions { recursive: true },
+            BatchOptions { recursive: true, quiet: false },
         )
         .unwrap();
         assert_eq!(summary2.total, 2);
@@ -2031,6 +2120,7 @@ mod tests {
         let ring = Arc::new(Mutex::new(AudioRing::new(2, 48_000)));
         let mut chain = InputChain {
             in_accum: Vec::with_capacity(fft_len + 1),
+            raw_accum: Vec::with_capacity(fft_len + 1),
             frame_buf: vec![0.0; fft_len],
             hop_out: vec![0.0; hop],
             scratch: Vec::with_capacity(512),
