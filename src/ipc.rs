@@ -215,7 +215,39 @@ fn handle_lines(
     if !cmd_raw.is_empty() {
         state.ipc_used.store(true, Ordering::SeqCst);
     }
-    let response = if cmd == "status" || cmd == "stats" {
+    let response = if cmd == "ping" {
+        format!("pong version={}", env!("CARGO_PKG_VERSION"))
+    } else if cmd == "version" {
+        format!("version={}", env!("CARGO_PKG_VERSION"))
+    } else if cmd == "latency" {
+        let p = processor.lock();
+        let fft = p.config.fft_len;
+        let hop = p.config.hop;
+        // Algorithmic lookahead: one analysis window minus one hop, at 48 kHz.
+        let lookahead_ms = (fft.saturating_sub(hop)) as f32 / 48.0;
+        let t = &state.telemetry;
+        format!(
+            "latency fft={} hop={} overlap={}x lookahead_ms={:.1} measured_ms={:.1} buffered={} peak_buf={} underruns={}",
+            fft,
+            hop,
+            if hop == 0 { 0 } else { fft / hop },
+            lookahead_ms,
+            t.latency_us.load(Ordering::Relaxed) as f32 / 1000.0,
+            t.buffered_frames.load(Ordering::Relaxed),
+            t.peak_buffered_frames.load(Ordering::Relaxed),
+            t.underruns.load(Ordering::Relaxed),
+        )
+    } else if cmd == "features" || cmd == "features-list" {
+        match crate::features::FeatureState::load_or_default(
+            &state.profile_path,
+            crate::features::now_unix(),
+        ) {
+            Ok(feature_state) => format!("features={}", feature_state.installed.join(",")),
+            Err(e) => format!("features unavailable: {:#}", e),
+        }
+    } else if cmd == "help" {
+        "commands: status, stats, ping, version, latency, features-list, noise-status, noise-reset, profiles, profile NAME, profile-save NAME, me, not-me, label me|not-me, bypass [on|off], gain N, isolation N, auto-level on|off, presence on|off, presence-strength N, reload, quit".into()
+    } else if cmd == "status" || cmd == "stats" {
         let p = processor.lock();
         let t = &state.telemetry;
         let pitch = p.last_pitch.unwrap_or(0.0);
@@ -288,7 +320,7 @@ fn handle_lines(
             Err(_) => "control channel closed".into(),
         }
     } else {
-        "unknown command (try: me, not-me, label me|not-me, bypass, gain N, isolation N, auto-level on|off, presence on|off, presence-strength N, noise-reset, noise-status, profile NAME, profile-save NAME, profiles, status, quit)".into()
+        "unknown command (try `help`: me, not-me, label me|not-me, bypass [on|off], gain N, isolation N, auto-level on|off, presence on|off, presence-strength N, noise-reset, noise-status, profile NAME, profile-save NAME, profiles, features-list, latency, ping, version, reload, status, quit)".into()
     };
     responses.push(response);
     responses
@@ -337,7 +369,7 @@ fn handle_tcp_connection(
 pub fn request_command(args: &[String], token_path: &Path, token_override: Option<&str>) -> Result<String> {
     if args.is_empty() {
         return Err(anyhow!(
-            "usage: microphone-utilities send <me|not-me|bypass|gain N|isolation N|auto-level on|off|presence on|off|presence-strength N|noise-reset|noise-status|profile NAME|profile-save NAME|profiles|status|quit>"
+            "usage: microphone-utilities send <me|not-me|bypass [on|off]|gain N|isolation N|auto-level on|off|presence on|off|presence-strength N|noise-reset|noise-status|profile NAME|profile-save NAME|profiles|features-list|latency|ping|version|reload|help|status|quit>"
         ));
     }
     if args.iter().any(|a| a.contains(['\r', '\n'])) {
@@ -522,6 +554,10 @@ pub fn parse_command(line: &str) -> Option<ControlMsg> {
             _ => None,
         },
         ("bypass", 1) | ("toggle", 1) => Some(ControlMsg::ToggleBypass),
+        ("bypass", 2) => parse_bool(&parts[1].to_ascii_lowercase()).map(ControlMsg::SetBypass),
+        ("reload", 1) | ("reload-settings", 1) | ("reload_settings", 1) => {
+            Some(ControlMsg::ReloadSettings)
+        }
         ("gain", 2) => parse_num(parts[1]).map(ControlMsg::SetGainDb),
         ("isolation", 2) => parse_num(parts[1]).map(ControlMsg::SetIsolation),
         ("auto-level", 2) | ("auto_level", 2) => {
@@ -904,6 +940,11 @@ mod tests {
         assert!(matches!(parse_command("me"), Some(ControlMsg::LabelMe)));
         assert!(matches!(parse_command("LABEL not-me"), Some(ControlMsg::LabelNotMe)));
         assert!(matches!(parse_command("bypass"), Some(ControlMsg::ToggleBypass)));
+        assert!(matches!(parse_command("bypass on"), Some(ControlMsg::SetBypass(true))));
+        assert!(matches!(parse_command("BYPASS off"), Some(ControlMsg::SetBypass(false))));
+        assert_eq!(parse_command("bypass maybe"), None);
+        assert!(matches!(parse_command("reload"), Some(ControlMsg::ReloadSettings)));
+        assert!(matches!(parse_command("reload-settings"), Some(ControlMsg::ReloadSettings)));
         assert!(matches!(parse_command("gain -12.5"), Some(ControlMsg::SetGainDb(v)) if v == -12.5));
         assert!(matches!(parse_command("isolation 0.5"), Some(ControlMsg::SetIsolation(v)) if v == 0.5));
         assert!(matches!(parse_command("auto-level off"), Some(ControlMsg::SetAutoLevel(false))));
@@ -978,6 +1019,55 @@ mod tests {
         // SID strings with unusual characters are reduced to a safe pipe suffix.
         let odd = pipe_name_for("S-1-5\\bad name");
         assert!(!odd.contains(' ') && odd.contains("S-1-5badname"));
+    }
+
+    #[test]
+    fn extended_ipc_commands_respond_and_parse_bypass_modes() {
+        let dir = std::env::temp_dir().join(format!("mu_ipc_ext_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let profile = dir.join("profile.toml");
+        let state = SharedState::new(profile);
+        let (tx, rx) = crossbeam_channel::bounded(8);
+        let processor = Arc::new(Mutex::new(Processor::new(
+            crate::config::Config::default(),
+            crate::profile::VoiceProfile::default(),
+        )));
+        let token = "secret";
+        let ask = |line: &str| {
+            let lines = vec!["auth secret".to_string(), line.to_string()];
+            handle_lines(&lines, token, &state, &tx, &processor)
+                .get(1)
+                .cloned()
+                .unwrap_or_default()
+        };
+        assert!(ask("ping").starts_with("pong version="));
+        assert!(ask("version").starts_with("version="));
+        let latency = ask("latency");
+        assert!(latency.starts_with("latency fft="), "got {latency}");
+        assert!(latency.contains("hop="));
+        assert!(latency.contains("lookahead_ms="));
+        assert!(ask("features-list").starts_with("features="));
+        let help = ask("help");
+        assert!(help.contains("reload") && help.contains("ping"));
+        assert_eq!(ask("reload"), "ok");
+        assert_eq!(ask("bypass on"), "ok");
+        let mut got = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            got.push(msg);
+        }
+        assert!(got.iter().any(|m| matches!(m, ControlMsg::ReloadSettings)));
+        assert!(got.iter().any(|m| matches!(m, ControlMsg::SetBypass(true))));
+        // Unauthenticated requests are rejected before any command runs.
+        let bad = handle_lines(
+            &["auth wrong".to_string(), "ping".to_string()],
+            token,
+            &state,
+            &tx,
+            &processor,
+        );
+        assert_eq!(bad, vec!["auth failed".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

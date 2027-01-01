@@ -158,3 +158,25 @@ mod tests {
         assert!(acquire(&name).unwrap().is_some(), "mutex should be reusable after drop");
     }
 }
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stubs_are_permissive_and_never_report_a_live_instance() {
+        // Non-Windows builds do not implement a cross-process single-instance
+        // guard; acquire and lock_wait always succeed so callers never block.
+        let name = "Local\\MicrophoneUtilitiesTest-stub";
+        assert!(!exists(name));
+        let first = acquire(name).unwrap();
+        let second = acquire(name).unwrap();
+        assert!(first.is_some() && second.is_some());
+        drop(first);
+        assert!(!exists(name));
+        let lock = lock_wait(name, 0).unwrap();
+        assert!(lock.is_some());
+        let _second_lock = lock_wait(name, 0).unwrap();
+        assert!(lock.is_some());
+    }
+}

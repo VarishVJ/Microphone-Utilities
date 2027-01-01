@@ -693,6 +693,7 @@ struct HelperSnapshot {
     status_text: String,
     start_text: String,
     start_enabled: bool,
+    restart_enabled: bool,
     controls_enabled: bool,
     auto_level_enabled: bool,
     presence_enabled: bool,
@@ -752,7 +753,7 @@ fn spawn_core_daemon(
         };
         return Err(anyhow!("could not start the background processor: {}", detail));
     }
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + Duration::from_secs(12);
     while Instant::now() < deadline
         && !instance::exists(instance::INSTANCE_MUTEX_NAME)
     {
@@ -761,8 +762,20 @@ fn spawn_core_daemon(
     if instance::exists(instance::INSTANCE_MUTEX_NAME) {
         Ok(())
     } else {
+        let tail = std::fs::read_to_string(log_path)
+            .map(|text| {
+                let chars: Vec<char> = text.chars().collect();
+                let start = chars.len().saturating_sub(600);
+                chars[start..].iter().collect::<String>()
+            })
+            .unwrap_or_default();
+        let detail = if tail.trim().is_empty() {
+            String::new()
+        } else {
+            format!("\n\nRecent log:\n{}", tail.trim())
+        };
         Err(anyhow!(
-            "The processor did not start. Open the app to check your audio devices."
+            "The processor did not start. Open the app to check your audio devices.{detail}"
         ))
     }
 }
@@ -809,6 +822,7 @@ struct TrayHelperApp {
     gain_db: f32,
     status_item: MenuItem,
     start_stop_item: MenuItem,
+    restart_item: MenuItem,
     bypass_item: CheckMenuItem,
     auto_level_item: CheckMenuItem,
     presence_item: CheckMenuItem,
@@ -862,6 +876,7 @@ impl TrayHelperApp {
         self.open_item.set_text(tr("tray.open"));
         self.status_item.set_text(tr("tray.processor_stopped"));
         self.start_stop_item.set_text(tr("tray.start"));
+        self.restart_item.set_text(tr("tray.restart"));
         self.bypass_item.set_text(tr("tray.bypass"));
         self.auto_level_item.set_text(tr("tray.auto_level"));
         self.presence_item.set_text(tr("tray.presence"));
@@ -965,7 +980,7 @@ impl TrayHelperApp {
             tr("tray.processor_running").to_string()
         };
         let rec_count = self.flags.rec_count;
-        let tooltip = if self.flags.rec_enabled && rec_count > 0 {
+        let mut tooltip = if self.flags.rec_enabled && rec_count > 0 {
             let key = if rec_count == 1 {
                 "tray.tooltip_unused_one"
             } else {
@@ -977,6 +992,13 @@ impl TrayHelperApp {
         } else {
             tr("tray.tooltip_stopped").to_string()
         };
+        let log_path = self
+            .profile_path
+            .parent()
+            .map(|p| p.join("daemon.log").display().to_string())
+            .unwrap_or_else(|| "daemon.log".to_string());
+        tooltip.push('\n');
+        tooltip.push_str(&crate::i18n::fmt(lang, "tray.log_path", &[("path", &log_path)]));
         HelperSnapshot {
             status_text,
             start_text: if running { tr("tray.stop") } else { tr("tray.start") }.to_string(),
@@ -987,6 +1009,7 @@ impl TrayHelperApp {
             } else {
                 self.flags.ipc_installed
             },
+            restart_enabled: running && control,
             controls_enabled: control,
             auto_level_enabled: control && self.flags.auto_level_installed,
             presence_enabled: control && self.flags.presence_installed,
@@ -1010,6 +1033,7 @@ impl TrayHelperApp {
         self.status_item.set_text(snap.status_text.as_str());
         self.start_stop_item.set_text(snap.start_text.as_str());
         self.start_stop_item.set_enabled(snap.start_enabled);
+        self.restart_item.set_enabled(snap.restart_enabled);
         self.bypass_item.set_enabled(snap.controls_enabled);
         self.bypass_item.set_checked(snap.bypass_checked);
         self.auto_level_item.set_enabled(snap.auto_level_enabled);
@@ -1142,6 +1166,25 @@ impl ApplicationHandler<UserEvent> for TrayHelperApp {
                 match id {
                     "helper_open" => self.open_app(),
                     "helper_toggle" => self.toggle_processor(),
+                    "helper_restart" => {
+                        self.stop_core_and_wait();
+                        // Give the old processor a moment to release the instance
+                        // mutex before launching the replacement.
+                        let deadline = Instant::now() + Duration::from_secs(4);
+                        while Instant::now() < deadline
+                            && instance::exists(instance::INSTANCE_MUTEX_NAME)
+                        {
+                            std::thread::sleep(Duration::from_millis(80));
+                        }
+                        if let Err(e) = spawn_core_daemon(&self.profile_path, false, None) {
+                            eprintln!(
+                                "[Microphone Utilities] tray helper could not restart the processor: {:#}",
+                                e
+                            );
+                        }
+                        self.last_poll = Instant::now() - Duration::from_secs(1);
+                        self.last_snapshot = None;
+                    }
                     "helper_quit" => {
                         self.stop_and_exit(event_loop);
                         return;
@@ -1300,6 +1343,7 @@ pub fn run_tray_helper(
         None,
     );
     let start_stop_item = MenuItem::with_id("helper_toggle", tr("tray.start"), true, None);
+    let restart_item = MenuItem::with_id("helper_restart", tr("tray.restart"), false, None);
     let bypass_item = CheckMenuItem::new(tr("tray.bypass"), false, false, None);
     let auto_level_item = CheckMenuItem::new(tr("tray.auto_level"), flags.auto_level_installed, true, None);
     let presence_item = CheckMenuItem::new(tr("tray.presence"), flags.presence_installed, true, None);
@@ -1343,6 +1387,7 @@ pub fn run_tray_helper(
         &status_item,
         &PredefinedMenuItem::separator(),
         &start_stop_item,
+        &restart_item,
         &bypass_item,
         &auto_level_item,
         &presence_item,
@@ -1381,6 +1426,7 @@ pub fn run_tray_helper(
         gain_db: 0.0,
         status_item,
         start_stop_item,
+        restart_item,
         bypass_item,
         auto_level_item,
         presence_item,

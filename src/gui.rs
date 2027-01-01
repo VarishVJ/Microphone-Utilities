@@ -1093,6 +1093,11 @@ enum Action {
     SetLanguage(String),
     SaveProfile(String),
     UseProfile(String),
+    ReloadProfile,
+    InstallAllFeatures,
+    RemoveOptionalFeatures,
+    ResetSoundSettings,
+    ApplyPreset(String),
 }
 
 impl Action {
@@ -1125,6 +1130,11 @@ impl Action {
                 | Action::SetLanguage(_)
                 | Action::SaveProfile(_)
                 | Action::UseProfile(_)
+                | Action::ReloadProfile
+                | Action::InstallAllFeatures
+                | Action::RemoveOptionalFeatures
+                | Action::ResetSoundSettings
+                | Action::ApplyPreset(_)
         )
     }
 }
@@ -1237,6 +1247,19 @@ struct GuiApp {
     named_profiles: Vec<crate::profiles::NamedProfile>,
     /// Recent live voice-probability values for the Home sparkline.
     live_history: std::collections::VecDeque<f32>,
+    /// Recent live VAD and isolation-gain values for the Home timeline.
+    live_vad_history: std::collections::VecDeque<f32>,
+    live_gain_history: std::collections::VecDeque<f32>,
+    /// Cached profile quality (score, grade) from the last profile reload.
+    profile_quality: Option<(u8, &'static str)>,
+    /// F1 keyboard-shortcuts overlay open.
+    help_open: bool,
+    /// Session-only reduced-motion preference (no persisted Config field).
+    reduced_motion: bool,
+    /// Features page search filter.
+    feature_filter: String,
+    /// Two-click confirmation for "Reset sound settings".
+    confirm_reset_settings: bool,
     /// Scrollable content rectangle from the previous frame (autoscroll hit test).
     scroll_rect: Option<egui::Rect>,
     /// Recommendation values last loaded into the form, used to submit only
@@ -1334,6 +1357,13 @@ impl GuiApp {
             profile_name_input: String::new(),
             named_profiles: Vec::new(),
             live_history: std::collections::VecDeque::new(),
+            live_vad_history: std::collections::VecDeque::new(),
+            live_gain_history: std::collections::VecDeque::new(),
+            profile_quality: None,
+            help_open: false,
+            reduced_motion: false,
+            feature_filter: String::new(),
+            confirm_reset_settings: false,
             scroll_rect: None,
             rec_loaded_enabled: true,
             rec_loaded_days: 30,
@@ -1589,11 +1619,18 @@ impl GuiApp {
             Ok(profile) => {
                 self.profile_trained = profile.is_trained();
                 self.profile_summary = profile.summary(&self.profile_path);
+                let quality = profile.quality();
+                self.profile_quality = if self.profile_trained {
+                    Some((quality.score, quality.grade))
+                } else {
+                    None
+                };
                 self.profile_pitch_min = profile.me_pitch_min;
                 self.profile_pitch_max = profile.me_pitch_max;
             }
             Err(e) => {
                 self.profile_trained = false;
+                self.profile_quality = None;
                 self.profile_summary.clear();
                 self.profile_pitch_min = 85.0;
                 self.profile_pitch_max = 320.0;
@@ -1697,6 +1734,9 @@ impl GuiApp {
             self.live_running = false;
             self.live_status = None;
             self.live_message = None;
+            self.live_history.clear();
+            self.live_vad_history.clear();
+            self.live_gain_history.clear();
             return;
         }
         let running = crate::instance::exists(crate::instance::INSTANCE_MUTEX_NAME);
@@ -1705,6 +1745,8 @@ impl GuiApp {
             self.live_status = None;
             self.live_message = None;
             self.live_history.clear();
+            self.live_vad_history.clear();
+            self.live_gain_history.clear();
             return;
         }
         if !self.state.is_installed("ipc-control") {
@@ -1720,8 +1762,16 @@ impl GuiApp {
                 Ok(line) => match ipc::parse_status_line(&line) {
                     Some(status) => {
                         self.live_history.push_back(status.voice_prob.clamp(0.0, 1.0));
-                        while self.live_history.len() > 96 {
-                            self.live_history.pop_front();
+                        self.live_vad_history.push_back(status.vad.clamp(0.0, 1.0));
+                        self.live_gain_history.push_back(status.iso_gain.clamp(0.0, 1.0));
+                        for history in [
+                            &mut self.live_history,
+                            &mut self.live_vad_history,
+                            &mut self.live_gain_history,
+                        ] {
+                            while history.len() > 96 {
+                                history.pop_front();
+                            }
                         }
                         self.live_status = Some(status);
                         self.live_message = None;
@@ -1783,7 +1833,7 @@ impl GuiApp {
         }
         cmd.spawn()
             .map_err(|e| anyhow!("could not start the tray helper: {e}"))?;
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(8);
         while Instant::now() < deadline && !crate::instance::exists(name) {
             std::thread::sleep(Duration::from_millis(80));
         }
@@ -2081,7 +2131,8 @@ impl GuiApp {
         if crate::instance::exists(crate::instance::INSTANCE_MUTEX_NAME) {
             return Ok("Microphone Utilities is already running.".to_string());
         }
-        features::require_installed(&self.profile_path, "ipc-control")?;
+        // IPC is optional for the audio engine: it only enables live control.
+        // Never block Start processor on the ipc-control feature.
         if self.bg_busy.load(Ordering::SeqCst) {
             return Ok("Please wait for the current operation to finish.".to_string());
         }
@@ -2545,14 +2596,27 @@ impl GuiApp {
                         cfg.close_to_tray = true;
                     }
                 })?;
-                Ok(format!(
-                    "Setup mode set to {}.",
-                    match choice.as_str() {
-                        "full" => "full app",
-                        "tray" => "tray only",
-                        _ => "background processor only",
+                // Refresh the installed set now: the Start processor path reads
+                // the feature state and must see the new preset immediately.
+                self.state = features::FeatureState::load_or_default(&self.profile_path, now)?;
+                let label = match choice.as_str() {
+                    "full" => "full app",
+                    "tray" => "tray only",
+                    _ => "background processor only",
+                };
+                // The core and tray presets both run the background processor,
+                // so start it right away. Without this the user closes the
+                // window after setup and nothing processes audio.
+                if matches!(choice_owned.as_str(), "core" | "tray") {
+                    match self.start_processor() {
+                        Ok(start_msg) => Ok(format!("Setup mode set to {label}. {start_msg}")),
+                        Err(e) => Ok(format!(
+                            "Setup mode set to {label}, but the processor could not start yet: {e:#}. Use Start processor on the Home page after fixing the issue."
+                        )),
                     }
-                ))
+                } else {
+                    Ok(format!("Setup mode set to {label}."))
+                }
             })(),
             Action::ReopenSetup => self
                 .update_settings(|cfg| cfg.setup_choice.clear())
@@ -2594,6 +2658,85 @@ impl GuiApp {
                         "Start with Windows set to core with a tray icon.".to_string()
                     }
                 })
+            })(),
+            Action::ReloadProfile => (|| {
+                self.reload_profile();
+                Ok("Reloaded the voice profile from disk.".to_string())
+            })(),
+            Action::InstallAllFeatures => (|| {
+                let ids: Vec<String> = features::available_ids();
+                let msg = features::install_features(&self.profile_path, &ids, now)?;
+                Ok(msg)
+            })(),
+            Action::RemoveOptionalFeatures => (|| {
+                let keep: Vec<String> = features::catalog()
+                    .iter()
+                    .filter(|f| f.available && f.core && self.state.is_installed(f.id))
+                    .map(|f| f.id.to_string())
+                    .collect();
+                let msg = features::set_installed_features(&self.profile_path, &keep, now)?;
+                Ok(msg)
+            })(),
+            Action::ResetSoundSettings => (|| {
+                self.confirm_reset_settings = false;
+                let fresh = Config::default();
+                self.update_settings(|cfg| {
+                    let keep_language = cfg.language.clone();
+                    let keep_theme = cfg.theme.clone();
+                    let keep_accent = cfg.accent.clone();
+                    let keep_icon = cfg.icon_accent.clone();
+                    let keep_bg = cfg.custom_bg.clone();
+                    let keep_card = cfg.custom_card.clone();
+                    let keep_profile = cfg.profile_name.clone();
+                    let keep_setup = cfg.setup_choice.clone();
+                    let keep_close = cfg.close_to_tray;
+                    *cfg = fresh.clone();
+                    cfg.language = keep_language;
+                    cfg.theme = keep_theme;
+                    cfg.accent = keep_accent;
+                    cfg.icon_accent = keep_icon;
+                    cfg.custom_bg = keep_bg;
+                    cfg.custom_card = keep_card;
+                    cfg.profile_name = keep_profile;
+                    cfg.setup_choice = keep_setup;
+                    cfg.close_to_tray = keep_close;
+                })?;
+                if self.live_running
+                    && self.state.is_installed("ipc-control")
+                    && ipc::request_command(
+                        &["reload".to_string()],
+                        &config::ipc_token_path(&self.profile_path),
+                        None,
+                    )
+                    .is_ok()
+                {
+                    Ok("Sound settings reset to defaults and applied to the running processor.".to_string())
+                } else {
+                    Ok("Sound settings reset to defaults.".to_string())
+                }
+            })(),
+            Action::ApplyPreset(id) => (|| {
+                let (label, isolation, noise_strength, ml_strength) = preset_values(&id)
+                    .ok_or_else(|| anyhow!("unknown preset '{}'", id))?;
+                self.update_settings(|cfg| {
+                    cfg.isolation = isolation;
+                    cfg.adaptive_noise_floor = true;
+                    cfg.adaptive_noise_strength = noise_strength;
+                    cfg.ml_strength = ml_strength;
+                })?;
+                let applied = self.live_running
+                    && self.state.is_installed("ipc-control")
+                    && ipc::request_command(
+                        &["reload".to_string()],
+                        &config::ipc_token_path(&self.profile_path),
+                        None,
+                    )
+                    .is_ok();
+                if applied {
+                    Ok(format!("Preset '{label}' applied to the running processor."))
+                } else {
+                    Ok(format!("Preset '{label}' saved."))
+                }
             })(),
         };
         // Neural/AEC/loopback controls save automatically, so apply them to a
@@ -3297,20 +3440,30 @@ impl GuiApp {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let can_stop = self.live_running
                         && self.state.is_installed("ipc-control");
-                    let can_start = !self.live_running
-                        && self.enroll.is_none()
-                        && self.state.is_installed("ipc-control");
-                    if secondary_button(ui, p, i18n::t(&lang, "common.stop"), can_stop).clicked() {
+                    // The audio processor can start without Live IPC control; IPC
+                    // only adds live telemetry and Stop from this window.
+                    let can_start = !self.live_running && self.enroll.is_none();
+                    if secondary_button(ui, p, i18n::t(&lang, "common.stop"), can_stop)
+                        .on_hover_text(if self.state.is_installed("ipc-control") {
+                            "Stop the background processor."
+                        } else {
+                            "Install 'Live IPC control' to stop the processor here."
+                        })
+                        .clicked()
+                    {
                         actions.push(Action::StopProcessor);
                     }
-                    if primary_button(ui, p, i18n::t(&lang, "common.start"), can_start).clicked() {
+                    if primary_button(ui, p, i18n::t(&lang, "common.start"), can_start)
+                        .on_hover_text("Start the background audio processor with the current settings.")
+                        .clicked()
+                    {
                         actions.push(Action::StartProcessor);
                     }
                 });
             });
             if !self.state.is_installed("ipc-control") {
                 ui.add_space(10.0);
-                ui.colored_label(p.warning, i18n::t(&lang, "home.ipc_missing"));
+                ui.colored_label(p.warning, i18n::t(&lang, "home.start_hint_no_ipc"));
             } else if self.live_running {
                 ui.add_space(10.0);
                 ui.label(
@@ -3323,6 +3476,34 @@ impl GuiApp {
                 ui.add_space(10.0);
                 ui.colored_label(p.warning, msg);
             }
+            ui.add_space(14.0);
+            ui.label(
+                egui::RichText::new(i18n::t(&lang, "home.presets"))
+                    .size(13.5)
+                    .color(p.muted),
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                for (id, key, tip) in [
+                    ("noisy", "home.preset_noisy", "Isolation 0.75, noise gate 0.90, neural 0.80"),
+                    ("voices", "home.preset_voices", "Isolation 1.00, noise gate 0.85, neural 0.90"),
+                    ("quiet", "home.preset_quiet", "Isolation 0.45, noise gate 0.35, neural 0.50"),
+                ] {
+                    if compact_button(ui, p, i18n::t(&lang, key), true)
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        actions.push(Action::ApplyPreset(id.to_string()));
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(i18n::t(&lang, "home.preset_hint"))
+                    .size(12.5)
+                    .color(p.faint),
+            );
             if let Some(st) = self.live_status.clone() {
                 ui.add_space(18.0);
                 ui.separator();
@@ -3368,11 +3549,13 @@ impl GuiApp {
                     &format!("{:.1} dBFS", st.rms_dbfs),
                 );
                 ui.add_space(8.0);
-                history_sparkline(
+                timeline_sparkline(
                     ui,
                     p,
                     &self.live_history,
-                    i18n::t(&lang, "calibration.voice_prob"),
+                    &self.live_vad_history,
+                    &self.live_gain_history,
+                    i18n::t(&lang, "home.timeline"),
                 );
                 ui.add_space(12.0);
                 ui.horizontal_wrapped(|ui| {
@@ -3784,6 +3967,25 @@ impl GuiApp {
             )
             .show(ctx, |ui| {
                 ui.set_width(560.0);
+                // Number keys choose a setup mode without a mouse.
+                let key_choice = if ui.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Num1)
+                }) {
+                    Some("full")
+                } else if ui.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Num2)
+                }) {
+                    Some("tray")
+                } else if ui.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Num3)
+                }) {
+                    Some("core")
+                } else {
+                    None
+                };
+                if let Some(choice) = key_choice {
+                    actions.push(Action::ChooseSetup(choice.to_string()));
+                }
                 ui.label(title_text(i18n::t(&lang, "setup.title"), 22.0, p.heading));
                 ui.add_space(6.0);
                 ui.add(
@@ -3795,11 +3997,14 @@ impl GuiApp {
                     .wrap(),
                 );
                 ui.add_space(16.0);
-                for (id, title_key, desc_key, recommended) in [
+                for (index, (id, title_key, desc_key, recommended)) in [
                     ("full", "setup.full", "setup.full_desc", true),
                     ("tray", "setup.tray", "setup.tray_desc", false),
                     ("core", "setup.core", "setup.core_desc", false),
-                ] {
+                ]
+                .into_iter()
+                .enumerate()
+                {
                     let frame = egui::Frame::new()
                         .fill(p.input)
                         .stroke(egui::Stroke::new(1.0_f32, p.border_strong))
@@ -3809,6 +4014,7 @@ impl GuiApp {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
+                            badge(ui, p, &format!("{}", index + 1), p.accent_soft, p.text);
                             ui.label(title_text(i18n::t(&lang, title_key), 16.0, p.heading));
                             if recommended {
                                 badge(
@@ -3850,6 +4056,12 @@ impl GuiApp {
                     }
                     ui.add_space(8.0);
                 }
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(i18n::t(&lang, "setup.shortcuts_hint"))
+                        .size(13.0)
+                        .color(p.muted),
+                );
             });
     }
 
@@ -3890,8 +4102,73 @@ impl GuiApp {
                 });
             });
         });
+        ui.add_space(14.0);
+        card(ui, p, |ui| {
+            let all = features::catalog();
+            let available_count = all.iter().filter(|f| f.available).count();
+            let installed_count = all
+                .iter()
+                .filter(|f| f.available && self.state.is_installed(f.id))
+                .count();
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.feature_filter)
+                        .hint_text(i18n::t(&lang, "features.filter_hint"))
+                        .desired_width(260.0),
+                );
+                ui.label(
+                    egui::RichText::new(i18n::fmt(
+                        &lang,
+                        "features.count",
+                        &[
+                            ("installed", &installed_count.to_string()),
+                            ("total", &available_count.to_string()),
+                        ],
+                    ))
+                    .size(13.0)
+                    .color(p.muted),
+                );
+            });
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                if compact_button(
+                    ui,
+                    p,
+                    i18n::t(&lang, "features.install_all"),
+                    installed_count < available_count,
+                )
+                .clicked()
+                {
+                    actions.push(Action::InstallAllFeatures);
+                }
+                let optional_installed = all
+                    .iter()
+                    .any(|f| f.available && !f.core && self.state.is_installed(f.id));
+                if compact_button(
+                    ui,
+                    p,
+                    i18n::t(&lang, "features.remove_optional"),
+                    optional_installed,
+                )
+                .clicked()
+                {
+                    actions.push(Action::RemoveOptionalFeatures);
+                }
+            });
+        });
         ui.add_space(18.0);
+        let filter = self.feature_filter.trim().to_ascii_lowercase();
+        let mut shown = 0usize;
         for f in features::catalog() {
+            if !filter.is_empty() {
+                let hay = format!("{} {} {}", f.name, f.id, f.description).to_ascii_lowercase();
+                if !hay.contains(&filter) {
+                    continue;
+                }
+            }
+            shown += 1;
             let installed = self.state.is_installed(f.id);
             card(ui, p, |ui| {
                 // Title and identifier on their own line, badges on a separate
@@ -4001,6 +4278,15 @@ impl GuiApp {
             });
             ui.add_space(16.0);
         }
+        if shown == 0 {
+            card(ui, p, |ui| {
+                ui.label(
+                    egui::RichText::new(i18n::t(&lang, "features.none_match"))
+                        .size(14.0)
+                        .color(p.muted),
+                );
+            });
+        }
     }
 
     fn draw_updates(
@@ -4019,6 +4305,21 @@ impl GuiApp {
         );
         card(ui, p, |ui| {
             ui.label(title_text(i18n::t(&lang, "updates.status"), 17.0, p.heading));
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(i18n::fmt(
+                    &lang,
+                    "updates.current",
+                    &[("v", &self.update.current_version)],
+                ))
+                .size(13.0)
+                .color(p.muted),
+            );
+            ui.label(
+                egui::RichText::new(i18n::t(&lang, "updates.channel"))
+                    .size(13.0)
+                    .color(p.muted),
+            );
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 if self.update.busy() {
@@ -4674,6 +4975,101 @@ impl GuiApp {
 
         ui.add_space(18.0);
         card(ui, p, |ui| {
+            ui.label(title_text(i18n::t(&lang, "settings.diagnostics_title"), 17.0, p.heading));
+            ui.add_space(5.0);
+            ui.label(
+                egui::RichText::new(i18n::t(&lang, "settings.diagnostics_desc"))
+                    .size(14.0)
+                    .color(p.muted),
+            );
+            ui.add_space(14.0);
+            let data_dir = self
+                .profile_path
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("."));
+            let log_path = data_dir.join("daemon.log");
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+                if compact_button(ui, p, i18n::t(&lang, "settings.open_data_folder"), true)
+                    .clicked()
+                {
+                    if let Err(e) = open_path_in_file_manager(&data_dir) {
+                        self.error = Some(format!("Could not open the data folder: {e:#}"));
+                    }
+                }
+                if compact_button(ui, p, i18n::t(&lang, "settings.open_log"), log_path.exists())
+                    .clicked()
+                {
+                    if let Err(e) = open_path_in_file_manager(&log_path) {
+                        self.error = Some(format!("Could not open the daemon log: {e:#}"));
+                    }
+                }
+                if compact_button(
+                    ui,
+                    p,
+                    i18n::t(&lang, "settings.copy_diagnostics"),
+                    true,
+                )
+                .clicked()
+                {
+                    let summary = diagnostics_summary(
+                        &self.cfg,
+                        &self.update.current_version,
+                        self.live_running,
+                        self.profile_trained,
+                        self.profile_quality,
+                        &self.state,
+                    );
+                    ui.ctx().copy_text(summary);
+                    let msg = i18n::t(&lang, "settings.diagnostics_copied").to_string();
+                    self.flash(msg);
+                }
+                if compact_button(ui, p, i18n::t(&lang, "settings.keyboard_help"), true)
+                    .clicked()
+                {
+                    self.help_open = true;
+                }
+            });
+            ui.add_space(14.0);
+            if toggle_row(
+                ui,
+                p,
+                self.reduced_motion,
+                true,
+                i18n::t(&lang, "settings.reduced_motion"),
+                i18n::t(&lang, "settings.reduced_motion_desc"),
+            )
+            .clicked()
+            {
+                self.reduced_motion = !self.reduced_motion;
+            }
+            ui.add_space(14.0);
+            ui.separator();
+            ui.add_space(12.0);
+            let confirm = self.confirm_reset_settings;
+            let label = if confirm {
+                i18n::t(&lang, "settings.reset_confirm")
+            } else {
+                i18n::t(&lang, "settings.reset_sound")
+            };
+            if secondary_button(ui, p, label, true).clicked() {
+                if confirm {
+                    actions.push(Action::ResetSoundSettings);
+                } else {
+                    self.confirm_reset_settings = true;
+                }
+            }
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(i18n::t(&lang, "settings.reset_sound_desc"))
+                    .size(13.0)
+                    .color(p.muted),
+            );
+        });
+
+        ui.add_space(18.0);
+        card(ui, p, |ui| {
             ui.label(title_text(i18n::t(&lang, "settings.about"), 17.0, p.heading));
             ui.add_space(5.0);
             ui.label(
@@ -4685,6 +5081,18 @@ impl GuiApp {
                 .size(14.0)
                 .color(p.muted),
             );
+            if let Some((score, grade)) = self.profile_quality {
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(i18n::fmt(
+                        &lang,
+                        "calibration.quality",
+                        &[("score", &score.to_string()), ("grade", grade)],
+                    ))
+                    .size(13.0)
+                    .color(p.muted),
+                );
+            }
             ui.add_space(4.0);
             ui.label(
                 egui::RichText::new(i18n::t(&lang, "settings.credits_text"))
@@ -4744,6 +5152,27 @@ impl GuiApp {
                     .size(14.0)
                     .color(p.muted),
             );
+            ui.add_space(10.0);
+            match self.profile_quality {
+                Some((score, grade)) => {
+                    ui.label(
+                        egui::RichText::new(i18n::fmt(
+                            &lang,
+                            "calibration.quality",
+                            &[("score", &score.to_string()), ("grade", grade)],
+                        ))
+                        .size(14.0)
+                        .color(if score >= 60 { p.success } else { p.warning }),
+                    );
+                }
+                None => {
+                    ui.label(
+                        egui::RichText::new(i18n::t(&lang, "calibration.quality_none"))
+                            .size(14.0)
+                            .color(p.muted),
+                    );
+                }
+            }
             ui.add_space(14.0);
             if let Some(st) = self.live_status.clone() {
                 let prob = st.voice_prob.clamp(0.0, 1.0);
@@ -4863,6 +5292,10 @@ impl GuiApp {
                     .size(14.0)
                     .color(p.muted),
             );
+            ui.add_space(10.0);
+            if compact_button(ui, p, i18n::t(&lang, "calibration.reload_profile"), true).clicked() {
+                actions.push(Action::ReloadProfile);
+            }
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
@@ -4950,20 +5383,22 @@ fn stat_tile(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str) {
         });
 }
 
-/// Small live voice-probability sparkline shown on the Home page so recent
-/// changes are visible at a glance, not only the current value.
-fn history_sparkline(
+/// Live Home timeline sparkline: voice probability (accent), VAD (green), and
+/// isolation gain (amber) over the last ~10 seconds of status polls.
+fn timeline_sparkline(
     ui: &mut egui::Ui,
     p: &Palette,
-    history: &std::collections::VecDeque<f32>,
+    voice: &std::collections::VecDeque<f32>,
+    vad: &std::collections::VecDeque<f32>,
+    gain: &std::collections::VecDeque<f32>,
     label: &str,
 ) {
-    if history.len() < 2 {
+    if voice.len() < 2 && vad.len() < 2 && gain.len() < 2 {
         return;
     }
     ui.label(egui::RichText::new(label).size(13.0).color(p.muted));
     let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width().max(120.0), 44.0),
+        egui::vec2(ui.available_width().max(120.0), 48.0),
         egui::Sense::hover(),
     );
     let painter = ui.painter();
@@ -4974,17 +5409,26 @@ fn history_sparkline(
         egui::Stroke::new(1.0_f32, p.border),
         egui::StrokeKind::Inside,
     );
-    let n = history.len();
-    let mut points = Vec::with_capacity(n);
-    for (i, value) in history.iter().enumerate() {
-        let x = rect.left() + 4.0 + (rect.width() - 8.0) * (i as f32 / (n - 1) as f32);
-        let y = rect.bottom() - 4.0 - (rect.height() - 8.0) * value.clamp(0.0, 1.0);
-        points.push(egui::pos2(x, y));
-    }
-    painter.add(egui::Shape::line(
-        points,
-        egui::Stroke::new(2.0_f32, p.accent),
-    ));
+    let draw_series = |history: &std::collections::VecDeque<f32>, color: egui::Color32| {
+        if history.len() < 2 {
+            return;
+        }
+        let n = history.len();
+        let mut points = Vec::with_capacity(n);
+        for (i, value) in history.iter().enumerate() {
+            let x =
+                rect.left() + 4.0 + (rect.width() - 8.0) * (i as f32 / (n - 1) as f32);
+            let y = rect.bottom() - 4.0 - (rect.height() - 8.0) * value.clamp(0.0, 1.0);
+            points.push(egui::pos2(x, y));
+        }
+        painter.add(egui::Shape::line(
+            points,
+            egui::Stroke::new(1.8_f32, color),
+        ));
+    };
+    draw_series(gain, p.warning);
+    draw_series(vad, p.success);
+    draw_series(voice, p.accent);
 }
 
 /// Horizontal pitch scale (60-500 Hz) that highlights the trained profile's
@@ -6488,7 +6932,10 @@ fn run_start_processor(profile_path: &Path) -> Result<String> {
             detail
         ));
     }
-    let deadline = Instant::now() + Duration::from_secs(4);
+    // First launch (opening the audio device, loading models, reading the
+    // profile) can take longer than a few seconds on a busy or slow PC, so wait
+    // up to 12 s before reporting failure.
+    let deadline = Instant::now() + Duration::from_secs(12);
     while Instant::now() < deadline && !crate::instance::exists(crate::instance::INSTANCE_MUTEX_NAME) {
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -6631,7 +7078,8 @@ impl eframe::App for GuiApp {
             let now_time = ctx.input(|i| i.time);
             let dt = (now_time - scroll.last_time).clamp(0.0, 0.1);
             scroll.last_time = now_time;
-            autoscroll_dy = autoscroll_velocity(pos.y - scroll.origin.y) * dt as f32;
+            let speed_scale = if self.reduced_motion { 0.5 } else { 1.0 };
+            autoscroll_dy = autoscroll_velocity(pos.y - scroll.origin.y) * dt as f32 * speed_scale;
             if autoscroll_dy.abs() > 0.001 {
                 ctx.request_repaint();
             }
@@ -6766,6 +7214,18 @@ impl eframe::App for GuiApp {
             self.finish_tab_change(tab_before, enrollment_finished_this_frame);
         }
 
+        // F1 opens the keyboard-shortcut overlay; Esc closes it. Esc still stops
+        // an active autoscroll or color picker elsewhere in this frame.
+        if self.pick_target.is_none()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F1))
+        {
+            self.help_open = !self.help_open;
+        }
+        if self.help_open
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.help_open = false;
+        }
         // Keyboard shortcuts: Ctrl+1..6 switch pages, F5 refreshes.
         if self.pick_target.is_none() {
             let page_keys = [
@@ -6897,6 +7357,9 @@ impl eframe::App for GuiApp {
         if self.cfg.setup_choice.is_empty() {
             self.draw_setup_dialog(ctx, &p, &mut actions);
         }
+        if self.help_open {
+            self.help_open = draw_help_overlay(ctx, &p, &self.cfg.language);
+        }
         if let Some(target) = self.pick_target {
             draw_eyedropper_overlay(ctx, &p, target, self.pick_color);
         }
@@ -6922,9 +7385,158 @@ impl eframe::App for GuiApp {
             // Keep the enrollment countdown and progress bar smooth.
             ctx.request_repaint_after(Duration::from_millis(120));
         } else {
-            ctx.request_repaint_after(Duration::from_millis(if busy { 500 } else { 1000 }));
+            let interval = if self.reduced_motion {
+                if busy { 750 } else { 1500 }
+            } else if busy {
+                500
+            } else {
+                1000
+            };
+            ctx.request_repaint_after(Duration::from_millis(interval));
         }
     }
+
+}
+
+/// F1 quick-help overlay. Rendered as a floating window over the active page;
+/// returns false when the Close button was clicked so the caller can hide it.
+fn draw_help_overlay(ctx: &egui::Context, p: &Palette, lang: &str) -> bool {
+    let mut close = false;
+    egui::Window::new(i18n::t(lang, "help.title"))
+        .id(egui::Id::new("mu_help_overlay"))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            ui.set_width(430.0);
+            for key in [
+                "help.line_tabs",
+                "help.line_refresh",
+                "help.line_escape",
+                "help.line_autoscroll",
+                "help.line_setup",
+                "help.line_preset",
+            ] {
+                ui.label(
+                    egui::RichText::new(format!("• {}", i18n::t(lang, key)))
+                        .size(14.0)
+                        .color(p.text),
+                );
+                ui.add_space(4.0);
+            }
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(i18n::t(lang, "help.close"))
+                    .size(13.0)
+                    .color(p.muted),
+            );
+            ui.add_space(6.0);
+            if compact_button(ui, p, i18n::t(lang, "window.close"), true).clicked() {
+                close = true;
+            }
+        });
+    !close
+}
+
+/// Preset name plus (isolation, adaptive noise strength, neural strength) for
+/// the Home quick-preset buttons.
+fn preset_values(id: &str) -> Option<(&'static str, f32, f32, f32)> {
+    match id {
+        "noisy" => Some(("Noisy room", 0.75, 0.90, 0.80)),
+        "voices" => Some(("Other voices / TV", 1.0, 0.85, 0.90)),
+        "quiet" => Some(("Quiet room", 0.45, 0.35, 0.50)),
+        _ => None,
+    }
+}
+
+/// Launch the platform file manager for a file or folder. Only spawns the
+/// viewer; errors surface in the UI banner.
+fn open_path_in_file_manager(path: &Path) -> Result<()> {
+    if !path.exists() {
+        return Err(anyhow!("path does not exist: {}", path.display()));
+    }
+    #[cfg(windows)]
+    {
+        Command::new("explorer").arg(path).spawn()?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open").arg(path).spawn()?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open").arg(path).spawn()?;
+    }
+    Ok(())
+}
+
+/// Short plain-text diagnostics summary for the "Copy diagnostics summary"
+/// button. Never includes audio, profile frames, or tokens.
+fn diagnostics_summary(
+    cfg: &Config,
+    version: &str,
+    live_running: bool,
+    profile_trained: bool,
+    quality: Option<(u8, &'static str)>,
+    state: &FeatureState,
+) -> String {
+    use std::fmt::Write as _;
+    let installed: Vec<String> = features::catalog()
+        .iter()
+        .filter(|f| f.available && state.is_installed(f.id))
+        .map(|f| f.id.to_string())
+        .collect();
+    let mut out = String::new();
+    let _ = writeln!(out, "Microphone Utilities diagnostics");
+    let _ = writeln!(out, "version: {version}");
+    let _ = writeln!(out, "processor_running: {live_running}");
+    let _ = writeln!(out, "profile_trained: {profile_trained}");
+    match quality {
+        Some((score, grade)) => {
+            let _ = writeln!(out, "profile_quality: {score}/100 ({grade})");
+        }
+        None => {
+            let _ = writeln!(out, "profile_quality: not available");
+        }
+    }
+    let _ = writeln!(out, "isolation: {:.2}", cfg.isolation);
+    let _ = writeln!(out, "gain_db: {:.1}", cfg.gain_db);
+    let _ = writeln!(out, "auto_level: {}", cfg.auto_level);
+    let _ = writeln!(out, "presence: {} ({:.2})", cfg.presence, cfg.presence_strength);
+    let _ = writeln!(
+        out,
+        "adaptive_noise_floor: {} (strength {:.2})",
+        cfg.adaptive_noise_floor, cfg.adaptive_noise_strength
+    );
+    let _ = writeln!(
+        out,
+        "ml_enabled: {} (strength {:.2}); neural_vad: {}",
+        cfg.ml_enabled, cfg.ml_strength, cfg.neural_vad
+    );
+    let _ = writeln!(
+        out,
+        "aec_enabled: {} (taps {}); loopback_reference: {}",
+        cfg.aec_enabled, cfg.aec_taps, cfg.loopback_reference
+    );
+    let _ = writeln!(
+        out,
+        "input: {}",
+        cfg.input.as_deref().unwrap_or("system default")
+    );
+    let _ = writeln!(
+        out,
+        "output: {}",
+        cfg.output.as_deref().unwrap_or("system default")
+    );
+    let _ = writeln!(out, "language: {}; theme: {}", cfg.language, cfg.theme);
+    let _ = writeln!(out, "setup_choice: {}", cfg.setup_choice);
+    let _ = writeln!(
+        out,
+        "installed_features ({}): {}",
+        installed.len(),
+        installed.join(", ")
+    );
+    out
 }
 
 #[cfg(test)]
@@ -7282,5 +7894,54 @@ mod tests {
     fn calibration_tab_has_distinct_identity() {
         assert!(Tab::Calibration != Tab::Home);
         assert!(Tab::Calibration != Tab::Settings);
+    }
+
+    #[test]
+    fn preset_values_cover_three_modes_and_are_ordered() {
+        let noisy = preset_values("noisy").expect("noisy preset");
+        let voices = preset_values("voices").expect("voices preset");
+        let quiet = preset_values("quiet").expect("quiet preset");
+        assert_eq!(noisy.0, "Noisy room");
+        assert_eq!(voices.0, "Other voices / TV");
+        assert_eq!(quiet.0, "Quiet room");
+        assert!(voices.1 >= noisy.1 && noisy.1 > quiet.1, "isolation ordering");
+        assert!(voices.3 >= noisy.3 && noisy.3 > quiet.3, "neural ordering");
+        assert!(preset_values("unknown").is_none());
+        for (_, isolation, noise, ml) in [noisy, voices, quiet] {
+            assert!((0.0..=1.0).contains(&isolation));
+            assert!((0.0..=1.0).contains(&noise));
+            assert!((0.0..=1.0).contains(&ml));
+        }
+    }
+
+    #[test]
+    fn diagnostics_summary_has_no_audio_or_tokens() {
+        let mut cfg = Config::default();
+        cfg.isolation = 0.75;
+        cfg.language = "en".into();
+        let state = FeatureState::default();
+        let text = diagnostics_summary(
+            &cfg,
+            "1.2.2",
+            true,
+            true,
+            Some((82, "good")),
+            &state,
+        );
+        assert!(text.contains("version: 1.2.2"));
+        assert!(text.contains("processor_running: true"));
+        assert!(text.contains("profile_quality: 82/100 (good)"));
+        assert!(text.contains("isolation: 0.75"));
+        assert!(text.contains("installed_features"));
+        assert!(!text.to_lowercase().contains("token"));
+    }
+
+    #[test]
+    fn open_path_rejects_missing_paths() {
+        let missing = std::env::temp_dir().join(format!(
+            "mu-missing-path-{}-does-not-exist",
+            std::process::id()
+        ));
+        assert!(open_path_in_file_manager(&missing).is_err());
     }
 }

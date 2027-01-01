@@ -85,6 +85,8 @@ jobs:
             }
           }
           $required = @(
+            "microphone-utilities-v$env:VERSION-windows-x64-setup.exe",
+            "microphone-utilities-v$env:VERSION-windows-x64-setup.exe.sha256",
             "microphone-utilities-v$env:VERSION-windows-x64.msi",
             "microphone-utilities-v$env:VERSION-windows-x64.msi.sha256",
             "microphone-utilities-v$env:VERSION-windows-x64.zip",
@@ -129,6 +131,15 @@ jobs:
           cargo build --release --locked --features tray
           if ($LASTEXITCODE -ne 0) { throw "Release build failed" }
 
+      - name: Build setup stub
+        if: steps.existing.outputs.complete != 'true'
+        shell: pwsh
+        run: |
+          cargo build --release --locked --bin mu-setup
+          if ($LASTEXITCODE -ne 0) { throw "Setup stub build failed" }
+          $stub = ".\target\release\mu-setup.exe"
+          if (-not (Test-Path -LiteralPath $stub)) { throw "Missing built setup stub: $stub" }
+
       - name: Set up .NET SDK for WiX
         if: steps.existing.outputs.complete != 'true'
         uses: actions/setup-dotnet@v4
@@ -155,10 +166,223 @@ jobs:
             "-Version", "$env:VERSION",
             "-Exe", ".\target\release\microphone-utilities.exe",
             "-Msi", ".\target\wix\microphone-utilities-v$env:VERSION-windows-x64.msi",
+            "-SetupStub", ".\target\release\mu-setup.exe",
             "-OutputDir", "$env:RUNNER_TEMP\mu-release"
           )
           pwsh @packageArgs
           if ($LASTEXITCODE -ne 0) { throw "Release packaging failed" }
+
+      - name: Smoke-test setup EXE and uninstallers
+        if: steps.existing.outputs.complete != 'true'
+        shell: pwsh
+        run: |
+          trap { Write-Host "::error::Setup smoke test failed: $_"; throw }
+          $setup = Join-Path $env:RUNNER_TEMP "mu-release\microphone-utilities-v$env:VERSION-windows-x64-setup.exe"
+          if (-not (Test-Path -LiteralPath $setup)) { throw "Missing setup EXE: $setup" }
+
+          function Wait-ForRemoval {
+            param([string]$Path, [int]$TimeoutSeconds = 45)
+            $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+            while ((Test-Path -LiteralPath $Path) -and ((Get-Date) -lt $deadline)) {
+              Start-Sleep -Milliseconds 500
+            }
+            if (Test-Path -LiteralPath $Path) {
+              Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue | Out-Host
+              throw "Install directory was not removed: $Path"
+            }
+          }
+
+          # The setup EXE and the installed app are Windows GUI-subsystem programs,
+          # so PowerShell does not wait for them or capture their output with `&`.
+          # Start-Process -Wait -RedirectStandardOutput waits and captures logs even
+          # though no console window appears.
+          function Invoke-GuiExe {
+            param([string]$FilePath, [string[]]$ArgumentList = @())
+            $outFile = Join-Path $env:RUNNER_TEMP ("mu-out-" + [guid]::NewGuid().ToString("N") + ".txt")
+            $errFile = Join-Path $env:RUNNER_TEMP ("mu-err-" + [guid]::NewGuid().ToString("N") + ".txt")
+            $proc = Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -Wait -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+            $text = ""
+            if (Test-Path -LiteralPath $outFile) { $text += Get-Content -LiteralPath $outFile -Raw -ErrorAction SilentlyContinue }
+            if (Test-Path -LiteralPath $errFile) { $text += Get-Content -LiteralPath $errFile -Raw -ErrorAction SilentlyContinue }
+            Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue
+            [pscustomobject]@{ ExitCode = $proc.ExitCode; Output = $text }
+          }
+
+          function Install-Silent {
+            param([string]$Dir)
+            Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue
+            $r = Invoke-GuiExe -FilePath $setup -ArgumentList @("/S", "/DIR=$Dir", "/NOADDREMOVE", "/NOSTARTMENU", "/NODESKTOP")
+            if ($r.ExitCode -ne 0) { throw "Silent setup failed with exit code $($r.ExitCode): $($r.Output)" }
+            foreach ($name in @("microphone-utilities.exe", "README.md", "LICENSE", "THIRD_PARTY.md", "uninstall.cmd", ".mu-install")) {
+              if (-not (Test-Path -LiteralPath (Join-Path $Dir $name))) { throw "Installed file missing: $name" }
+            }
+            Write-Host $r.Output
+          }
+
+          function Run-UninstallCmd {
+            param([string]$Dir, [string]$Switch = "")
+            Push-Location $env:RUNNER_TEMP
+            try {
+              if (-not (Test-Path -LiteralPath (Join-Path $Dir "uninstall.ps1"))) {
+                throw "uninstall.ps1 was not installed beside uninstall.cmd"
+              }
+              if ($Switch) {
+                $out = & cmd.exe /c "`"$Dir\uninstall.cmd`" $Switch" 2>&1 | Out-String
+              } else {
+                $out = & cmd.exe /c "`"$Dir\uninstall.cmd`"" 2>&1 | Out-String
+              }
+              Write-Host $out
+              if ($LASTEXITCODE -ne 0) { throw "uninstall.cmd $Switch failed with exit code $LASTEXITCODE`: $out" }
+            } finally {
+              Pop-Location
+            }
+          }
+
+          $help = Invoke-GuiExe -FilePath $setup -ArgumentList @("--help")
+          if ($help.ExitCode -ne 0) { throw "setup --help failed with exit code $($help.ExitCode)" }
+          if (-not $help.Output.Contains("--silent")) { throw "setup --help output is missing expected options: $($help.Output)" }
+          if (-not $help.Output.Contains("/D=<path>")) { throw "setup --help output is missing the /D path option: $($help.Output)" }
+
+          # Setup must refuse a folder owned by the MSI installer and a non-empty unmarked folder.
+          $msiMarkerDir = Join-Path $env:RUNNER_TEMP "mu-smoke-msi-marker"
+          Remove-Item -LiteralPath $msiMarkerDir -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $msiMarkerDir | Out-Null
+          Set-Content -LiteralPath (Join-Path $msiMarkerDir ".mu-install") -Value "msi" -Encoding ASCII
+          $refuseMsi = Invoke-GuiExe -FilePath $setup -ArgumentList @("/S", "/DIR=$msiMarkerDir", "/NOADDREMOVE", "/NOSTARTMENU", "/NODESKTOP")
+          if ($refuseMsi.ExitCode -eq 0) { throw "Setup overwrote a folder marked as an MSI installation" }
+          if ($refuseMsi.Output -notmatch "MSI") { throw "Setup MSI-marker refusal did not explain the reason: $($refuseMsi.Output)" }
+          Remove-Item -LiteralPath $msiMarkerDir -Recurse -Force -ErrorAction SilentlyContinue
+
+          $nonEmptyDir = Join-Path $env:RUNNER_TEMP "mu-smoke-non-empty"
+          Remove-Item -LiteralPath $nonEmptyDir -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $nonEmptyDir | Out-Null
+          Set-Content -LiteralPath (Join-Path $nonEmptyDir "keep.txt") -Value "keep" -Encoding ASCII
+          $refuseNonEmpty = Invoke-GuiExe -FilePath $setup -ArgumentList @("/S", "/DIR=$nonEmptyDir", "/NOADDREMOVE", "/NOSTARTMENU", "/NODESKTOP")
+          if ($refuseNonEmpty.ExitCode -eq 0) { throw "Setup installed into a non-empty folder without a .mu-install marker" }
+          if (-not (Test-Path -LiteralPath (Join-Path $nonEmptyDir "keep.txt"))) { throw "Setup damaged an unrelated file in a non-empty folder" }
+          Remove-Item -LiteralPath $nonEmptyDir -Recurse -Force -ErrorAction SilentlyContinue
+
+          # 1) Installed exe: --version works, and --uninstall --remove-files deletes the folder.
+          $install1 = Join-Path $env:RUNNER_TEMP "mu-smoke-uninstall-exe"
+          Install-Silent $install1
+          $installedExe = Join-Path $install1 "microphone-utilities.exe"
+          $versionOutput = Invoke-GuiExe -FilePath $installedExe -ArgumentList @("--version")
+          if ($versionOutput.ExitCode -ne 0) { throw "Installed exe --version failed with exit code $($versionOutput.ExitCode)" }
+          if (-not $versionOutput.Output.Contains($env:VERSION)) {
+            throw "Installed exe reported an unexpected version: $($versionOutput.Output)"
+          }
+          $remove1 = Invoke-GuiExe -FilePath $installedExe -ArgumentList @("--uninstall", "--remove-files")
+          if ($remove1.ExitCode -ne 0) { throw "microphone-utilities --uninstall --remove-files failed with exit code $($remove1.ExitCode): $($remove1.Output)" }
+          if (-not $remove1.Output.Contains("Removed Microphone Utilities")) { throw "Unexpected remove-files output: $($remove1.Output)" }
+          Wait-ForRemoval $install1
+
+          # 2) --uninstall --keep-files removes shortcuts/registration but keeps program files.
+          $install2 = Join-Path $env:RUNNER_TEMP "mu-smoke-uninstall-keep"
+          Install-Silent $install2
+          $installedExe2 = Join-Path $install2 "microphone-utilities.exe"
+          $keep2 = Invoke-GuiExe -FilePath $installedExe2 -ArgumentList @("--uninstall", "--keep-files")
+          if ($keep2.ExitCode -ne 0) { throw "microphone-utilities --uninstall --keep-files failed with exit code $($keep2.ExitCode): $($keep2.Output)" }
+          if (-not $keep2.Output.Contains("Program files were kept")) { throw "Unexpected keep-files output: $($keep2.Output)" }
+          if (-not (Test-Path -LiteralPath $installedExe2)) { throw "--keep-files removed the installed executable" }
+          # A second run without --keep-files can still delete the kept copy.
+          $remove2 = Invoke-GuiExe -FilePath $installedExe2 -ArgumentList @("--uninstall", "--remove-files")
+          if ($remove2.ExitCode -ne 0) { throw "Second --uninstall --remove-files failed with exit code $($remove2.ExitCode): $($remove2.Output)" }
+          Wait-ForRemoval $install2
+
+          # 3) uninstall.cmd /S removes registration and the folder from any working directory.
+          $install3 = Join-Path $env:RUNNER_TEMP "mu-smoke-uninstall-cmd-silent"
+          Install-Silent $install3
+          Run-UninstallCmd -Dir $install3 -Switch "/S"
+          Wait-ForRemoval $install3
+
+          # 4) uninstall.cmd /KEEP keeps program files, and a later /S removes them.
+          $install4 = Join-Path $env:RUNNER_TEMP "mu-smoke-uninstall-cmd-keep"
+          Install-Silent $install4
+          Run-UninstallCmd -Dir $install4 -Switch "/KEEP"
+          if (-not (Test-Path -LiteralPath (Join-Path $install4 "microphone-utilities.exe"))) { throw "uninstall.cmd /KEEP removed the installed executable" }
+          Run-UninstallCmd -Dir $install4 -Switch "/S"
+          Wait-ForRemoval $install4
+
+          # 5) Default silent options, Apps & Features registration, and reinstall reconciliation.
+          $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+          $runName = "Microphone Utilities"
+          $vbs = Join-Path $env:APPDATA "Microphone Utilities\Microphone Utilities\config\autostart-hidden.vbs"
+          $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Microphone Utilities"
+          $startMenuLink = Join-Path ([Environment]::GetFolderPath("Programs")) "Microphone Utilities.lnk"
+          $desktopLink = Join-Path ([Environment]::GetFolderPath("Desktop")) "Microphone Utilities.lnk"
+
+          $installDefault = Join-Path $env:RUNNER_TEMP "mu-smoke-default-options"
+          Remove-Item -LiteralPath $installDefault -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item -LiteralPath $startMenuLink, $desktopLink -Force -ErrorAction SilentlyContinue
+          Remove-Item -Path $uninstallKey -Recurse -Force -ErrorAction SilentlyContinue # may not exist
+          $setupDefault = Invoke-GuiExe -FilePath $setup -ArgumentList @("/S", "/DIR=$installDefault", "/STARTUP=core")
+          if ($setupDefault.ExitCode -ne 0) { throw "Default silent setup failed: $($setupDefault.Output)" }
+          if (-not (Test-Path -LiteralPath $startMenuLink)) { throw "Default silent setup did not create the Start Menu shortcut" }
+          if (Test-Path -LiteralPath $desktopLink) { throw "Default silent setup created a Desktop shortcut without /DESKTOP" }
+          $arp = Get-ItemProperty -Path $uninstallKey -ErrorAction Stop
+          if ($arp.DisplayName -ne "Microphone Utilities") { throw "Legacy ARP DisplayName mismatch: $($arp.DisplayName)" }
+          if ($arp.DisplayVersion -ne $env:VERSION) { throw "Legacy ARP DisplayVersion mismatch: $($arp.DisplayVersion)" }
+          if ($arp.Publisher -ne "VarishVJ") { throw "Legacy ARP Publisher mismatch: $($arp.Publisher)" }
+          if ($arp.InstallLocation -ne $installDefault) { throw "Legacy ARP InstallLocation mismatch: $($arp.InstallLocation)" }
+          if ([string]$arp.UninstallString -notmatch "--uninstall") { throw "Legacy ARP UninstallString is invalid: $($arp.UninstallString)" }
+          if ([string]::IsNullOrWhiteSpace($arp.URLInfoAbout)) { throw "Legacy ARP entry has no URLInfoAbout" }
+          $marker = (Get-Content -LiteralPath (Join-Path $installDefault ".mu-install") -Raw).Trim()
+          if (-not $marker.StartsWith("$($env:VERSION)#")) { throw "Legacy setup marker has an unexpected value: '$marker'" }
+          $runValue = (Get-ItemProperty -Path $runKey -Name $runName -ErrorAction Stop).$runName
+          if ($runValue -notmatch "wscript\.exe" -or $runValue -notmatch "autostart-hidden\.vbs") {
+            throw "Unexpected Run value after /STARTUP=core: $runValue"
+          }
+
+          # Reinstall over the existing setup folder with options off; each stale artifact must be removed.
+          $reinstall = Invoke-GuiExe -FilePath $setup -ArgumentList @("/S", "/DIR=$installDefault", "/NOADDREMOVE", "/NOSTARTMENU", "/NODESKTOP", "/NOAUTOSTART")
+          if ($reinstall.ExitCode -ne 0) { throw "Reinstall with options off failed: $($reinstall.Output)" }
+          if (Test-Path -LiteralPath $startMenuLink) {
+            $ws = New-Object -ComObject WScript.Shell
+            $shortcutTarget = $ws.CreateShortcut($startMenuLink).TargetPath
+            if ($shortcutTarget -ieq (Join-Path $installDefault "microphone-utilities.exe")) {
+              throw "Reinstall with /NOSTARTMENU left the owned Start Menu shortcut behind"
+            }
+          }
+          if (Get-ItemProperty -Path $runKey -Name $runName -ErrorAction SilentlyContinue) {
+            throw "Reinstall with /NOAUTOSTART left the Run value behind"
+          }
+          if (Test-Path -LiteralPath $vbs) { throw "Reinstall with /NOAUTOSTART left the hidden startup launcher behind" }
+          if (Test-Path -Path $uninstallKey) { throw "Reinstall with /NOADDREMOVE left the Apps & Features entry behind" }
+          $markerAfter = (Get-Content -LiteralPath (Join-Path $installDefault ".mu-install") -Raw).Trim()
+          if ($markerAfter -eq $marker) { throw "Reinstall did not refresh the install marker nonce" }
+          Run-UninstallCmd -Dir $installDefault -Switch "/S"
+          Wait-ForRemoval $installDefault
+          if (Test-Path -LiteralPath $startMenuLink) { throw "Legacy uninstall left the owned Start Menu shortcut behind" }
+
+          # 6) Startup mode flags write the hidden Run entry/launcher for core-only and tray modes.
+          $install5 = Join-Path $env:RUNNER_TEMP "mu-smoke-startup-modes"
+          Remove-Item -LiteralPath $install5 -Recurse -Force -ErrorAction SilentlyContinue
+          $startupCore = Invoke-GuiExe -FilePath $setup -ArgumentList @("/S", "/DIR=$install5", "/NOADDREMOVE", "/NOSTARTMENU", "/NODESKTOP", "/STARTUP=core")
+          if ($startupCore.ExitCode -ne 0) { throw "Setup /STARTUP=core failed: $($startupCore.Output)" }
+          $runValue = (Get-ItemProperty -Path $runKey -Name $runName -ErrorAction Stop).$runName
+          if ($runValue -notmatch "wscript\.exe" -or $runValue -notmatch "autostart-hidden\.vbs") {
+            throw "Unexpected Run value after /STARTUP=core: $runValue"
+          }
+          $vbsCore = Get-Content -LiteralPath $vbs -Raw
+          if (-not $vbsCore.Contains("--daemon --autostarted")) {
+            throw "Core-only startup launcher is missing --daemon --autostarted: $vbsCore"
+          }
+          $startupTray = Invoke-GuiExe -FilePath $setup -ArgumentList @("/S", "/DIR=$install5", "/NOADDREMOVE", "/NOSTARTMENU", "/NODESKTOP", "/STARTUP=tray")
+          if ($startupTray.ExitCode -ne 0) { throw "Setup /STARTUP=tray failed: $($startupTray.Output)" }
+          $vbsTray = Get-Content -LiteralPath $vbs -Raw
+          if (-not $vbsTray.Contains("--tray-helper --autostarted")) {
+            throw "Tray startup launcher is missing --tray-helper --autostarted: $vbsTray"
+          }
+          $installedExe5 = Join-Path $install5 "microphone-utilities.exe"
+          $remove5 = Invoke-GuiExe -FilePath $installedExe5 -ArgumentList @("--uninstall", "--remove-files")
+          if ($remove5.ExitCode -ne 0) { throw "Uninstall after startup-mode test failed: $($remove5.Output)" }
+          Wait-ForRemoval $install5
+          if (Get-ItemProperty -Path $runKey -Name $runName -ErrorAction SilentlyContinue) {
+            throw "Uninstall left the Startup Run value behind"
+          }
+          if (Test-Path -LiteralPath $vbs) { throw "Uninstall left the hidden startup launcher behind" }
+
+          Write-Host "Setup, startup-mode, and uninstall smoke tests passed for v$env:VERSION."
 
       - name: Smoke-test WiX MSI installer and uninstaller
         if: steps.existing.outputs.complete != 'true'
@@ -182,6 +406,7 @@ jobs:
           $releaseDir = Join-Path $env:RUNNER_TEMP "mu-release"
           $tag = "v$env:VERSION"
           $mainAssets = @(
+            "microphone-utilities-v$env:VERSION-windows-x64-setup.exe",
             "microphone-utilities-v$env:VERSION-windows-x64.msi",
             "microphone-utilities-v$env:VERSION-windows-x64.zip"
           )

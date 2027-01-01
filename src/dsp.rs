@@ -87,7 +87,7 @@ pub struct Processor {
     // Optional neural isolation + neural VAD (preallocated, allocation-free)
     ml: Option<MlRuntime>,
     neural_vad: Option<VadRuntime>,
-    ml_input: [f32; ML_INPUTS],
+    pub ml_input: [f32; ML_INPUTS],
     ml_output: MlOutput,
     ml_band_gain: [f32; NOISE_BANDS],
     pub last_ml_prob: f32,
@@ -661,8 +661,12 @@ impl Processor {
                 self.last_neural_vad = vad_net.predict(&self.ml_input);
             }
             if self.ml.is_some() {
+                // Neural voice probability is a generic speech/noise prior. It
+                // may only *attenuate* non-voice frames (never promote another
+                // speaker or TV over the enrolled-profile decision), so enabled
+                // neural isolation cannot weaken speaker isolation.
                 let s = self.config.ml_strength.clamp(0.0, 1.0) * 0.6;
-                raw_prob = (raw_prob * (1.0 - s) + self.last_ml_prob * s).clamp(0.0, 1.0);
+                raw_prob = (raw_prob * (1.0 - s * (1.0 - self.last_ml_prob))).clamp(0.0, 1.0);
             }
         }
         let noise_floor_lin = db_to_linear(self.config.noise_floor_dbfs);
@@ -746,7 +750,11 @@ impl Processor {
             vad = vad.max(0.9);
         }
         if self.neural_vad.is_some() {
-            vad = (vad * 0.45 + self.last_neural_vad * 0.55).clamp(0.0, 1.0);
+            // Neural VAD gates noise down (factor 0.35 at p=0) but leaves clear
+            // voice at full level (factor 1.0 at p=1), so a misclassified frame
+            // can never erase the user's own speech.
+            let keep = 0.35 + 0.65 * self.last_neural_vad.clamp(0.0, 1.0);
+            vad = (vad * keep).clamp(0.0, 1.0);
         }
         self.last_vad = vad;
         self.last_noise_dbfs = linear_to_db(effective_noise);
@@ -1871,5 +1879,142 @@ mod tests {
             fallback.process_frame(&voiced, 48000, &mut out);
         }
         assert!(out.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn neural_stage_preserves_own_voice_and_reduces_noise() {
+        use crate::profile::read_wav_mono;
+        let (speech, rate) = read_wav_mono(std::path::Path::new("fixtures/speech-a-room-clean.wav")).unwrap();
+        let (noise, _) = read_wav_mono(std::path::Path::new("fixtures/noise-room.wav")).unwrap();
+        let base = Config {
+            isolation: 1.0,
+            auto_level: false,
+            presence: false,
+            adaptive_noise_floor: true,
+            transient_suppression: false,
+            true_peak_limiter: false,
+            fft_len: 1024,
+            hop: 256,
+            ..Config::default()
+        };
+        let mut profile = VoiceProfile::default();
+        {
+            let mut learner = Processor::new(base.clone(), VoiceProfile::default());
+            let fft = learner.fft_len();
+            let hop = learner.hop();
+            let mut k = 0;
+            while k * hop + fft <= speech.len() {
+                learner.learn_frame(&speech[k * hop..k * hop + fft], rate, true);
+                k += 1;
+            }
+            profile = learner.profile;
+        }
+        assert!(profile.is_trained(), "speaker fixture must train a profile");
+        let render = |ml: bool, signal: &[f32]| -> f64 {
+            let cfg = Config {
+                ml_enabled: ml,
+                ml_strength: 0.85,
+                neural_vad: ml,
+                ..base.clone()
+            };
+            let mut proc = Processor::new(cfg, profile.clone());
+            let fft = proc.fft_len();
+            let hop = proc.hop();
+            let mut out = vec![0.0f32; hop];
+            let mut energy = 0.0f64;
+            let mut k = 0;
+            while k * hop + fft <= signal.len() {
+                proc.process_frame(&signal[k * hop..k * hop + fft], rate, &mut out);
+                energy += out.iter().map(|&v| (v as f64).powi(2)).sum::<f64>();
+                k += 1;
+            }
+            energy
+        };
+        let speech_off = render(false, &speech);
+        let speech_on = render(true, &speech);
+        let noise_off = render(false, &noise);
+        let noise_on = render(true, &noise);
+        let speech_db = 10.0 * (speech_on.max(1e-20) / speech_off.max(1e-20)).log10();
+        let noise_db = 10.0 * (noise_on.max(1e-20) / noise_off.max(1e-20)).log10();
+        eprintln!("neural stage: own-voice delta {speech_db:.2} dB, room-noise delta {noise_db:.2} dB");
+        assert!(
+            speech_db > -1.5,
+            "neural stage must not attenuate the enrolled user's own speech (delta {speech_db:.2} dB)"
+        );
+        assert!(
+            noise_db < -1.0,
+            "neural stage must reduce room noise (delta {noise_db:.2} dB)"
+        );
+    }
+
+    /// Diagnostic: dump the exact ML feature vectors and clean-reference mask
+    /// targets for all WAV fixtures (`cargo test -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn debug_dump_ml_fixture_features() {
+        use crate::profile::read_wav_mono;
+        let dir = std::path::Path::new("fixtures");
+        let cfg = Config {
+            isolation: 0.0,
+            auto_level: false,
+            presence: false,
+            adaptive_noise_floor: false,
+            transient_suppression: true,
+            true_peak_limiter: false,
+            ml_enabled: true,
+            neural_vad: true,
+            ..Config::default()
+        };
+        let mut dump = String::new();
+        let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().and_then(|x| x.to_str()) == Some("wav")).collect();
+        files.sort();
+        for path in files {
+            let name = path.file_stem().unwrap().to_string_lossy().to_string();
+            let (sig, rate) = read_wav_mono(&path).unwrap();
+            let clean_path = if name.ends_with("-noisy") {
+                dir.join(format!("{}-clean.wav", name.trim_end_matches("-noisy")))
+            } else {
+                path.clone()
+            };
+            let (clean, _) = read_wav_mono(&clean_path).unwrap();
+            let mut p = Processor::new(cfg.clone(), VoiceProfile::default());
+            let mut c = Processor::new(cfg.clone(), VoiceProfile::default());
+            let fft = p.fft_len();
+            let hop = p.hop();
+            let mut out = vec![0.0f32; hop];
+            let mut k = 0usize;
+            let noise_file = name.starts_with("noise-");
+            while k * hop + fft <= sig.len() && k * hop + fft <= clean.len() {
+                let frame = &sig[k * hop..k * hop + fft];
+                p.process_frame(frame, rate, &mut out);
+                let cframe = &clean[k * hop..k * hop + fft];
+                c.process_frame(cframe, rate, &mut out);
+                let mut target = [0.06f32; ML_MASK_BANDS];
+                let mut label = 0.0f32;
+                if !noise_file {
+                    let peak = c.band_energy.iter().cloned().fold(0.0f32, f32::max).max(1e-20);
+                    for b in 0..ML_MASK_BANDS {
+                        let rel = 10.0 * (c.band_energy[b] / peak).max(1e-12).log10();
+                        target[b] = ((rel + 40.0) / 20.0).clamp(0.05, 1.0);
+                    }
+                    label = if c.last_rms_dbfs > -45.0 { 1.0 } else { 0.0 };
+                }
+                dump.push_str(&format!("{}\t{}\t{:.3}", name, k, label));
+                for v in &target { dump.push_str(&format!("\t{:.4}", v)); }
+                for v in &p.ml_input { dump.push_str(&format!("\t{:.5}", v)); }
+                dump.push_str(&format!("\t{:.4}\t{:.4}\t{:.4}\n", p.last_ml_prob, p.last_neural_vad, p.last_rms_dbfs));
+                k += 1;
+            }
+            let preds: Vec<(f32, f32)> = dump.lines().filter(|l| l.starts_with(&format!("{}\t", name))).map(|l| {
+                let cols: Vec<&str> = l.split('\t').collect();
+                (cols[cols.len()-3].parse().unwrap(), cols[cols.len()-2].parse().unwrap())
+            }).collect();
+            let n = preds.len().max(1) as f32;
+            let mean_ml = preds.iter().map(|x| x.0).sum::<f32>() / n;
+            let mean_vad = preds.iter().map(|x| x.1).sum::<f32>() / n;
+            eprintln!("fixture {name}: frames={} mean_ml={:.3} mean_neural_vad={:.3}", preds.len(), mean_ml, mean_vad);
+        }
+        std::fs::write("/tmp/ml_features.tsv", &dump).unwrap();
+        eprintln!("wrote /tmp/ml_features.tsv ({} rows)", dump.lines().count());
     }
 }

@@ -394,25 +394,79 @@ mod tests {
         assert!(p.is_finite() && (0.0..=1.0).contains(&p));
     }
 
+    fn fixture_frames(name: &str) -> Vec<[f32; ML_INPUTS]> {
+        use crate::config::Config;
+        use crate::dsp::Processor;
+        use crate::profile::{read_wav_mono, VoiceProfile};
+        let path = std::path::Path::new("fixtures").join(name);
+        let (signal, rate) = read_wav_mono(&path).expect("fixture wav");
+        let cfg = Config {
+            isolation: 0.0,
+            auto_level: false,
+            presence: false,
+            adaptive_noise_floor: false,
+            transient_suppression: true,
+            true_peak_limiter: false,
+            ml_enabled: true,
+            neural_vad: true,
+            ..Config::default()
+        };
+        let mut proc = Processor::new(cfg, VoiceProfile::default());
+        let fft = proc.fft_len();
+        let hop = proc.hop();
+        let mut out = vec![0.0f32; hop];
+        let mut frames = Vec::new();
+        let mut k = 0usize;
+        while k * hop + fft <= signal.len() {
+            proc.process_frame(&signal[k * hop..k * hop + fft], rate, &mut out);
+            frames.push(proc.ml_input);
+            k += 1;
+        }
+        assert!(!frames.is_empty(), "no frames for {name}");
+        frames
+    }
+
     #[test]
-    fn model_separates_speech_like_from_flat_noise() {
+    fn neural_models_separate_real_speech_from_room_noise() {
         let mut rt = MlRuntime::speaker(None);
         let mut vad = VadRuntime::new(None);
-        let mut speech_feat = [0.0f32; ML_INPUTS];
-        build_features(&speech_bands(3), -18.0, 0.15, 0.12, Some(160.0), 1.0, &mut speech_feat);
-        let mut noise_feat = [0.0f32; ML_INPUTS];
-        build_features(&[1.0; ML_MASK_BANDS], -18.0, 0.95, 0.05, None, 1.0, &mut noise_feat);
-        let mut so = MlOutput { mask: [0.0; ML_MASK_BANDS], voice_prob: 0.0 };
-        let mut no = MlOutput { mask: [0.0; ML_MASK_BANDS], voice_prob: 0.0 };
-        rt.predict(&speech_feat, &mut so);
-        rt.predict(&noise_feat, &mut no);
-        assert!(
-            so.voice_prob > no.voice_prob,
-            "speech {} should beat noise {}",
-            so.voice_prob,
-            no.voice_prob
-        );
-        assert!(vad.predict(&speech_feat) > vad.predict(&noise_feat));
+        assert!(rt.active() && vad.active(), "built-in neural models must load");
+        let mut probs = Vec::new();
+        let mut vads = Vec::new();
+        for (name, is_speech) in [
+            ("speech-a-room-clean.wav", true),
+            ("speech-a-room-noisy.wav", true),
+            ("speech-b-tv-noisy.wav", true),
+            ("noise-room.wav", false),
+        ] {
+            let frames = fixture_frames(name);
+            let mean_p: f32 = frames
+                .iter()
+                .map(|f| {
+                    let mut o = MlOutput { mask: [0.0; ML_MASK_BANDS], voice_prob: 0.0 };
+                    rt.predict(f, &mut o);
+                    o.voice_prob
+                })
+                .sum::<f32>()
+                / frames.len() as f32;
+            let mean_v: f32 = frames.iter().map(|f| vad.predict(f)).sum::<f32>() / frames.len() as f32;
+            probs.push((name, is_speech, mean_p));
+            vads.push((name, is_speech, mean_v));
+        }
+        for (name, is_speech, p) in &probs {
+            if *is_speech {
+                assert!(*p > 0.55, "neural speech prob on {name} too low: {p}");
+            } else {
+                assert!(*p < 0.2, "neural speech prob on noise {name} too high: {p}");
+            }
+        }
+        for (name, is_speech, v) in &vads {
+            if *is_speech {
+                assert!(*v > 0.5, "neural VAD on {name} too low: {v}");
+            } else {
+                assert!(*v < 0.2, "neural VAD on noise {name} too high: {v}");
+            }
+        }
     }
 
     #[test]

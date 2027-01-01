@@ -373,6 +373,46 @@ pub fn set_recorder_sample_rate(rate: u32) {
     }
 }
 
+/// Summary of saved debug snippets used by `doctor` and diagnostics views.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DebugSummary {
+    pub count: usize,
+    pub bytes: u64,
+    pub newest_unix: Option<u64>,
+}
+
+/// Scan `dir` for `mu-debug-*.wav` snippets without loading their audio data.
+pub fn debug_snippet_summary(dir: &Path) -> DebugSummary {
+    let mut summary = DebugSummary::default();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return summary;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("mu-debug-") || path.extension().and_then(|x| x.to_str()) != Some("wav") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        summary.count += 1;
+        summary.bytes = summary.bytes.saturating_add(meta.len());
+        if let Ok(modified) = meta.modified() {
+            if let Ok(age) = modified.duration_since(std::time::UNIX_EPOCH) {
+                let secs = age.as_secs();
+                summary.newest_unix = Some(summary.newest_unix.map_or(secs, |cur| cur.max(secs)));
+            }
+        }
+    }
+    summary
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,6 +508,22 @@ mod tests {
             .unwrap_err();
         assert!(!err.to_string().is_empty());
         assert!(bad.is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn debug_snippet_summary_counts_only_debug_wavs() {
+        let dir = temp_dir("summary");
+        assert_eq!(debug_snippet_summary(&dir), DebugSummary::default());
+        std::fs::write(dir.join("mu-debug-1-a-lowprob-raw.wav"), vec![0u8; 100]).unwrap();
+        std::fs::write(dir.join("mu-debug-1-a-lowprob-processed.wav"), vec![0u8; 50]).unwrap();
+        std::fs::write(dir.join("other.wav"), vec![0u8; 999]).unwrap();
+        std::fs::write(dir.join("mu-debug-notes.txt"), b"ignore").unwrap();
+        std::fs::create_dir_all(dir.join("mu-debug-folder.wav")).unwrap();
+        let summary = debug_snippet_summary(&dir);
+        assert_eq!(summary.count, 2);
+        assert_eq!(summary.bytes, 150);
+        assert!(summary.newest_unix.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

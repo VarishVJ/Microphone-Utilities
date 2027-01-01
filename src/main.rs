@@ -198,6 +198,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub stats: bool,
 
+    /// Suppress informational console messages where possible.
+    #[arg(long, short = 'q', global = true)]
+    pub quiet: bool,
+
     /// Persist the effective settings (including CLI overrides) to settings.toml.
     #[arg(long, global = true)]
     pub save_settings: bool,
@@ -361,17 +365,45 @@ pub enum Command {
     /// Show resolved settings (settings.toml + CLI overrides).
     Settings {
         /// Print settings as JSON.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["path", "export", "import", "reset", "check"])]
         json: bool,
         /// Validate settings.toml: unknown keys, normalized or clamped values, parse errors.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["path", "export", "import", "reset"])]
         check: bool,
+        /// Print the paths of settings, profile, feature, noise, and token files.
+        #[arg(long, conflicts_with_all = ["export", "import", "reset"])]
+        path: bool,
+        /// Write the effective settings to a TOML file (validated first).
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["import", "reset"])]
+        export: Option<PathBuf>,
+        /// Validate and import a settings TOML file (existing settings are backed up).
+        #[arg(long, value_name = "FILE", conflicts_with = "reset")]
+        import: Option<PathBuf>,
+        /// Back up the current settings.toml and restore built-in defaults.
+        #[arg(long)]
+        reset: bool,
     },
     /// Run health checks (profile, settings, features, models, audio, install, IPC, updates).
     Doctor {
         /// Print machine-readable JSON.
         #[arg(long)]
         json: bool,
+    },
+    /// Show version, build capabilities, paths, and platform information.
+    Info {
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect or reset saved per-device adaptive noise-floor snapshots.
+    Noise {
+        #[command(subcommand)]
+        action: Option<NoiseAction>,
+    },
+    /// Inspect and test the built-in or custom .muml neural models.
+    Models {
+        #[command(subcommand)]
+        action: Option<ModelAction>,
     },
     /// Send a live control command to a running instance over local IPC.
     Send {
@@ -381,12 +413,18 @@ pub enum Command {
     },
     /// Offline WAV -> WAV processing with the exact same DSP pipeline.
     Process {
-        /// Input WAV file.
+        /// Input WAV file or folder.
         #[arg(value_name = "IN_WAV")]
         in_file: PathBuf,
-        /// Output WAV file.
+        /// Output WAV file or folder.
         #[arg(value_name = "OUT_WAV")]
         out_file: PathBuf,
+        /// With a folder input, also process WAV files in sub-folders.
+        #[arg(long)]
+        recursive: bool,
+        /// With a folder input, print a CSV report (`input,output,status,error`).
+        #[arg(long)]
+        csv: bool,
     },
     /// Interactive terminal calibration HUD with live probability and m/n hotkeys.
     Calibrate,
@@ -428,6 +466,9 @@ pub enum Command {
         /// Print machine-readable JSON.
         #[arg(long)]
         json: bool,
+        /// Print a CSV table instead of the text table.
+        #[arg(long, conflicts_with = "json")]
+        csv: bool,
         /// Seconds of synthetic speech/noise when --dir is omitted (default 4).
         #[arg(long, default_value_t = 4.0)]
         seconds: f32,
@@ -439,6 +480,47 @@ pub enum Command {
     },
     /// Run the live processor (default if no subcommand given).
     Run,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum NoiseAction {
+    /// List saved per-device noise floors for the active profile (default).
+    Status {
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove saved noise floors (configured input by default; --all removes every device).
+    Reset {
+        /// Remove every saved device snapshot instead of just the configured input.
+        #[arg(long)]
+        all: bool,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum ModelAction {
+    /// Show model header info and run a test inference (default).
+    Info {
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Test a speaker model and/or VAD model with a synthetic speech-like frame.
+    Test {
+        /// Custom speaker model file (default: embedded model).
+        #[arg(long, value_name = "FILE")]
+        model: Option<PathBuf>,
+        /// Custom VAD model file (default: embedded model).
+        #[arg(long, value_name = "FILE")]
+        vad_model: Option<PathBuf>,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -472,7 +554,11 @@ pub enum UpdateAction {
 #[derive(Subcommand, Debug, Clone)]
 pub enum FeaturesAction {
     /// List installed/available features, usage, and uninstall recommendations.
-    List,
+    List {
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Install one or more available features.
     Install {
         /// Feature ids to install (comma-separated or repeated).
@@ -505,6 +591,20 @@ pub enum FeaturesAction {
         /// Reset usage timestamps to now so nothing is recommended until unused again.
         #[arg(long)]
         reset_usage: bool,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Explain a feature (or list feature ids): status, timestamps, and uninstall effects.
+    Explain {
+        /// Feature id to explain (omit to list every feature id).
+        id: Option<String>,
+    },
+    /// Check features.toml for stale/invalid entries; --fix rewrites a normalized state.
+    Audit {
+        /// Apply fixes by saving a normalized features.toml (unknown keys are kept).
+        #[arg(long)]
+        fix: bool,
     },
     /// Open the Feature Manager UI.
     Manage {
@@ -516,15 +616,28 @@ pub enum FeaturesAction {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum ProfileAction {
-    /// Score a WAV file against the active profile and show the score distribution.
+    /// Score a WAV file (or every WAV in a folder) against the active profile.
     Score {
-        /// WAV file to score.
+        /// WAV file or folder to score.
         file: PathBuf,
+        /// Print machine-readable JSON.
+        #[arg(long, conflicts_with = "csv")]
+        json: bool,
+        /// Print one CSV row per scored file (batch folders recommended).
+        #[arg(long)]
+        csv: bool,
+    },
+    /// Compare two profiles (use 'active' for the active profile or a saved profile name).
+    Compare {
+        /// First profile: 'active' or a saved profile name.
+        a: String,
+        /// Second profile: 'active' or a saved profile name.
+        b: String,
         /// Print machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Export the current voice profile to a TOML file.
+    /// Export the current voice profile to a TOML file (an existing file is backed up).
     Export {
         /// Destination file to write.
         file: PathBuf,
@@ -579,6 +692,8 @@ pub enum ControlMsg {
     ResetNoiseFloor,
     SwitchProfile(String),
     SaveProfile(String),
+    SetBypass(bool),
+    ReloadSettings,
     Quit,
 }
 
@@ -677,7 +792,9 @@ fn resolve_config(cli: &Cli) -> Result<(PathBuf, PathBuf, Config)> {
         // Save under the shared settings lock and apply the CLI overrides to
         // the latest file so concurrent processor/GUI edits are not lost.
         cfg = Config::update_settings(&settings_path, |disk| disk.apply_cli(cli))?;
-        println!("Saved settings to {}", settings_path.display());
+        if !cli.quiet {
+            println!("Saved settings to {}", settings_path.display());
+        }
     }
     Ok((profile_path, settings_path, cfg))
 }
@@ -907,12 +1024,15 @@ fn main() -> Result<()> {
             println!("{}", profile.summary(&profile_path));
         }
         Command::Profile { action } => match action {
-            ProfileAction::Score { file, json } => {
+            ProfileAction::Score { file, json, csv } => {
                 let (_, _, mut cfg) = resolve_config(&cli)?;
                 let feature_state = FeatureState::load_or_default(&profile_path, now)?;
                 features::apply_gates(&mut cfg, &feature_state);
                 let profile = VoiceProfile::load_or_default(&profile_path)?;
-                run_profile_score(&profile, &profile_path, &file, &cfg, json)?;
+                run_profile_score(&profile, &profile_path, &file, &cfg, json, csv)?;
+            }
+            ProfileAction::Compare { a, b, json } => {
+                run_profile_compare(&profile_path, &a, &b, json)?;
             }
             ProfileAction::Export { file } => {
                 if !profile_path.exists() {
@@ -922,6 +1042,7 @@ fn main() -> Result<()> {
                     );
                 }
                 let profile = VoiceProfile::load(&profile_path)?;
+                let backup = config::backup_file(&file)?;
                 profile.export_to(&file)?;
                 println!(
                     "Exported voice profile ({} me frames, {} not-me frames) to {}",
@@ -929,6 +1050,9 @@ fn main() -> Result<()> {
                     profile.not_me_count,
                     file.display()
                 );
+                if let Some(b) = backup {
+                    println!("Existing file backed up to {}", b.display());
+                }
             }
             ProfileAction::Import { file } => {
                 features::require_installed(&profile_path, "voice-isolation")?;
@@ -1105,39 +1229,72 @@ fn main() -> Result<()> {
                 println!("Removed named profile '{}'", clean);
             }
         },
-        Command::Bench { dir, json, seconds } => {
-            bench::run_bench(dir.as_deref(), json, seconds)?;
+        Command::Bench { dir, json, csv, seconds } => {
+            if csv {
+                print!("{}", bench::run_bench_csv(dir.as_deref(), seconds)?);
+            } else {
+                bench::run_bench(dir.as_deref(), json, seconds)?;
+            }
         }
         Command::Service { action } => match action {
             ServiceAction::Install => service::install()?,
             ServiceAction::Uninstall => service::uninstall()?,
             ServiceAction::Status => service::status()?,
         },
-        Command::Settings { json, check } => {
+        Command::Settings { json, check, path, export, import, reset } => {
             // Run the checker BEFORE resolving the full config so a parse error
             // is reported by the check summary instead of failing inside
             // Config::load with a bare error. With `--json --check`, print the
             // check result first and then the effective JSON if it passed.
-            let mut ran_check = false;
-            if check {
-                let path = config::settings_path(&profile_path);
-                let failed = check_settings_file(&path)?;
-                if failed {
-                    std::process::exit(1);
+            if path {
+                print_settings_paths(&profile_path);
+            } else if reset {
+                let settings_path = config::settings_path(&profile_path);
+                let backup = config::backup_file(&settings_path)?;
+                Config::default().save(&settings_path)?;
+                println!("Reset settings to built-in defaults at {}", settings_path.display());
+                if let Some(b) = backup {
+                    println!("Previous settings backed up to {}", b.display());
                 }
-                ran_check = true;
-            }
-            if json || !ran_check {
-                let (_, path, cfg) = resolve_config(&cli)?;
-                if json {
-                    println!("{}", config_to_json(&cfg));
-                } else {
-                    println!("Settings file: {}", path.display());
-                    println!("Profile file : {}", profile_path.display());
-                    println!("Features file: {}", features::state_path(&profile_path).display());
-                    println!("{}", toml::to_string_pretty(&cfg)?);
+            } else if let Some(src) = import {
+                let settings_path = config::settings_path(&profile_path);
+                let msg = import_settings_file(&settings_path, &src)?;
+                println!("{}", msg);
+            } else if let Some(dest) = export {
+                let (_, _, cfg) = resolve_config(&cli)?;
+                config::export_settings_file(&dest, &cfg)?;
+                println!("Exported effective settings to {}", dest.display());
+            } else {
+                let mut ran_check = false;
+                if check {
+                    let path = config::settings_path(&profile_path);
+                    let failed = check_settings_file(&path)?;
+                    if failed {
+                        std::process::exit(1);
+                    }
+                    ran_check = true;
+                }
+                if json || !ran_check {
+                    let (_, path, cfg) = resolve_config(&cli)?;
+                    if json {
+                        println!("{}", config_to_json(&cfg));
+                    } else {
+                        println!("Settings file: {}", path.display());
+                        println!("Profile file : {}", profile_path.display());
+                        println!("Features file: {}", features::state_path(&profile_path).display());
+                        println!("{}", toml::to_string_pretty(&cfg)?);
+                    }
                 }
             }
+        }
+        Command::Info { json } => {
+            print_info(&profile_path, json);
+        }
+        Command::Noise { action } => {
+            run_noise(&profile_path, &cli, action.unwrap_or(NoiseAction::Status { json: false }))?;
+        }
+        Command::Models { action } => {
+            run_models(&profile_path, &cli, action.unwrap_or(ModelAction::Info { json: false }))?;
         }
         Command::Doctor { json } => {
             run_doctor(&profile_path, json)?;
@@ -1155,10 +1312,22 @@ fn main() -> Result<()> {
                 println!("Open the Feature Manager any time with `microphone-utilities features manage`.");
             }
         }
-        Command::Features { action } => match action.unwrap_or(FeaturesAction::List) {
-            FeaturesAction::List => {
+        Command::Features { action } => match action.unwrap_or(FeaturesAction::List { json: false }) {
+            FeaturesAction::List { json } => {
                 let state = FeatureState::load_or_default(&profile_path, now)?;
-                print!("{}", features::format_state_summary(&profile_path, &state, now));
+                if json {
+                    println!("{}", features::state_json(&profile_path, "list", now)?);
+                } else {
+                    print!("{}", features::format_state_summary(&profile_path, &state, now));
+                }
+            }
+            FeaturesAction::Explain { id } => {
+                let state = FeatureState::load_or_default(&profile_path, now)?;
+                print!("{}", features::explain_feature(id.as_deref(), &profile_path, &state, now)?);
+            }
+            FeaturesAction::Audit { fix } => {
+                let msg = features::audit_features_file(&profile_path, now, fix)?;
+                print!("{}", msg);
             }
             FeaturesAction::Install { features: ids } => {
                 let msg = features::install_features(&profile_path, &ids, now)?;
@@ -1172,7 +1341,7 @@ fn main() -> Result<()> {
                 let state = FeatureState::load_or_default(&profile_path, now)?;
                 print!("{}", features::format_state_summary(&profile_path, &state, now));
             }
-            FeaturesAction::Recommend { days, off, on, never, clear_never, reset_usage } => {
+            FeaturesAction::Recommend { days, off, on, never, clear_never, reset_usage, json } => {
                 let enabled = if off {
                     Some(false)
                 } else if on {
@@ -1187,7 +1356,7 @@ fn main() -> Result<()> {
                 } else {
                     None
                 };
-                if enabled.is_some() || never_list.is_some() || reset_usage {
+                if !json && (enabled.is_some() || never_list.is_some() || reset_usage) {
                     let msg = features::update_recommendation_settings(
                         &profile_path,
                         enabled,
@@ -1197,9 +1366,22 @@ fn main() -> Result<()> {
                         now,
                     )?;
                     println!("{}", msg);
+                } else if enabled.is_some() || never_list.is_some() || reset_usage {
+                    features::update_recommendation_settings(
+                        &profile_path,
+                        enabled,
+                        None,
+                        never_list,
+                        reset_usage,
+                        now,
+                    )?;
                 }
                 let state = FeatureState::load_or_default(&profile_path, now)?;
-                print_recommendation_list(&state, now, days);
+                if json {
+                    println!("{}", recommendation_json(&state, now, days));
+                } else {
+                    print_recommendation_list(&state, now, days);
+                }
             }
             FeaturesAction::Manage { no_open } => {
                 run_feature_ui(profile_path, "manage", no_open)?;
@@ -1213,7 +1395,7 @@ fn main() -> Result<()> {
             ipc::send_command(&args, &config::ipc_token_path(&profile_path), cli.token.as_deref())?;
             features::mark_features_used(&profile_path, &["ipc-control"], now)?;
         }
-        Command::Process { in_file, out_file } => {
+        Command::Process { in_file, out_file, recursive, csv } => {
             features::require_installed(&profile_path, "offline-processing")?;
             let (_, _, mut cfg) = resolve_config(&cli)?;
             let feature_state = FeatureState::load_or_default(&profile_path, now)?;
@@ -1230,13 +1412,23 @@ fn main() -> Result<()> {
             }
             let profile = VoiceProfile::load_or_default(&profile_path)?;
             if in_file.is_dir() {
-                let summary = audio::process_wav_directory(&in_file, &out_file, &profile, cfg)?;
-                println!(
-                    "Batch complete: {}/{} files processed into {}",
-                    summary.succeeded,
-                    summary.total,
-                    out_file.display()
-                );
+                let summary = audio::process_wav_directory_with(
+                    &in_file,
+                    &out_file,
+                    &profile,
+                    cfg,
+                    audio::BatchOptions { recursive },
+                )?;
+                if csv {
+                    print!("{}", summary.to_csv());
+                } else {
+                    println!(
+                        "Batch complete: {}/{} files processed into {}",
+                        summary.succeeded,
+                        summary.total,
+                        out_file.display()
+                    );
+                }
                 if !summary.failed.is_empty() {
                     for (file, err) in &summary.failed {
                         eprintln!("  failed: {} ({})", file.display(), err);
@@ -1455,15 +1647,55 @@ fn check_settings_file(path: &std::path::Path) -> Result<bool> {
     Ok(false)
 }
 
-/// `profile score FILE`: show how the active profile scores every frame of a
-/// WAV file. Helps diagnose enrollment quality and noisy rooms without a mic.
-fn run_profile_score(
+/// Per-file score summary used by `profile score` (text, JSON, CSV).
+#[derive(Debug, Clone)]
+struct ScoreReport {
+    file: String,
+    profile_path: String,
+    trained: bool,
+    pitch_known: bool,
+    sample_rate: u32,
+    duration_seconds: f32,
+    frames_scored: usize,
+    frames_skipped: usize,
+    p10: f32,
+    p50: f32,
+    p90: f32,
+    mean: f32,
+    spectral_p50: f32,
+    in_range: usize,
+    out_range: usize,
+    unknown_pitch: usize,
+    pass80: usize,
+    pass50: usize,
+    low20: usize,
+    verdict: String,
+    profile_version: u32,
+    me_count: u64,
+    not_me_count: u64,
+    pmin: f32,
+    pmax: f32,
+}
+
+fn score_pct(sorted: &[f32], p: f32) -> f32 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = (((sorted.len() - 1) as f32) * p).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+fn score_mean(v: &[f32]) -> f32 {
+    if v.is_empty() { 0.0 } else { v.iter().sum::<f32>() / v.len() as f32 }
+}
+
+/// Score one WAV file against `profile` using the configured DSP geometry.
+fn score_wav(
     profile: &VoiceProfile,
     profile_path: &std::path::Path,
     file: &std::path::Path,
     cfg: &Config,
-    json: bool,
-) -> Result<()> {
+) -> Result<ScoreReport> {
     let (samples, rate) = profile::read_wav_mono(file)
         .with_context(|| format!("failed to read WAV {}", file.display()))?;
     if samples.is_empty() {
@@ -1504,16 +1736,10 @@ fn run_profile_score(
         }
         i += hop;
     }
-    let pct = |sorted: &[f32], p: f32| -> f32 {
-        if sorted.is_empty() { return 0.0; }
-        let idx = (((sorted.len() - 1) as f32) * p).round() as usize;
-        sorted[idx.min(sorted.len() - 1)]
-    };
-    let mean_of = |v: &[f32]| -> f32 { if v.is_empty() { 0.0 } else { v.iter().sum::<f32>() / v.len() as f32 } };
     scores.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     spectral.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let n = scores.len();
-    let median = pct(&scores, 0.5);
+    let median = score_pct(&scores, 0.5);
     let pass80 = scores.iter().filter(|&&s| s >= 0.8).count();
     let pass50 = scores.iter().filter(|&&s| s >= 0.5).count();
     let low20 = scores.iter().filter(|&&s| s < 0.2).count();
@@ -1531,33 +1757,694 @@ fn run_profile_score(
     } else {
         "likely not your voice"
     };
-    if json {
-        println!(
-            "{{\n  \"file\": \"{}\",\n  \"profile\": \"{}\",\n  \"trained\": {},\n  \"sample_rate\": {},\n  \"frames_scored\": {},\n  \"frames_skipped\": {},\n  \"score\": {{\"p10\": {:.3}, \"p50\": {:.3}, \"p90\": {:.3}, \"mean\": {:.3}}},\n  \"spectral_p50\": {:.3},\n  \"pitch\": {{\"in_range\": {}, \"out_of_range\": {}, \"unknown\": {}}},\n  \"frames_at_least\": {{\"0.8\": {}, \"0.5\": {}, \"below_0.2\": {}}},\n  \"verdict\": \"{}\"\n}}",
-            json_escape_text(&file.display().to_string()),
-            json_escape_text(&profile_path.display().to_string()),
-            trained, rate, n, skipped,
-            pct(&scores, 0.1), median, pct(&scores, 0.9), mean_of(&scores),
-            pct(&spectral, 0.5), in_range, out_range, unknown_pitch, pass80, pass50, low20,
-            json_escape_text(verdict)
-        );
+    Ok(ScoreReport {
+        file: file.display().to_string(),
+        profile_path: profile_path.display().to_string(),
+        trained,
+        pitch_known,
+        sample_rate: rate,
+        duration_seconds: samples.len() as f32 / rate.max(1) as f32,
+        frames_scored: n,
+        frames_skipped: skipped,
+        p10: score_pct(&scores, 0.1),
+        p50: median,
+        p90: score_pct(&scores, 0.9),
+        mean: score_mean(&scores),
+        spectral_p50: score_pct(&spectral, 0.5),
+        in_range,
+        out_range,
+        unknown_pitch,
+        pass80,
+        pass50,
+        low20,
+        verdict: verdict.to_string(),
+        profile_version: profile.version,
+        me_count: profile.me_count,
+        not_me_count: profile.not_me_count,
+        pmin,
+        pmax,
+    })
+}
+
+fn score_json_pretty(r: &ScoreReport) -> String {
+    format!(
+        "{{\n  \"file\": \"{}\",\n  \"profile\": \"{}\",\n  \"trained\": {},\n  \"sample_rate\": {},\n  \"duration_seconds\": {:.3},\n  \"frames_scored\": {},\n  \"frames_skipped\": {},\n  \"score\": {{\"p10\": {:.3}, \"p50\": {:.3}, \"p90\": {:.3}, \"mean\": {:.3}}},\n  \"spectral_p50\": {:.3},\n  \"pitch\": {{\"in_range\": {}, \"out_of_range\": {}, \"unknown\": {}}},\n  \"frames_at_least\": {{\"0.8\": {}, \"0.5\": {}, \"below_0.2\": {}}},\n  \"verdict\": \"{}\"\n}}",
+        json_escape_text(&r.file),
+        json_escape_text(&r.profile_path),
+        r.trained, r.sample_rate, r.duration_seconds, r.frames_scored, r.frames_skipped,
+        r.p10, r.p50, r.p90, r.mean, r.spectral_p50,
+        r.in_range, r.out_range, r.unknown_pitch, r.pass80, r.pass50, r.low20,
+        json_escape_text(&r.verdict)
+    )
+}
+
+fn score_json_compact(r: &ScoreReport) -> String {
+    format!(
+        "{{\"file\": \"{}\", \"profile\": \"{}\", \"trained\": {}, \"sample_rate\": {}, \"duration_seconds\": {:.3}, \"frames_scored\": {}, \"frames_skipped\": {}, \"score\": {{\"p10\": {:.3}, \"p50\": {:.3}, \"p90\": {:.3}, \"mean\": {:.3}}}, \"spectral_p50\": {:.3}, \"pitch\": {{\"in_range\": {}, \"out_of_range\": {}, \"unknown\": {}}}, \"frames_at_least\": {{\"0.8\": {}, \"0.5\": {}, \"below_0.2\": {}}}, \"verdict\": \"{}\"}}",
+        json_escape_text(&r.file),
+        json_escape_text(&r.profile_path),
+        r.trained, r.sample_rate, r.duration_seconds, r.frames_scored, r.frames_skipped,
+        r.p10, r.p50, r.p90, r.mean, r.spectral_p50,
+        r.in_range, r.out_range, r.unknown_pitch, r.pass80, r.pass50, r.low20,
+        json_escape_text(&r.verdict)
+    )
+}
+
+fn csv_field(v: &str) -> String {
+    if v.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", v.replace('"', "\"\""))
     } else {
-        println!("Profile score for {}", file.display());
-        println!("  Profile        : {} (schema v{}, {} me frames, {} not-me frames)", profile_path.display(), profile.version, profile.me_count, profile.not_me_count);
-        println!("  Status         : {}", if trained { "trained" } else { "untrained (enroll your voice first)" });
-        if pitch_known {
-            println!("  Pitch range    : {:.0}-{:.0} Hz", pmin, pmax);
+        v.to_string()
+    }
+}
+
+fn score_csv_header() -> &'static str {
+    "file,sample_rate,duration_seconds,frames_scored,frames_skipped,score_p10,score_p50,score_p90,score_mean,spectral_p50,pitch_in_range,pitch_out_of_range,pitch_unknown,at_least_0_8,at_least_0_5,below_0_2,verdict"
+}
+
+fn score_csv_row(r: &ScoreReport) -> String {
+    format!(
+        "{},{},{:.3},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{},{},{},{},{},{},{}",
+        csv_field(&r.file), r.sample_rate, r.duration_seconds, r.frames_scored, r.frames_skipped,
+        r.p10, r.p50, r.p90, r.mean, r.spectral_p50, r.in_range, r.out_range, r.unknown_pitch,
+        r.pass80, r.pass50, r.low20, csv_field(&r.verdict)
+    )
+}
+
+fn print_profile_score_text(r: &ScoreReport) {
+    let n = r.frames_scored;
+    println!("Profile score for {}", r.file);
+    println!("  Profile        : {} (schema v{}, {} me frames, {} not-me frames)", r.profile_path, r.profile_version, r.me_count, r.not_me_count);
+    println!("  Status         : {}", if r.trained { "trained" } else { "untrained (enroll your voice first)" });
+    if r.pitch_known {
+        println!("  Pitch range    : {:.0}-{:.0} Hz", r.pmin, r.pmax);
+    }
+    println!("  Frames scored  : {} ({} skipped as quiet)", n, r.frames_skipped);
+    if n > 0 {
+        println!("  Score          : p10={:.2}  median={:.2}  p90={:.2}  mean={:.2}", r.p10, r.p50, r.p90, r.mean);
+        println!("  Spectral only  : median={:.2}", r.spectral_p50);
+        println!("  Pitch          : {} in range, {} out of range, {} unknown", r.in_range, r.out_range, r.unknown_pitch);
+        println!("  Frame shares   : >=0.80: {:.0}%  >=0.50: {:.0}%  <0.20: {:.0}%", 100.0 * r.pass80 as f32 / n as f32, 100.0 * r.pass50 as f32 / n as f32, 100.0 * r.low20 as f32 / n as f32);
+    }
+    println!("  Verdict        : {}", r.verdict);
+}
+
+/// `profile score PATH`: score one WAV file or every WAV file in a folder.
+fn run_profile_score(
+    profile: &VoiceProfile,
+    profile_path: &std::path::Path,
+    file: &std::path::Path,
+    cfg: &Config,
+    json: bool,
+    csv: bool,
+) -> Result<()> {
+    if file.is_dir() {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(file)
+            .with_context(|| format!("failed to read folder {}", file.display()))?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|x| x.to_str())
+                        .map(|x| x.eq_ignore_ascii_case("wav"))
+                        .unwrap_or(false)
+            })
+            .collect();
+        files.sort();
+        if files.is_empty() {
+            anyhow::bail!("no WAV files found in {}", file.display());
         }
-        println!("  Frames scored  : {} ({} skipped as quiet)", n, skipped);
-        if n > 0 {
-            println!("  Score          : p10={:.2}  median={:.2}  p90={:.2}  mean={:.2}", pct(&scores, 0.1), median, pct(&scores, 0.9), mean_of(&scores));
-            println!("  Spectral only  : median={:.2}", pct(&spectral, 0.5));
-            println!("  Pitch          : {} in range, {} out of range, {} unknown", in_range, out_range, unknown_pitch);
-            println!("  Frame shares   : >=0.80: {:.0}%  >=0.50: {:.0}%  <0.20: {:.0}%", 100.0 * pass80 as f32 / n as f32, 100.0 * pass50 as f32 / n as f32, 100.0 * low20 as f32 / n as f32);
+        let mut reports = Vec::new();
+        let mut failed = 0usize;
+        for f in &files {
+            match score_wav(profile, profile_path, f, cfg) {
+                Ok(r) => reports.push(r),
+                Err(e) => {
+                    failed += 1;
+                    eprintln!("[Microphone Utilities] skipping {}: {:#}", f.display(), e);
+                }
+            }
         }
-        println!("  Verdict        : {}", verdict);
+        if json {
+            println!(
+                "{{\n  \"profile\": \"{}\",\n  \"files\": [",
+                json_escape_text(&profile_path.display().to_string())
+            );
+            for (idx, r) in reports.iter().enumerate() {
+                let comma = if idx + 1 == reports.len() { "" } else { "," };
+                println!("    {}{}", score_json_compact(r), comma);
+            }
+            println!("  ],\n  \"failed\": {}\n}}", failed);
+        } else if csv {
+            println!("{}", score_csv_header());
+            for r in &reports {
+                println!("{}", score_csv_row(r));
+            }
+        } else {
+            for r in &reports {
+                print_profile_score_text(r);
+                println!();
+            }
+            println!("Batch: {} file(s) scored, {} failed", reports.len(), failed);
+        }
+        if failed > 0 {
+            anyhow::bail!("{} of {} WAV file(s) could not be scored", failed, files.len());
+        }
+        return Ok(());
+    }
+    let report = score_wav(profile, profile_path, file, cfg)?;
+    if json {
+        println!("{}", score_json_pretty(&report));
+    } else if csv {
+        println!("{}", score_csv_header());
+        println!("{}", score_csv_row(&report));
+    } else {
+        print_profile_score_text(&report);
     }
     Ok(())
+}
+
+/// `settings --path`: print every settings/profile data file that the app uses.
+fn print_settings_paths(profile_path: &std::path::Path) {
+    println!("Settings file      : {}", config::settings_path(profile_path).display());
+    println!("Profile file       : {}", profile_path.display());
+    println!("Named profiles dir : {}", profiles::profiles_dir(profile_path).display());
+    println!("Features file      : {}", features::state_path(profile_path).display());
+    println!("Noise profiles     : {}", config::noise_profiles_path(profile_path).display());
+    println!("IPC token          : {}", config::ipc_token_path(profile_path).display());
+    println!("Debug capture dir  : {}", config::debug_capture_dir(profile_path).display());
+}
+
+/// `settings --import FILE`: validate, backup, and atomically replace settings.
+fn import_settings_file(
+    dest: &std::path::Path,
+    src: &std::path::Path,
+) -> Result<String> {
+    let same = match (std::fs::canonicalize(src), std::fs::canonicalize(dest)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => src == dest,
+    };
+    if same {
+        anyhow::bail!("source and destination settings are the same file: {}", src.display());
+    }
+    let text = std::fs::read_to_string(src)
+        .with_context(|| format!("failed to read settings file {} for import", src.display()))?;
+    let table: toml::Table = text
+        .parse()
+        .with_context(|| format!("invalid TOML in {}: import refused", src.display()))?;
+    let raw: Config = toml::from_str(&text)
+        .with_context(|| format!("invalid setting value in {}: import refused", src.display()))?;
+    let mut clean = raw.clone();
+    clean.sanitize();
+    let raw_table = toml::to_string(&raw).ok().and_then(|s| s.parse::<toml::Table>().ok()).unwrap_or_default();
+    let clean_table = toml::to_string(&clean).ok().and_then(|s| s.parse::<toml::Table>().ok()).unwrap_or_default();
+    let changed: Vec<String> = raw_table
+        .iter()
+        .filter(|(k, v)| clean_table.get(*k) != Some(*v))
+        .map(|(k, _)| k.clone())
+        .collect();
+    let known: Vec<String> = toml::to_string(&Config::default())
+        .ok()
+        .and_then(|s| s.parse::<toml::Table>().ok())
+        .map(|t| t.keys().cloned().collect())
+        .unwrap_or_default();
+    let unknown: Vec<String> = table.keys().filter(|k| !known.contains(k)).cloned().collect();
+    let backup = config::backup_file(dest)?;
+    clean.save(dest)?;
+    let mut msg = format!("Imported settings from {} to {}", src.display(), dest.display());
+    if changed.is_empty() {
+        msg.push_str(" (all values in range)");
+    } else {
+        msg.push_str(&format!(" ({} value(s) clamped/normalized: {})", changed.len(), changed.join(", ")));
+    }
+    if !unknown.is_empty() {
+        msg.push_str(&format!("; unknown keys ignored: {}", unknown.join(", ")));
+    }
+    if let Some(b) = backup {
+        msg.push_str(&format!(". Previous settings backed up to {}", b.display()));
+    }
+    Ok(msg)
+}
+
+/// Compiled capabilities for `info`/`doctor`.
+fn compiled_capabilities() -> Vec<&'static str> {
+    let mut caps: Vec<&'static str> = Vec::new();
+    if cfg!(feature = "ml") { caps.push("ml"); }
+    if cfg!(feature = "gui") { caps.push("gui"); }
+    if cfg!(feature = "tray") { caps.push("tray"); }
+    if cfg!(windows) { caps.push("windows"); }
+    if caps.is_empty() { caps.push("core"); }
+    caps
+}
+
+/// `info`: version, build capabilities, platform, and data paths.
+fn print_info(profile_path: &std::path::Path, json: bool) {
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let caps = compiled_capabilities();
+    let settings = config::settings_path(profile_path);
+    let features_path = features::state_path(profile_path);
+    let noise_path = config::noise_profiles_path(profile_path);
+    let token_path = config::ipc_token_path(profile_path);
+    let debug_dir = config::debug_capture_dir(profile_path);
+    let install_kind = install_kind_marker(&exe);
+    if json {
+        println!(
+            "{{\n  \"version\": \"{}\",\n  \"os\": \"{}\",\n  \"arch\": \"{}\",\n  \"capabilities\": [{}],\n  \"executable\": \"{}\",\n  \"install_kind\": \"{}\",\n  \"profile\": \"{}\",\n  \"settings\": \"{}\",\n  \"features\": \"{}\",\n  \"noise_profiles\": \"{}\",\n  \"ipc_token\": \"{}\",\n  \"debug_capture_dir\": \"{}\"\n}}",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            caps.iter().map(|c| format!("\"{}\"", c)).collect::<Vec<_>>().join(", "),
+            json_escape_text(&exe),
+            install_kind,
+            json_escape_text(&profile_path.display().to_string()),
+            json_escape_text(&settings.display().to_string()),
+            json_escape_text(&features_path.display().to_string()),
+            json_escape_text(&noise_path.display().to_string()),
+            json_escape_text(&token_path.display().to_string()),
+            json_escape_text(&debug_dir.display().to_string()),
+        );
+    } else {
+        println!("Microphone Utilities v{}", env!("CARGO_PKG_VERSION"));
+        println!("  OS / arch    : {} / {}", std::env::consts::OS, std::env::consts::ARCH);
+        println!("  Capabilities : {}", caps.join(", "));
+        println!("  Executable   : {}", exe);
+        println!("  Install kind : {}", install_kind);
+        println!("  Profile      : {}", profile_path.display());
+        println!("  Settings     : {}", settings.display());
+        println!("  Features     : {}", features_path.display());
+        println!("  Noise        : {}", noise_path.display());
+        println!("  IPC token    : {}", token_path.display());
+        println!("  Debug dir    : {}", debug_dir.display());
+    }
+}
+
+/// Read the `.mu-install` marker beside the executable (`msi`, `setup`, or portable).
+fn install_kind_marker(exe: &str) -> &'static str {
+    let _ = exe;
+    let marker = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join(".mu-install")));
+    match marker.and_then(|m| std::fs::read_to_string(m).ok()) {
+        Some(kind) if kind.contains("msi") => "msi",
+        Some(kind) if kind.contains("setup") => "setup",
+        Some(kind) if !kind.trim().is_empty() => "installed",
+        _ => "portable/development",
+    }
+}
+
+/// `noise status|reset`: inspect or remove saved per-device noise floors.
+fn run_noise(profile_path: &std::path::Path, cli: &Cli, action: NoiseAction) -> Result<()> {
+    let path = config::noise_profiles_path(profile_path);
+    let now = features::now_unix();
+    let mut cfg = Config::load(&config::settings_path(profile_path))?;
+    cfg.apply_cli(cli);
+    let active_key = noise_profile::device_key(cfg.input.as_deref());
+    match action {
+        NoiseAction::Status { json } => {
+            let store = noise_profile::NoiseProfileStore::load(&path)?;
+            if json {
+                let mut items = Vec::new();
+                for (key, entry) in &store.devices {
+                    items.push(format!(
+                        "{{\"device\": \"{}\", \"active\": {}, \"learned_bands\": {}, \"noise_ema_dbfs\": {:.1}, \"updated_at\": {}, \"updated_secs_ago\": {}}}",
+                        json_escape_text(key),
+                        *key == active_key,
+                        entry.bands.iter().filter(|&&v| v > 1e-12).count(),
+                        entry.noise_ema_dbfs,
+                        entry.updated_at,
+                        now.saturating_sub(entry.updated_at)
+                    ));
+                }
+                println!(
+                    "{{\n  \"file\": \"{}\",\n  \"active_device\": \"{}\",\n  \"devices\": [{}]\n}}",
+                    json_escape_text(&path.display().to_string()),
+                    json_escape_text(&active_key),
+                    items.join(", ")
+                );
+            } else {
+                println!("Saved noise profiles: {}", path.display());
+                println!("Active device key  : {}", active_key);
+                if store.devices.is_empty() {
+                    println!("  (none saved yet; the processor learns a floor while it runs)");
+                } else {
+                    for (key, entry) in &store.devices {
+                        println!(
+                            "  - {} {}({} learned bands, noise ema {:.1} dBFS, updated {})",
+                            key,
+                            if *key == active_key { "[active] " } else { "" },
+                            entry.bands.iter().filter(|&&v| v > 1e-12).count(),
+                            entry.noise_ema_dbfs,
+                            features::format_age(now, entry.updated_at)
+                        );
+                    }
+                }
+                println!("Reset with `microphone-utilities noise reset` (or `--all`).");
+            }
+        }
+        NoiseAction::Reset { all, json } => {
+            let mut store = noise_profile::NoiseProfileStore::load(&path)?;
+            let targets: Vec<String> = if all {
+                store.devices.keys().cloned().collect()
+            } else if store.devices.contains_key(&active_key) {
+                vec![active_key.clone()]
+            } else {
+                Vec::new()
+            };
+            let backup = if targets.is_empty() { None } else { config::backup_file(&path)? };
+            for key in &targets {
+                store.devices.remove(key);
+            }
+            let remaining = store.devices.len();
+            if !targets.is_empty() {
+                store.save(&path)?;
+            }
+            if json {
+                let list = targets.iter().map(|k| format!("\"{}\"", json_escape_text(k))).collect::<Vec<_>>().join(", ");
+                println!(
+                    "{{\"file\": \"{}\", \"removed\": [{}], \"remaining\": {}, \"backup\": {}}}",
+                    json_escape_text(&path.display().to_string()),
+                    list,
+                    remaining,
+                    match backup { Some(ref b) => format!("\"{}\"", json_escape_text(&b.display().to_string())), None => "null".to_string() }
+                );
+            } else if targets.is_empty() {
+                println!("No saved noise profile to remove for device key '{}'.", active_key);
+            } else {
+                println!("Removed saved noise profile(s) for: {}", targets.join(", "));
+                println!("Remaining saved devices: {}", remaining);
+                if let Some(b) = backup {
+                    println!("Previous noise profiles backed up to {}", b.display());
+                }
+                println!("If the processor is running, run `microphone-utilities send noise-reset` to clear its live floor.");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parsed header of a MUML1 neural model (used by `models info|test`).
+#[derive(Debug, Clone, PartialEq)]
+struct MumlHeader {
+    layers: u32,
+    input: u32,
+    hidden: u32,
+    output: u32,
+    act_hidden: u8,
+    act_out: u8,
+    scale_hidden: f32,
+    scale_out: f32,
+}
+
+fn parse_muml_header(bytes: &[u8]) -> Result<MumlHeader> {
+    if bytes.len() < 38 || &bytes[..8] != b"MUML1\0\0\0" {
+        anyhow::bail!("not a MUML model (bad magic or truncated)");
+    }
+    let u32_at = |i: usize| -> u32 { u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) };
+    let f32_at = |i: usize| -> f32 { f32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) };
+    let header = MumlHeader {
+        layers: u32_at(8),
+        input: u32_at(12),
+        hidden: u32_at(16),
+        output: u32_at(20),
+        act_hidden: bytes[24],
+        act_out: bytes[25],
+        scale_hidden: f32_at(26),
+        scale_out: f32_at(30),
+    };
+    if header.layers == 0
+        || header.layers > 8
+        || header.input == 0
+        || header.hidden == 0
+        || header.output == 0
+        || header.input > 512
+        || header.hidden > 512
+        || header.output > 512
+    {
+        anyhow::bail!("unsupported model dimensions");
+    }
+    let stored = u32_at(bytes.len() - 4);
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&bytes[..bytes.len() - 4]);
+    if hasher.finalize() != stored {
+        anyhow::bail!("model checksum mismatch");
+    }
+    Ok(header)
+}
+
+fn activation_name(code: u8) -> &'static str {
+    match code {
+        1 => "relu",
+        2 => "sigmoid",
+        3 => "tanh",
+        0 => "linear",
+        _ => "unknown",
+    }
+}
+
+/// Synthetic speech-like feature frame for testing a model without audio.
+fn synth_model_feature() -> [f32; ml::ML_INPUTS] {
+    let mut bands = [1e-6f32; ml::ML_MASK_BANDS];
+    let f0 = 132.0f32;
+    for b in 0..ml::ML_MASK_BANDS {
+        let hz = 40.0 * (200.0f32).powf((b as f32 + 0.5) / ml::ML_MASK_BANDS as f32);
+        let mut p = 0.0f32;
+        for h in 1..40 {
+            let f = f0 * h as f32;
+            if f < hz * 0.72 || f > hz * 1.4 {
+                continue;
+            }
+            let f1 = (-((f - 500.0) / 140.0).powi(2)).exp();
+            let f2 = (-((f - 1500.0) / 260.0).powi(2)).exp() * 0.6;
+            p += (0.4 + f1 + f2) / h as f32;
+        }
+        bands[b] = p.max(1e-6);
+    }
+    let mut feat = [0.0f32; ml::ML_INPUTS];
+    ml::build_features(&bands, -20.0, 0.2, 0.1, Some(140.0), 1.0, &mut feat);
+    feat
+}
+
+#[derive(Debug, Clone)]
+struct ModelProbe {
+    source: String,
+    header: MumlHeader,
+    outputs: Vec<f32>,
+    voice_prob: Option<f32>,
+    mask_mean: Option<f32>,
+    vad: Option<f32>,
+}
+
+fn probe_model(
+    path: Option<&std::path::Path>,
+    builtin: &[u8],
+    expected_outputs: usize,
+    label: &str,
+) -> Result<ModelProbe> {
+    let (bytes, source) = match path {
+        Some(p) => (
+            std::fs::read(p).with_context(|| format!("failed to read model {}", p.display()))?,
+            p.display().to_string(),
+        ),
+        None => (builtin.to_vec(), format!("built-in {label}")),
+    };
+    let header = parse_muml_header(&bytes)?;
+    if header.input as usize != ml::ML_INPUTS {
+        anyhow::bail!("model expects {} inputs but this build provides {}", header.input, ml::ML_INPUTS);
+    }
+    if header.output as usize != expected_outputs {
+        anyhow::bail!("model has {} outputs but the {label} runtime expects {}", header.output, expected_outputs);
+    }
+    let mut net = ml::NeuralNet::from_bytes(&bytes)
+        .with_context(|| format!("failed to load {}", source))?;
+    let feat = synth_model_feature();
+    let mut outputs = vec![0.0f32; expected_outputs];
+    if !net.forward(&feat, &mut outputs) {
+        anyhow::bail!("model inference failed for {}", source);
+    }
+    let mut probe = ModelProbe {
+        source,
+        header,
+        outputs: outputs.iter().map(|v| if v.is_finite() { *v } else { 0.0 }).collect(),
+        voice_prob: None,
+        mask_mean: None,
+        vad: None,
+    };
+    if expected_outputs == ml::ML_MASK_BANDS + 1 {
+        let prob = probe.outputs[ml::ML_MASK_BANDS].clamp(0.0, 1.0);
+        let mask_mean = probe.outputs[..ml::ML_MASK_BANDS].iter().map(|v| v.clamp(0.0, 1.0)).sum::<f32>()
+            / ml::ML_MASK_BANDS as f32;
+        probe.voice_prob = Some(prob);
+        probe.mask_mean = Some(mask_mean);
+    } else if expected_outputs == 1 {
+        probe.vad = Some(probe.outputs[0].clamp(0.0, 1.0));
+    }
+    Ok(probe)
+}
+
+fn model_probe_json(p: &ModelProbe) -> String {
+    let mut out = format!(
+        "{{\"source\": \"{}\", \"layers\": {}, \"input\": {}, \"hidden\": {}, \"output\": {}, \"hidden_activation\": \"{}\", \"output_activation\": \"{}\", \"scale_hidden\": {:.6}, \"scale_out\": {:.6}",
+        json_escape_text(&p.source), p.header.layers, p.header.input, p.header.hidden, p.header.output,
+        activation_name(p.header.act_hidden), activation_name(p.header.act_out), p.header.scale_hidden, p.header.scale_out
+    );
+    if let Some(v) = p.voice_prob {
+        out.push_str(&format!(", \"voice_prob\": {:.3}", v));
+    }
+    if let Some(v) = p.mask_mean {
+        out.push_str(&format!(", \"mask_mean\": {:.3}", v));
+    }
+    if let Some(v) = p.vad {
+        out.push_str(&format!(", \"vad\": {:.3}", v));
+    }
+    out.push('}');
+    out
+}
+
+fn print_model_probe(label: &str, p: &ModelProbe) {
+    println!(
+        "  {}: {} [{}->{}->{}, {}/{}, scale {:.5}/{:.5}, crc ok]",
+        label, p.source, p.header.input, p.header.hidden, p.header.output,
+        activation_name(p.header.act_hidden), activation_name(p.header.act_out),
+        p.header.scale_hidden, p.header.scale_out
+    );
+    if let (Some(prob), Some(mask)) = (p.voice_prob, p.mask_mean) {
+        println!("    test: voice_prob={:.3} mask_mean={:.3}", prob, mask);
+    }
+    if let Some(vad) = p.vad {
+        println!("    test: vad={:.3}", vad);
+    }
+}
+
+/// `models info|test`: inspect model headers and test inference on a synthetic frame.
+fn run_models(profile_path: &std::path::Path, cli: &Cli, action: ModelAction) -> Result<()> {
+    let mut cfg = Config::load(&config::settings_path(profile_path))?;
+    cfg.apply_cli(cli);
+    match action {
+        ModelAction::Info { json } => {
+            let speaker_runtime = ml::MlRuntime::speaker(cfg.ml_model.as_deref());
+            let vad_runtime = ml::VadRuntime::new(cfg.vad_model.as_deref());
+            let builtin_speaker = parse_muml_header(ml::BUILTIN_SPEAKER_MODEL)?;
+            let builtin_vad = parse_muml_header(ml::BUILTIN_VAD_MODEL)?;
+            if json {
+                println!(
+                    "{{\n  \"compiled\": {},\n  \"ml_enabled\": {},\n  \"ml_strength\": {:.2},\n  \"speaker_active\": {},\n  \"speaker_source\": \"{}\",\n  \"speaker_builtin\": {{\"layers\": {}, \"input\": {}, \"hidden\": {}, \"output\": {}, \"hidden_activation\": \"{}\", \"output_activation\": \"{}\"}},\n  \"neural_vad\": {},\n  \"vad_active\": {},\n  \"vad_source\": \"{}\",\n  \"vad_builtin\": {{\"layers\": {}, \"input\": {}, \"hidden\": {}, \"output\": {}, \"hidden_activation\": \"{}\", \"output_activation\": \"{}\"}}\n}}",
+                    cfg!(feature = "ml"),
+                    cfg.ml_enabled, cfg.ml_strength,
+                    speaker_runtime.active(), json_escape_text(speaker_runtime.source()),
+                    builtin_speaker.layers, builtin_speaker.input, builtin_speaker.hidden, builtin_speaker.output,
+                    activation_name(builtin_speaker.act_hidden), activation_name(builtin_speaker.act_out),
+                    cfg.neural_vad,
+                    vad_runtime.active(), json_escape_text(vad_runtime.source()),
+                    builtin_vad.layers, builtin_vad.input, builtin_vad.hidden, builtin_vad.output,
+                    activation_name(builtin_vad.act_hidden), activation_name(builtin_vad.act_out),
+                );
+            } else {
+                println!("Neural models (compiled 'ml' feature: {})", cfg!(feature = "ml"));
+                println!("  Speaker isolation: enabled={} strength={:.2} runtime={} source={}", cfg.ml_enabled, cfg.ml_strength, if speaker_runtime.active() { "active" } else { "fallback" }, speaker_runtime.source());
+                println!("    built-in model: [{}->{}->{}, {}/{}, scale {:.5}/{:.5}]", builtin_speaker.input, builtin_speaker.hidden, builtin_speaker.output, activation_name(builtin_speaker.act_hidden), activation_name(builtin_speaker.act_out), builtin_speaker.scale_hidden, builtin_speaker.scale_out);
+                if !speaker_runtime.active() {
+                    println!("    WARN: custom speaker model failed to load; the DSP path is used instead.");
+                }
+                println!("  Neural VAD       : enabled={} runtime={} source={}", cfg.neural_vad, if vad_runtime.active() { "active" } else { "fallback" }, vad_runtime.source());
+                println!("    built-in model: [{}->{}->{}, {}/{}, scale {:.5}/{:.5}]", builtin_vad.input, builtin_vad.hidden, builtin_vad.output, activation_name(builtin_vad.act_hidden), activation_name(builtin_vad.act_out), builtin_vad.scale_hidden, builtin_vad.scale_out);
+                if !vad_runtime.active() {
+                    println!("    WARN: custom VAD model failed to load; the DSP VAD is used instead.");
+                }
+                println!("Run `microphone-utilities models test` to test inference on a synthetic speech-like frame.");
+            }
+        }
+        ModelAction::Test { model, vad_model, json } => {
+            let speaker_path = model.as_deref();
+            let vad_path = vad_model.as_deref();
+            let speaker = probe_model(speaker_path, ml::BUILTIN_SPEAKER_MODEL, ml::ML_MASK_BANDS + 1, "speaker")?;
+            let vad = probe_model(vad_path, ml::BUILTIN_VAD_MODEL, 1, "vad")?;
+            if json {
+                println!(
+                    "{{\n  \"ok\": true,\n  \"speaker\": {},\n  \"vad\": {}\n}}",
+                    model_probe_json(&speaker),
+                    model_probe_json(&vad)
+                );
+            } else {
+                println!("Model test (synthetic speech-like feature frame):");
+                print_model_probe("Speaker", &speaker);
+                print_model_probe("VAD", &vad);
+                println!("Both models loaded, passed checksum validation, and produced finite outputs.");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn profile_vector_diff(a: &VoiceProfile, b: &VoiceProfile) -> (f32, f32) {
+    let n = a.me_mean.len().min(b.me_mean.len()).max(1);
+    let mut abs_sum = 0.0f32;
+    let mut dot = 0.0f32;
+    let mut na = 0.0f32;
+    let mut nb = 0.0f32;
+    for i in 0..n {
+        let x = a.me_mean.get(i).copied().unwrap_or(0.0);
+        let y = b.me_mean.get(i).copied().unwrap_or(0.0);
+        abs_sum += (x - y).abs();
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    let cosine = if na > 0.0 && nb > 0.0 { dot / (na.sqrt() * nb.sqrt()) } else { 0.0 };
+    (abs_sum / n as f32, cosine)
+}
+
+/// `profile compare A B`: compare two profiles (active or saved names/paths).
+fn run_profile_compare(profile_path: &std::path::Path, a: &str, b: &str, json: bool) -> Result<()> {
+    let (a_name, a_path) = profiles::resolve_profile_spec(profile_path, a)?;
+    let (b_name, b_path) = profiles::resolve_profile_spec(profile_path, b)?;
+    let pa = VoiceProfile::load(&a_path)
+        .with_context(|| format!("failed to load profile {}", a_path.display()))?;
+    let pb = VoiceProfile::load(&b_path)
+        .with_context(|| format!("failed to load profile {}", b_path.display()))?;
+    let (mean_abs_diff, cosine) = profile_vector_diff(&pa, &pb);
+    let (a_lo, a_hi) = pa.pitch_range();
+    let (b_lo, b_hi) = pb.pitch_range();
+    if json {
+        println!(
+            "{{\n  \"a\": {{\"name\": \"{}\", \"path\": \"{}\", \"schema\": {}, \"trained\": {}, \"me_frames\": {}, \"not_me_frames\": {}, \"pitch_min\": {:.1}, \"pitch_max\": {:.1}}},\n  \"b\": {{\"name\": \"{}\", \"path\": \"{}\", \"schema\": {}, \"trained\": {}, \"me_frames\": {}, \"not_me_frames\": {}, \"pitch_min\": {:.1}, \"pitch_max\": {:.1}}},\n  \"mean_abs_diff\": {:.4},\n  \"cosine_similarity\": {:.4},\n  \"same_file\": {}\n}}",
+            json_escape_text(&a_name), json_escape_text(&a_path.display().to_string()), pa.version, pa.is_trained(), pa.me_count, pa.not_me_count, a_lo, a_hi,
+            json_escape_text(&b_name), json_escape_text(&b_path.display().to_string()), pb.version, pb.is_trained(), pb.me_count, pb.not_me_count, b_lo, b_hi,
+            mean_abs_diff, cosine,
+            std::fs::canonicalize(&a_path).ok() == std::fs::canonicalize(&b_path).ok() && a_path.exists()
+        );
+    } else {
+        println!("Profile comparison");
+        println!("  A: {} ({}) schema v{}, {}, {} me / {} not-me frames, pitch {:.0}-{:.0} Hz", a_name, a_path.display(), pa.version, if pa.is_trained() { "trained" } else { "untrained" }, pa.me_count, pa.not_me_count, a_lo, a_hi);
+        println!("  B: {} ({}) schema v{}, {}, {} me / {} not-me frames, pitch {:.0}-{:.0} Hz", b_name, b_path.display(), pb.version, if pb.is_trained() { "trained" } else { "untrained" }, pb.me_count, pb.not_me_count, b_lo, b_hi);
+        println!("  Mean |difference| of me vectors : {:.4} (lower = more similar)", mean_abs_diff);
+        println!("  Cosine similarity of me vectors : {:.4} (1.0 = identical direction)", cosine);
+        println!("  Pitch ranges overlap            : {}", !(a_hi < b_lo || b_hi < a_lo));
+        println!("  Frames differ (me / not-me)     : {} / {}", pa.me_count.max(pb.me_count) - pa.me_count.min(pb.me_count), pa.not_me_count.max(pb.not_me_count) - pa.not_me_count.min(pb.not_me_count));
+    }
+    Ok(())
+}
+
+/// JSON snapshot for `features recommend --json` (optional preview threshold).
+fn recommendation_json(state: &FeatureState, now: u64, days_override: Option<u32>) -> String {
+    let recs = state.recommendations_with(now, days_override);
+    let mut items = Vec::new();
+    for r in &recs {
+        items.push(format!(
+            "{{\"id\": \"{}\", \"name\": \"{}\", \"days_unused\": {}, \"last_used\": {}}}",
+            json_escape_text(&r.id), json_escape_text(&r.name), r.days_unused, r.last_used
+        ));
+    }
+    format!(
+        "{{\n  \"enabled\": {},\n  \"inactive_days\": {},\n  \"preview_days\": {},\n  \"count\": {},\n  \"recommendations\": [{}]\n}}",
+        state.recommendations.enabled,
+        state.recommendations.inactive_days,
+        match days_override { Some(d) => d.clamp(1, 3650).to_string(), None => "null".to_string() },
+        recs.len(),
+        items.join(", ")
+    )
 }
 
 fn doctor_push(checks: &mut Vec<(&'static str, &'static str, String)>, name: &'static str, level: &'static str, detail: String) {
@@ -1664,8 +2551,62 @@ fn run_doctor(profile_path: &std::path::Path, json: bool) -> Result<()> {
     }
     // 11. Debug capture folder.
     let dbg = config::debug_capture_dir(profile_path);
-    let dbg_count = std::fs::read_dir(&dbg).map(|it| it.flatten().filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("wav")).count()).unwrap_or(0);
-    doctor_push(&mut checks, "debug-capture", "PASS", if dbg_count > 0 { format!("{} snippet(s) in {}", dbg_count, dbg.display()) } else { "off (no debug snippets saved)".to_string() });
+    let dbg_summary = diagnostics::debug_snippet_summary(&dbg);
+    doctor_push(&mut checks, "debug-capture", "PASS", if dbg_summary.count > 0 {
+        format!("{} snippet(s), {} byte(s) in {}", dbg_summary.count, dbg_summary.bytes, dbg.display())
+    } else {
+        "off (no debug snippets saved)".to_string()
+    });
+    // 12. Daemon log (written by GUI/tray/autostart background starts).
+    let daemon_log = profile_path.with_file_name("daemon.log");
+    match std::fs::read_to_string(&daemon_log) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            doctor_push(&mut checks, "daemon-log", "PASS", "no daemon.log yet (the processor has not been started in the background)".to_string());
+        }
+        Err(e) => doctor_push(&mut checks, "daemon-log", "WARN", format!("cannot read {}: {}", daemon_log.display(), e)),
+        Ok(text) => {
+            let error_line = text
+                .lines()
+                .rev()
+                .find(|l| {
+                    let lower = l.to_ascii_lowercase();
+                    lower.contains("error") || lower.contains("failed") || lower.contains("unavailable") || lower.contains("panicked")
+                })
+                .map(|l| l.trim().to_string());
+            match error_line {
+                Some(line) => doctor_push(&mut checks, "daemon-log", "WARN", format!("{} contains a recent problem line: {}", daemon_log.display(), line.chars().take(140).collect::<String>())),
+                None => doctor_push(&mut checks, "daemon-log", "PASS", format!("{} present ({} byte(s)), no error lines found", daemon_log.display(), text.len())),
+            }
+        }
+    }
+    // 13. Profile directory writable.
+    let data_dir = profile_path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| std::path::PathBuf::from("."));
+    if !data_dir.exists() {
+        doctor_push(&mut checks, "profile-dir", "WARN", format!("data directory {} does not exist yet", data_dir.display()));
+    } else {
+        let probe = data_dir.join(format!(".mu-write-test-{}", std::process::id()));
+        match std::fs::write(&probe, b"ok").and_then(|_| std::fs::remove_file(&probe)) {
+            Ok(()) => doctor_push(&mut checks, "profile-dir", "PASS", format!("{} is writable", data_dir.display())),
+            Err(e) => doctor_push(&mut checks, "profile-dir", "FAIL", format!("{} is not writable: {}", data_dir.display(), e)),
+        }
+    }
+    // 14. DSP latency geometry.
+    let lookahead_ms = cfg.fft_len.saturating_sub(cfg.hop) as f32 / 48.0;
+    doctor_push(&mut checks, "latency", "PASS", format!("fft={} hop={} ({}x overlap), algorithmic lookahead {:.1} ms at 48 kHz", cfg.fft_len, cfg.hop, if cfg.hop == 0 { 0 } else { cfg.fft_len / cfg.hop }, lookahead_ms));
+    // 15. Auto-start entry.
+    match autostart::current_mode() {
+        Some(autostart::StartupMode::Core) => doctor_push(&mut checks, "autostart", "PASS", "logon auto-start is installed (background processor only)".to_string()),
+        Some(autostart::StartupMode::Tray) => doctor_push(&mut checks, "autostart", "PASS", "logon auto-start is installed (background processor + tray)".to_string()),
+        None => doctor_push(&mut checks, "autostart", "PASS", "logon auto-start is off".to_string()),
+    }
+    // 16. Live IPC liveness probe (only when a token exists).
+    if token_path.exists() {
+        match ipc::request_command(&["ping".to_string()], &token_path, None) {
+            Ok(reply) if reply.starts_with("pong") => doctor_push(&mut checks, "ipc-live", "PASS", format!("running processor answered: {}", reply)),
+            Ok(reply) => doctor_push(&mut checks, "ipc-live", "WARN", format!("token present but the processor answered unexpectedly: {}", reply)),
+            Err(e) => doctor_push(&mut checks, "ipc-live", "WARN", format!("token present but the running processor did not answer ping: {:#}", e)),
+        }
+    }
     let _ = now;
     let passed = checks.iter().filter(|c| c.1 == "PASS").count();
     let warned = checks.iter().filter(|c| c.1 == "WARN").count();
@@ -1999,9 +2940,11 @@ fn run_processor_with(
     } else {
         "disabled".to_string()
     };
-    eprintln!("[Microphone Utilities] Running. Press Ctrl+C to stop.");
-    eprintln!("  mode={:?} gain_db={} auto_level={} isolation={} presence={} limiter={} dBFS true_peak_limiter={} transient_suppression={} fft={} hop={} adaptive_noise={} noise_strength={} noise_attack={} stats={} ipc={}",
-        cli.mode, cfg.gain_db, cfg.auto_level, cfg.isolation, cfg.presence, cfg.limiter_dbfs, cfg.true_peak_limiter, cfg.transient_suppression, cfg.fft_len, cfg.hop, cfg.adaptive_noise_floor, cfg.adaptive_noise_strength, cfg.adaptive_noise_attack, cli.stats, ipc_banner);
+    if !cli.quiet {
+        eprintln!("[Microphone Utilities] Running. Press Ctrl+C to stop.");
+        eprintln!("  mode={:?} gain_db={} auto_level={} isolation={} presence={} limiter={} dBFS true_peak_limiter={} transient_suppression={} fft={} hop={} adaptive_noise={} noise_strength={} noise_attack={} stats={} ipc={}",
+            cli.mode, cfg.gain_db, cfg.auto_level, cfg.isolation, cfg.presence, cfg.limiter_dbfs, cfg.true_peak_limiter, cfg.transient_suppression, cfg.fft_len, cfg.hop, cfg.adaptive_noise_floor, cfg.adaptive_noise_strength, cfg.adaptive_noise_attack, cli.stats, ipc_banner);
+    }
     if ipc_handle.is_some() {
         eprintln!("  IPC token: {} (read by `send` automatically, or pass --token <TOKEN>)", token_path.display());
     }
@@ -2258,6 +3201,44 @@ fn run_control_loop(
                 ControlMsg::ToggleBypass => {
                     let prev = state.bypass.fetch_xor(true, Ordering::SeqCst);
                     eprintln!("[Microphone Utilities] bypass = {}", !prev);
+                }
+                ControlMsg::SetBypass(v) => {
+                    state.bypass.store(v, Ordering::SeqCst);
+                    eprintln!("[Microphone Utilities] bypass = {}", v);
+                }
+                ControlMsg::ReloadSettings => {
+                    match std::fs::read_to_string(&settings_path) {
+                        Ok(text) => match toml::from_str::<Config>(&text) {
+                            Ok(mut new_cfg) => {
+                                new_cfg.sanitize();
+                                if features::apply_gates(&mut new_cfg, tracker.state()).any() {
+                                    eprintln!("[Microphone Utilities] settings reload kept uninstalled segments off.");
+                                }
+                                let needs_restart = {
+                                    let p = processor.lock();
+                                    let cur = &p.config;
+                                    new_cfg.fft_len != cur.fft_len
+                                        || new_cfg.hop != cur.hop
+                                        || new_cfg.input != cur.input
+                                        || new_cfg.output != cur.output
+                                        || new_cfg.aec_enabled != cur.aec_enabled
+                                        || new_cfg.aec_taps != cur.aec_taps
+                                };
+                                if needs_restart {
+                                    *state.pending_config.lock() = Some(new_cfg);
+                                    state.audio_restart.store(true, Ordering::SeqCst);
+                                    eprintln!("[Microphone Utilities] reloaded settings on request (queued stream restart)");
+                                } else {
+                                    processor.lock().reconfigure(new_cfg);
+                                    eprintln!("[Microphone Utilities] reloaded settings on request from {}", settings_path.display());
+                                }
+                                last_settings = text;
+                                last_settings_sig = file_signature(&settings_path);
+                            }
+                            Err(e) => eprintln!("[Microphone Utilities] cannot reload settings: invalid settings.toml: {}", e),
+                        },
+                        Err(e) => eprintln!("[Microphone Utilities] cannot reload settings: {:#}", e),
+                    }
                 }
                 ControlMsg::SetGainDb(v) if v.is_finite() => {
                     let v = v.clamp(-120.0, 120.0);
@@ -2814,14 +3795,145 @@ mod cli_tests {
         let cli = Cli::try_parse_from(["microphone-utilities", "doctor", "--json"]).unwrap();
         assert!(matches!(cli.command, Some(Command::Doctor { json: true })));
         let cli = Cli::try_parse_from(["microphone-utilities", "settings", "--json"]).unwrap();
-        assert!(matches!(cli.command, Some(Command::Settings { json: true, check: false })));
+        assert!(matches!(cli.command, Some(Command::Settings { json: true, check: false, .. })));
         let cli = Cli::try_parse_from(["microphone-utilities", "settings", "--check"]).unwrap();
-        assert!(matches!(cli.command, Some(Command::Settings { json: false, check: true })));
+        assert!(matches!(cli.command, Some(Command::Settings { json: false, check: true, .. })));
         let cli = Cli::try_parse_from(["microphone-utilities", "profile", "score", "in.wav", "--json"]).unwrap();
         assert!(matches!(
             cli.command,
-            Some(Command::Profile { action: ProfileAction::Score { ref file, json: true } }) if file.to_string_lossy() == "in.wav"
+            Some(Command::Profile { action: ProfileAction::Score { ref file, json: true, csv: false } }) if file.to_string_lossy() == "in.wav"
         ));
+    }
+
+    #[test]
+    fn v122_new_commands_and_flags_parse() {
+        let cli = Cli::try_parse_from(["microphone-utilities", "info", "--json"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Info { json: true })));
+        let cli = Cli::try_parse_from(["microphone-utilities", "noise", "status", "--json"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Noise { action: Some(NoiseAction::Status { json: true }) })));
+        let cli = Cli::try_parse_from(["microphone-utilities", "noise", "reset", "--all"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Noise { action: Some(NoiseAction::Reset { all: true, json: false }) })));
+        let cli = Cli::try_parse_from(["microphone-utilities", "models"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Models { action: None })));
+        let cli = Cli::try_parse_from(["microphone-utilities", "models", "test", "--model", "a.muml", "--json"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Models { action: Some(ModelAction::Test { model: Some(ref p), vad_model: None, json: true }) }) if p.to_string_lossy() == "a.muml"));
+        let cli = Cli::try_parse_from(["microphone-utilities", "settings", "--path"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Settings { path: true, .. })));
+        let cli = Cli::try_parse_from(["microphone-utilities", "settings", "--export", "out.toml"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Settings { export: Some(ref p), .. }) if p.to_string_lossy() == "out.toml"));
+        let cli = Cli::try_parse_from(["microphone-utilities", "settings", "--import", "in.toml"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Settings { import: Some(ref p), .. }) if p.to_string_lossy() == "in.toml"));
+        let cli = Cli::try_parse_from(["microphone-utilities", "settings", "--reset"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Settings { reset: true, .. })));
+        assert!(Cli::try_parse_from(["microphone-utilities", "settings", "--reset", "--import", "x.toml"]).is_err());
+        assert!(Cli::try_parse_from(["microphone-utilities", "settings", "--json", "--path"]).is_err());
+        let cli = Cli::try_parse_from(["microphone-utilities", "profile", "compare", "active", "office", "--json"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Profile { action: ProfileAction::Compare { ref a, ref b, json: true } }) if a == "active" && b == "office"));
+        let cli = Cli::try_parse_from(["microphone-utilities", "profile", "score", "folder", "--csv"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Profile { action: ProfileAction::Score { csv: true, json: false, .. } })));
+        assert!(Cli::try_parse_from(["microphone-utilities", "profile", "score", "x.wav", "--csv", "--json"]).is_err());
+        let cli = Cli::try_parse_from(["microphone-utilities", "features", "list", "--json"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Features { action: Some(FeaturesAction::List { json: true }) })));
+        let cli = Cli::try_parse_from(["microphone-utilities", "features", "explain", "autostart"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Features { action: Some(FeaturesAction::Explain { id: Some(ref s) }) }) if s == "autostart"));
+        let cli = Cli::try_parse_from(["microphone-utilities", "features", "audit", "--fix"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Features { action: Some(FeaturesAction::Audit { fix: true }) })));
+        let cli = Cli::try_parse_from(["microphone-utilities", "features", "recommend", "--off", "--json"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Features { action: Some(FeaturesAction::Recommend { off: true, json: true, .. }) })));
+        let cli = Cli::try_parse_from(["microphone-utilities", "--quiet", "settings", "--json"]).unwrap();
+        assert!(cli.quiet);
+    }
+
+    #[test]
+    fn model_header_probe_and_json_helpers_work() {
+        let sp = parse_muml_header(ml::BUILTIN_SPEAKER_MODEL).unwrap();
+        assert_eq!((sp.layers, sp.input, sp.output, sp.act_hidden, sp.act_out), (2, 30, 25, 1, 2));
+        let vd = parse_muml_header(ml::BUILTIN_VAD_MODEL).unwrap();
+        assert_eq!((vd.output, vd.act_out), (1, 2));
+        assert!(parse_muml_header(b"not a model").is_err());
+        let mut bad = ml::BUILTIN_VAD_MODEL.to_vec();
+        let last = bad.len() - 1;
+        bad[last] ^= 0xff;
+        assert!(parse_muml_header(&bad).is_err());
+        let probe = probe_model(None, ml::BUILTIN_SPEAKER_MODEL, ml::ML_MASK_BANDS + 1, "speaker").unwrap();
+        let prob = probe.voice_prob.unwrap();
+        assert!((0.0..=1.0).contains(&prob));
+        assert!((0.0..=1.0).contains(&probe.mask_mean.unwrap()));
+        let json = model_probe_json(&probe);
+        assert!(json.contains("\"voice_prob\"") && json.contains("\"layers\": 2"));
+        let vad = probe_model(None, ml::BUILTIN_VAD_MODEL, 1, "vad").unwrap();
+        assert!((0.0..=1.0).contains(&vad.vad.unwrap()));
+        assert!(probe_model(None, ml::BUILTIN_VAD_MODEL, ml::ML_MASK_BANDS + 1, "speaker").is_err());
+    }
+
+    #[test]
+    fn score_csv_and_compare_and_recommendation_json_helpers() {
+        // CSV rows use RFC 4180 quoting for fields with commas/quotes.
+        let _ = csv_field("plain");
+        let report = ScoreReport {
+            file: "a,\"b\".wav".into(), profile_path: "p.toml".into(), trained: true, pitch_known: true,
+            sample_rate: 16000, duration_seconds: 1.5, frames_scored: 10, frames_skipped: 2,
+            p10: 0.1, p50: 0.5, p90: 0.9, mean: 0.5, spectral_p50: 0.6,
+            in_range: 8, out_range: 1, unknown_pitch: 1, pass80: 2, pass50: 5, low20: 3,
+            verdict: "mixed, noisy".into(), profile_version: 3, me_count: 7, not_me_count: 2,
+            pmin: 85.0, pmax: 320.0,
+        };
+        let row = score_csv_row(&report);
+        assert!(row.starts_with("\"a,\"\"b\"\".wav\",16000,1.500,10,2,0.100,0.500,0.900,0.500,0.600,8,1,1,2,5,3,\"mixed, noisy\""), "got {row}");
+        assert_eq!(score_csv_header().split(',').count(), 17);
+        assert!(score_csv_row(&report).ends_with("\"mixed, noisy\""));
+        let json = score_json_pretty(&report);
+        assert!(json.contains("\"duration_seconds\": 1.500"));
+        assert!(score_json_compact(&report).starts_with('{') && score_json_compact(&report).ends_with('}'));
+        let mut a = VoiceProfile::default();
+        let mut b = VoiceProfile::default();
+        a.me_mean[0] = 1.0;
+        b.me_mean[0] = 1.0;
+        let (diff, cos) = profile_vector_diff(&a, &b);
+        assert!(diff.abs() < 1e-6);
+        assert!((cos - 1.0).abs() < 1e-5);
+        b.me_mean[0] = -1.0;
+        let (diff2, cos2) = profile_vector_diff(&a, &b);
+        assert!(diff2 > 0.0);
+        assert!((cos2 + 1.0).abs() < 1e-5);
+        let state = FeatureState::default_all(1);
+        let now = 100 * features::DAY_SECS;
+        let rec = recommendation_json(&state, now, Some(10));
+        assert!(rec.contains("\"preview_days\": 10"));
+        assert!(rec.contains("\"count\":"));
+        assert!(recommendation_json(&state, 2, None).contains("\"preview_days\": null"));
+    }
+
+    #[test]
+    fn score_wav_import_settings_and_backup_round_trip() {
+        let dir = std::env::temp_dir().join(format!("mu_v122_cli_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let profile_path = dir.join("profile.toml");
+        let profile = VoiceProfile::default();
+        let report = score_wav(&profile, &profile_path, std::path::Path::new("fixtures/speech-a-room-clean.wav"), &Config::default()).unwrap();
+        assert_eq!(report.sample_rate, 16000);
+        assert!(report.duration_seconds > 2.5);
+        assert!(report.frames_scored + report.frames_skipped > 100);
+        assert_eq!(report.verdict, "profile is not trained yet");
+        // Import sanitizes values, rejects bad input, and backs up the old file.
+        let dest = dir.join("settings.toml");
+        std::fs::write(&dest, "gain_db = 1.0\n").unwrap();
+        let src = dir.join("import.toml");
+        std::fs::write(&src, "gain_db = 5.0\nisolation = 99.0\nunknown_key = 1\n").unwrap();
+        let msg = import_settings_file(&dest, &src).unwrap();
+        assert!(msg.contains("1 value(s) clamped/normalized: isolation"), "got {msg}");
+        assert!(msg.contains("unknown keys ignored: unknown_key"));
+        let loaded = Config::load(&dest).unwrap();
+        assert_eq!(loaded.gain_db, 5.0);
+        assert_eq!(loaded.isolation, 1.0);
+        assert_eq!(std::fs::read_to_string(dir.join("settings.toml.bak")).unwrap(), "gain_db = 1.0\n");
+        let bad = dir.join("bad.toml");
+        std::fs::write(&bad, "gain_db = not-a-number\n").unwrap();
+        assert!(import_settings_file(&dest, &bad).is_err());
+        assert_eq!(Config::load(&dest).unwrap().gain_db, 5.0, "failed import must not change settings");
+        assert!(import_settings_file(&dest, &dest).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

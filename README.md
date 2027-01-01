@@ -4,13 +4,13 @@ A small, low-overhead Rust background microphone utility for Windows.
 
 The goal: **only your voice gets through** — even when parents, roommates, or the TV are loud in the same room — with adjustable extreme gain boost or attenuation, automatic dynamic volume leveling (AGC), and a "talking directly to you" stereo presence effect from a mono microphone.
 
-Launch the **native Rust desktop app** (a normal window with a custom titlebar, no terminal) to start and stop voice processing, see live telemetry, pick devices, enroll your voice, manage features, and switch themes; or use the **plain background process**, optional **system-tray mode**, or the CLI. The app window can minimize or close to a lightweight tray helper so its UI memory is released while the core processor keeps running. A per-user Windows MSI installer (WiX v7) and a portable ZIP are the only downloads; a first-run choice selects the full app, tray only, or background processor only. Terminal calibration HUD, daemon detach, and per-user logon auto-start (core only, or core with tray icon) are included. Features are modular: add or remove feature segments later, and optionally get recommendations for uninstalling features you have not used for a long time.
+Launch the **native Rust desktop app** (a normal window with a custom titlebar, no terminal) to start and stop voice processing, see live telemetry, pick devices, enroll your voice, manage features, and switch themes; or use the **plain background process**, optional **system-tray mode**, or the CLI. The app window can minimize or close to a lightweight tray helper so its UI memory is released while the core processor keeps running. The release ships a per-user Windows MSI installer (WiX v7), a self-extracting setup EXE, and a portable ZIP; a first-run choice selects the full app, tray only, or background processor only (Tray and Background modes start the processor immediately). Terminal calibration HUD, daemon detach (Windows and Unix), and per-user logon auto-start (core only, or core with tray icon) are included. Features are modular: add or remove feature segments later, and optionally get recommendations for uninstalling features you have not used for a long time.
 
-> **Scope and limits:** the neural speaker-isolation and neural VAD stages use compact int8-quantized models embedded in the binary (trained on synthetic features, not ONNX/Silero/ECAPA), are **opt-in and off by default**, and fall back to the enrolled-profile DSP path on any model error. The core isolator is lightweight DSP plus an enrolled acoustic profile; a single mic that captures overlapping speech cannot be separated perfectly. See [docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md) for support boundaries and [AGENTS.md](AGENTS.md) for architecture and maintainer notes. Release history lives in [RELEASE_NOTES.md](RELEASE_NOTES.md).
+> **Scope and limits:** the neural speaker-isolation and neural VAD stages use compact int8-quantized models embedded in the binary (trained on real DSP fixture features, not ONNX/Silero/ECAPA), are **opt-in and off by default**, and fall back to the enrolled-profile DSP path on any model error. The core isolator is lightweight DSP plus an enrolled acoustic profile; a single mic that captures overlapping speech cannot be separated perfectly. See [docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md) for support boundaries and [AGENTS.md](AGENTS.md) for architecture and maintainer notes. Release history lives in [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
 ## Features
 
-- **Neural speaker isolation and VAD (opt-in):** `--ml` blends a compact quantized int8 speaker-mask model with the DSP path, `--neural-vad` blends a neural voice-activity probability, and `--ml-strength` / `--ml-model` / `--vad-model` tune them. Both models are embedded (`assets/models/*.muml`, CRC-32 checked) and any load error falls back to DSP. Feature segments `neural-isolation` and `neural-vad` gate them; both default off.
+- **Neural speaker isolation and VAD (opt-in):** `--ml` uses the compact quantized int8 speaker-mask model (30 -> 32 -> 25) and `--neural-vad` uses the VAD model (30 -> 24 -> 1); `--ml-strength` / `--ml-model` / `--vad-model` tune them. The neural voice probability is a noise prior that only attenuates non-voice frames (it never promotes another voice over the enrolled-profile decision), and neural VAD scales the DSP VAD by 0.35..1.0 instead of replacing it. Both models are embedded (`assets/models/*.muml`, CRC-32 checked) and any load error falls back to DSP. Feature segments `neural-isolation` and `neural-vad` gate them; both default off.
 - **Echo cancellation and loopback reference:** `--aec` runs an allocation-free NLMS adaptive echo canceller (double-talk freeze, ERLE telemetry) using Windows WASAPI loopback as the far-end reference. `--loopback-reference` also learns system audio as `not-me` while running. Feature segments `echo-cancellation` and `loopback-reference`.
 - **Windows accent color, app icon color, and middle-click autoscroll:** the accent picker has a **Windows accent** swatch that reads the current Windows accent from the registry, updates automatically when Windows changes it, and keeps contrast readable. The **App icon color** card sets the icon color separately: it can follow the app accent, follow the Windows accent, be **black and white**, or use a custom color or eyedropper sample. Middle-click the content area to start autoscroll; move the pointer away from the click point to scroll, and click again or press Esc to stop (ring and direction chevrons show the anchor).
 - **Calibration page and named profiles:** native **Calibration** tab with live voice-probability and input-level meters, pitch vs the enrolled profile range, ME / NOT ME buttons, and named profile save/use. Named profiles live in `profiles/<name>.toml`: `profile save NAME`, `profile use NAME`, `profile list`, `profile remove NAME`, live IPC `profile NAME` / `profile-save NAME`, and a tray **Profiles** submenu.
@@ -28,12 +28,12 @@ Launch the **native Rust desktop app** (a normal window with a custom titlebar, 
 - **Robust live audio path + recovery** — windowed-sinc resampler with continuous phase, PI drift correction for mismatched capture/playback clocks, jitter-buffer prefill, latency/underrun telemetry, and zero-allocation real-time callbacks. A supervisor reopens the capture/output streams with backoff when a stream errors or a device is unplugged/reconfigured, so the process and IPC stay alive instead of silently dying; multi-channel capture buffers carry partial frames across callbacks.
 - **Persistent settings + live hot reload** — `settings.toml` next to `profile.toml` stores gain, AGC target, isolation, presence, limiter ceiling, transient/true-peak toggles, FFT/hop geometry, adaptive noise floor, and device names. Editing scalar DSP fields while running takes effect immediately; changing `fft_len`/`hop` or `input`/`output` **reconfigures the DSP and reopens the audio streams live** (swapping the per-device noise profile if the input changed), with a fallback retry/backoff if the new device is unavailable. Live changes are saved back one field at a time.
 - **Profile backup, transfer & integrity** — `profile export`, `profile import`, `profile reset`, and `profile migrate` make it easy to back up a trained voice or move it to another machine. Import/reset/migrate back up the previous profile to `profile.toml.bak`. Profiles use schema `version = 3` with an explicit 64-bin layout marker, per-band means and variances, and an embedded CRC32 checksum that covers them: legacy v0/v1 profiles migrate automatically on load, v2 profiles have their old checksum verified before migrating to v3, tampered or checksum-missing files are rejected, and newer versions are refused instead of being silently overwritten. Profiles migrated from older versions start with default variance estimates; re-enroll or add ME / NOT ME labels for best separation.
-- **Diagnostics commands** — `doctor [--json]` runs 11 PASS/WARN/FAIL checks (version, profile schema/checksum/training, settings, feature state, learned noise profiles, neural models, default audio input, live IPC token, install kind, staged update, debug snippets); `profile score FILE.wav [--json]` scores every voiced frame of a WAV against the active profile and prints the distribution plus a plain verdict; `settings --json` prints effective settings for scripts; `settings --check` reports clamped values and unknown keys. `bench` now runs and prints both the generic and enrolled paths, and the IPC `status` line reports `score`, `vad`, noise floor, isolation gain, profile-mask gain, and output gain.
+- **Diagnostics commands** — `doctor [--json]` runs 15 PASS/WARN/FAIL checks (version, profile schema/checksum/training, settings, feature state, learned noise profiles, neural models, default audio input, IPC token/live ping, install kind, staged update, debug snippet summary, daemon log, profile-directory writability, latency geometry, auto-start state); `profile score FILE|DIR [--json] [--csv]` scores every voiced frame of a WAV (or every WAV in a folder) against the active profile and prints the distribution plus a plain verdict; `profile compare A B [--json]` compares two profiles; `info [--json]` prints version, capabilities, install kind and data paths; `noise status|reset` inspects or resets saved per-device noise floors; `models info|test` inspects and tests the `.muml` models; `settings --json` prints effective settings for scripts; `settings --check` reports clamped values and unknown keys; `settings --path|--export|--import|--reset` manage settings files with backups. `bench` runs both the generic and enrolled paths and supports `--json` and `--csv`, and the IPC `status` line reports `score`, `vad`, noise floor, isolation gain, profile-mask gain, and output gain.
 - **Authenticated localhost IPC** — `send` commands are gated by a per-run random token stored beside the profile (`ipc.token`); override with `--token` or `MU_IPC_TOKEN`.
-- **Background friendly** — `--daemon` detaches cleanly (`CreateProcessW` with an explicit handle list, so shells/pipes don't hang), `--log-file <PATH>` captures daemon stdout/stderr with 5 MB rotation to `<path>.old`, and `--install-autostart` / `--uninstall-autostart` manage a per-user HKCU Run entry with no admin rights. Logon can start **core only** (`--daemon --autostarted`, no window, no tray) or **core with tray icon** (`--autostart-tray`; the hidden tray helper starts the core); both use a generated hidden VBScript wrapper (`autostart-hidden.vbs`, run via `wscript.exe //B //Nologo`) so logon has no console flash. Uninstall removes both the registry value and wrapper script. If the executable moves while auto-start is installed, the next live run self-heals a missing/stale wrapper and registry pointer for the current executable (without creating an entry if you never opted in). A single-instance guard prevents two live processors from competing for the mic, and profile-editing commands refuse to overwrite a running instance's profile.
-- **Offline WAV processing** — `process in.wav out.wav` runs the exact same DSP pipeline without audio hardware, zero-pads the final partial frame, flushes the resampler tail on both resampling passes, and preserves the exact input length. Batch mode accepts a directory of top-level `.wav` files and an output directory, prints per-file progress, continues past individual failures, and never overwrites existing output files (`name.processed.wav`, `name.processed.2.wav`, ...).
-- **Windows installer, portable ZIP, and first-run setup** — the release ships one per-user MSI installer and one portable ZIP with SHA-256 checksums. The WiX v7 MSI wizard has a modern Windows folder picker, a Destination Folder note, a Start Menu shortcut, and an optional Desktop shortcut. The first time the app opens, it asks for **Full app**, **Tray only**, or **Background processor only** and saves the choice; change it later with **Change setup...** on the Features page. The app updates itself from the release MSI (installed copies) or the ZIP (portable copies). The old `setup.exe`, separate tray/lean ZIPs, and winget/Scoop manifest assets were removed in v1.2.1.
-- **Native Rust desktop app** — on Windows, launching the installed EXE (or a shortcut) with no arguments opens a complete native app window built with Rust (egui/eframe, Windows GUI subsystem, no terminal) with a **custom borderless titlebar** (drag, double-click maximize/restore, custom minimize/maximize/close buttons), **Segoe UI typography**, and **System / Light / Dark / Monochrome / Custom** themes with accent presets, custom colors, and a screen eyedropper that sync with Windows. The app icon follows the accent color, or its own color setting, in the in-app logo, window/taskbar icon, system tray, and Start menu shortcut. The listening test shows an error banner when its audio stream cannot start. Tabs: Home (Start/Stop the background processor, live telemetry, meters, AI status chips, controls, device pickers, sound settings, voice enrollment), Calibration (live probability/level meters, pitch vs profile range, ME / NOT ME labeling, named profiles), Features, Updates, Recommendations, and Settings (theme, accent presets + **Windows accent**, audio-intelligence toggles, language, minimize/close-to-tray, Start with Windows mode, About with shortcuts). Closing or minimizing with the tray option enabled exits the app window to free UI memory, leaves the lightweight tray helper and running core processor active, and can be disabled in Settings. The same window opens with `microphone-utilities ui` and from the tray menu; the local browser Feature Manager remains available via `features manage`.
+- **Background friendly** — `--daemon` detaches cleanly on Windows (`CreateProcessW` with an explicit handle list, so shells/pipes don't hang) and on Linux/macOS (new process group with redirected stdio), `--log-file <PATH>` captures daemon stdout/stderr with 5 MB rotation to `<path>.old`, and `--install-autostart` / `--uninstall-autostart` manage a per-user HKCU Run entry with no admin rights. Logon can start **core only** (`--daemon --autostarted`, no window, no tray) or **core with tray icon** (`--autostart-tray`; the hidden tray helper starts the core); both use a generated hidden VBScript wrapper (`autostart-hidden.vbs`, run via `wscript.exe //B //Nologo`) so logon has no console flash. Uninstall removes both the registry value and wrapper script. If the executable moves while auto-start is installed, the next live run self-heals a missing/stale wrapper and registry pointer for the current executable (without creating an entry if you never opted in). A single-instance guard prevents two live processors from competing for the mic, and profile-editing commands refuse to overwrite a running instance's profile.
+- **Offline WAV processing** — `process in.wav out.wav` runs the exact same DSP pipeline without audio hardware, zero-pads the final partial frame, flushes the resampler tail on both resampling passes, and preserves the exact input length. Batch mode accepts a directory of `.wav` files and an output directory (add `--recursive` to include sub-folders and mirror their layout, `--csv` for a machine-readable report), prints per-file progress, continues past individual failures, and never overwrites existing output files (`name.processed.wav`, `name.processed.2.wav`, ...).
+- **Windows installer, portable ZIP, setup EXE, and first-run setup** — the release ships a per-user MSI installer, a self-extracting `setup.exe`, and one portable ZIP with SHA-256 checksums. The WiX v7 MSI wizard has a modern Windows folder picker, a Destination Folder note, a Start Menu shortcut, and an optional Desktop shortcut. The setup EXE offers the same per-user install, Start with Windows mode, and generated uninstallers, with silent flags for scripts. The first time the app opens, it asks for **Full app**, **Tray only**, or **Background processor only** and saves the choice; Tray and Background choices start the processor immediately, and the dialog also accepts keys 1/2/3. Change it later with **Change setup...** on the Features page. The app updates itself from the release MSI (installed copies) or the ZIP (portable copies). Winget/Scoop manifest assets and separate tray/lean ZIPs remain removed.
+- **Native Rust desktop app** — on Windows, launching the installed EXE (or a shortcut) with no arguments opens a complete native app window built with Rust (egui/eframe, Windows GUI subsystem, no terminal) with a **custom borderless titlebar** (drag, double-click maximize/restore, custom minimize/maximize/close buttons), **Segoe UI typography**, and **System / Light / Dark / Monochrome / Custom** themes with accent presets, custom colors, and a screen eyedropper that sync with Windows. The app icon follows the accent color, or its own color setting, in the in-app logo, window/taskbar icon, system tray, and Start menu shortcut. The listening test shows an error banner when its audio stream cannot start. Tabs: Home (Start/Stop the background processor with a running/stopped badge, live telemetry, a three-series isolation timeline for voice probability/VAD/gain, meters, AI status chips, quick presets for Noisy room / Other voices or TV / Quiet room, controls, device pickers, sound settings, voice enrollment), Calibration (live probability/level meters, pitch vs profile range, profile quality score/grade, ME / NOT ME labeling, named profiles, reload from disk), Features (search/filter, Install all / Remove optional, setup mode), Updates (installed version, stable channel, pending update info), Recommendations, and Settings (theme, accent presets + **Windows accent**, audio-intelligence toggles, language, minimize/close-to-tray, Start with Windows mode, Tools and diagnostics card with open data folder / open daemon log / copy diagnostics summary / reset sound settings / reduce motion, About with shortcuts). F1 opens a keyboard-shortcuts overlay; Esc closes overlays and eyedroppers. Closing or minimizing with the tray option enabled exits the app window to free UI memory, leaves the lightweight tray helper and running core processor active, and can be disabled in Settings. The tray helper also offers **Restart processor** and shows the daemon log path in its tooltip. The same window opens with `microphone-utilities ui` and from the tray menu; the local browser Feature Manager remains available via `features manage`.
 - **Automatic updates** — checks GitHub Releases automatically (at startup and every 24 hours) and offers a **Check for updates** button in the native UI, the browser Feature Manager, and the tray menu. Choose when updates install: **immediately**, **in the background**, **when the app is closed**, or **on the next launch**. Downloads use `curl.exe`, are verified against the release's `SHA256SUMS.txt`, staged beside your profile, and swapped in by a small hidden PowerShell helper that waits for the app to exit (and optionally restarts it). Disable automatic checks or change the timing in the UI, `settings.toml`, or with `microphone-utilities update ...`.
 - **Run as app, background, or tray** — no arguments on Windows opens the native app; command-line arguments keep console behavior. `--mode background` runs without a UI (smallest footprint) and `--mode tray` adds a system-tray menu (requires `--features tray`).
 - **Low CPU** — optimized Rust release build, default 1024-point real FFT per 256-sample hop with 4x pitch decimation, preallocated allocation-free pitch scratch buffers, and zero audio-thread allocations. DSP costs roughly 20–50 µs per frame at normal latency on typical hardware (~0.5–1% of one core); choose `--latency-ms ultra` only when the extra CPU is acceptable. No Python runtime is needed. Optional neural inference uses tiny embedded int8 models and is off by default; `bench` measures the pipeline on your machine.
@@ -97,7 +97,7 @@ When the `auto-update` feature is installed (Windows), the app checks the latest
 | `on-exit` | Install when the app is closed; it does not reopen automatically. |
 | `next-launch` (default) | Keep the update staged and apply it the next time the app starts. |
 
-Installed copies (MSI or a legacy setup EXE, detected by the `.mu-install` marker beside the executable) update with the release **MSI**. After the app exits, a hidden PowerShell helper waits for every Microphone Utilities process to stop, verifies the MSI checksum again, trims a trailing backslash from the install folder (a drive root such as `D:\` keeps one so the quote stays intact), and runs `msiexec /i <update>.msi /passive /norestart INSTALLFOLDER=<install folder>`. The MSI upgrade keeps an existing Desktop shortcut choice and the Installed apps version is updated. The passive Windows Installer progress popup shows while it installs, the installed app files and the **Installed apps** version in Windows Settings are updated, and the app restarts when the timing asks for it. Portable copies (the single Windows x64 ZIP) keep the lightweight update: the updater downloads the Windows x64 ZIP and `SHA256SUMS.txt` with `curl.exe`, verifies the SHA-256 hash, extracts `microphone-utilities.exe`, stages it under `updates/` beside `profile.toml` (`pending.json`), and a hidden PowerShell helper copies the new executable over the old one after the app exits.
+Installed copies (MSI or setup EXE, detected by the `.mu-install` marker beside the executable) update with the release **MSI**. After the app exits, a hidden PowerShell helper waits for every Microphone Utilities process to stop, verifies the MSI checksum again, trims a trailing backslash from the install folder (a drive root such as `D:\` keeps one so the quote stays intact), and runs `msiexec /i <update>.msi /passive /norestart INSTALLFOLDER=<install folder>`. The MSI upgrade keeps an existing Desktop shortcut choice and the Installed apps version is updated. The passive Windows Installer progress popup shows while it installs, the installed app files and the **Installed apps** version in Windows Settings are updated, and the app restarts when the timing asks for it. Portable copies (the single Windows x64 ZIP) keep the lightweight update: the updater downloads the Windows x64 ZIP and `SHA256SUMS.txt` with `curl.exe`, verifies the SHA-256 hash, extracts `microphone-utilities.exe`, stages it under `updates/` beside `profile.toml` (`pending.json`), and a hidden PowerShell helper copies the new executable over the old one after the app exits.
 
 The **Updates** page also has an **Install update now** button for a staged update, and the GUI installs staged updates for `immediate`, `background`, and `on-exit` timing when its window closes normally (not when it only hides to the tray). Before installing, the GUI stops the live processor (requires the `ipc-control` feature); if the processor is still running, an error banner asks you to stop it first. A restart is scheduled at most once per process. Startup applies any staged newer version before audio or IPC starts. Set `MU_UPDATE_REPO=owner/repo` to point checks at a fork. Updates require Windows with `curl.exe`, PowerShell, and `msiexec.exe` available (included with supported Windows versions).
 
@@ -134,7 +134,7 @@ microphone-utilities --mode tray --output "CABLE Input"
 
 #### Install from the Windows MSI (recommended)
 
-Download `microphone-utilities-v1.2.1-windows-x64.msi` from [GitHub Releases](https://github.com/VarishVJ/Microphone-Utilities/releases) and double-click it. The MSI is **per-user**: it installs to `%LOCALAPPDATA%\Programs\Microphone Utilities` by default and needs no administrator rights. That is the right scope for this app: settings and profiles live in `%APPDATA%`, Start with Windows is a per-user HKCU entry, and the built-in updater replaces the EXE in the user's own folder. A per-machine `C:\Program Files` install would require elevation for updates and auto-start.
+Download `microphone-utilities-v1.2.2-windows-x64.msi` from [GitHub Releases](https://github.com/VarishVJ/Microphone-Utilities/releases) and double-click it. The MSI is **per-user**: it installs to `%LOCALAPPDATA%\Programs\Microphone Utilities` by default and needs no administrator rights. That is the right scope for this app: settings and profiles live in `%APPDATA%`, Start with Windows is a per-user HKCU entry, and the built-in updater replaces the EXE in the user's own folder. A per-machine `C:\Program Files` install would require elevation for updates and auto-start.
 
 The standard WiX v7 wizard shows Welcome, License (GPL-3.0), Destination Folder, Ready to Install, Progress, and Finish. The MSI installs the app icon for the **Installed apps** entry, keeps your **Create a Desktop shortcut** choice across MSI upgrades and repairs, and installs `README.md`, `LICENSE`, and `THIRD_PARTY.md` (third-party credits and license texts) beside the app. On **Destination Folder**:
 
@@ -147,14 +147,18 @@ The app is registered under **Settings → Apps → Installed apps** (Add or Rem
 Silent/scripted MSI examples:
 
 ```powershell
-msiexec /i .\microphone-utilities-v1.2.1-windows-x64.msi /qn /norestart
-msiexec /i .\microphone-utilities-v1.2.1-windows-x64.msi /qn /norestart INSTALLFOLDER="D:\Apps\Microphone Utilities" DESKTOP_SHORTCUT=1
-msiexec /x .\microphone-utilities-v1.2.1-windows-x64.msi /qn /norestart
+msiexec /i .\microphone-utilities-v1.2.2-windows-x64.msi /qn /norestart
+msiexec /i .\microphone-utilities-v1.2.2-windows-x64.msi /qn /norestart INSTALLFOLDER="D:\Apps\Microphone Utilities" DESKTOP_SHORTCUT=1
+msiexec /x .\microphone-utilities-v1.2.2-windows-x64.msi /qn /norestart
 ```
+
+#### Self-extracting setup EXE
+
+Download `microphone-utilities-v1.2.2-windows-x64-setup.exe` and double-click it for the windowed setup wizard: install folder, Start Menu/Desktop shortcuts, Start with Windows mode (off, core only, or core with tray icon), and Apps & Features registration. Silent and scripted flags: `/S` (silent install), `/DIR=<path>`, `/STARTUP=off|core|tray`, `/DESKTOP` / `/NODESKTOP`, `/STARTMENU` / `/NOSTARTMENU`, `/NOADDREMOVE`, `/NOAUTOSTART`, `/NOUI`, and `/?, --help`. The install is per-user and generates `uninstall.cmd` and `uninstall.ps1` beside the app; data in `%APPDATA%` is kept on uninstall.
 
 #### Portable ZIP (no install)
 
-Download `microphone-utilities-v1.2.1-windows-x64.zip` from [GitHub Releases](https://github.com/VarishVJ/Microphone-Utilities/releases) and extract it to any folder. It contains `microphone-utilities.exe` (the full app with window and tray), `README.md`, `LICENSE`, `THIRD_PARTY.md`, and an inner `SHA256SUMS.txt`. Double-click `microphone-utilities.exe` to open the app. There is no setup program, no registry entry, and no admin rights. To remove it, delete the folder.
+Download `microphone-utilities-v1.2.2-windows-x64.zip` from [GitHub Releases](https://github.com/VarishVJ/Microphone-Utilities/releases) and extract it to any folder. It contains `microphone-utilities.exe` (the full app with window and tray), `README.md`, `LICENSE`, `THIRD_PARTY.md`, and an inner `SHA256SUMS.txt`. Double-click `microphone-utilities.exe` to open the app. There is no setup program, no registry entry, and no admin rights. To remove it, delete the folder.
 
 #### First-run setup choice (after the MSI install)
 
@@ -164,19 +168,20 @@ The first time you open the installed app, it asks how you want to use it:
 - **Tray only** - keep the system tray icon for quick controls and keep the window out of the way. Extra modules stay off until you add them on the Features page.
 - **Background processor only** - run voice isolation without tray controls or extra modules; open the app from its shortcut when you need the window.
 
-Your choice is saved in `settings.toml`. Change it later with **Change setup...** on the **Features** page. The same single executable supports every choice, so there are no separate tray-only or lean downloads.
+The **Tray only** and **Background processor only** choices start the background processor immediately, so audio processing works as soon as the dialog closes. Your choice is saved in `settings.toml`. Change it later with **Change setup...** on the **Features** page. The same single executable supports every choice, so there are no separate tray-only or lean downloads.
 
 #### Release assets
 
-Each release contains only:
+Each release contains:
 
 | Asset | Purpose |
 | --- | --- |
-| `microphone-utilities-v1.2.1-windows-x64.msi` | Per-user WiX v7 MSI installer (full app). Also used by the built-in updater for installed copies. |
-| `microphone-utilities-v1.2.1-windows-x64.zip` | Portable full app (window + tray) with README, LICENSE, THIRD_PARTY.md, and inner checksums. |
+| `microphone-utilities-v1.2.2-windows-x64-setup.exe` | Self-extracting windowed setup EXE (install folder, shortcuts, Start with Windows mode, uninstallers, silent flags). |
+| `microphone-utilities-v1.2.2-windows-x64.msi` | Per-user WiX v7 MSI installer (full app). Also used by the built-in updater for installed copies. |
+| `microphone-utilities-v1.2.2-windows-x64.zip` | Portable full app (window + tray) with README, LICENSE, THIRD_PARTY.md, and inner checksums. |
 | `*.sha256`, `SHA256SUMS.txt` | Per-asset and combined SHA-256 checksums. |
 
-Start with Windows can still be set in the app's **Settings** tab (Off, Core only, or Core with tray icon). The old `setup.exe`, separate tray/lean ZIP downloads, and winget/Scoop manifest assets were removed in v1.2.1.
+Start with Windows can still be set in the app's **Settings** tab (Off, Core only, or Core with tray icon). Separate tray/lean ZIP downloads and winget/Scoop manifest assets remain removed.
 
 #### Build the Windows MSI locally (Windows 10/11 x64)
 
@@ -186,11 +191,11 @@ From a PowerShell prompt in the repository root:
 
 ```powershell
 cargo build --release --locked --features tray
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-wix-installer.ps1 -Version 1.2.1
-Get-FileHash .\target\wix\microphone-utilities-v1.2.1-windows-x64.msi -Algorithm SHA256
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-wix-installer.ps1 -Version 1.2.2
+Get-FileHash .\target\wix\microphone-utilities-v1.2.2-windows-x64.msi -Algorithm SHA256
 ```
 
-The script finds MSVC with `vswhere.exe`, compiles `installer\customaction\BrowseFolder.c` into `installer\customaction\BrowseFolder.dll`, and runs `dotnet build installer\MicrophoneUtilities.wixproj -c Release -p:Version=1.2.1 -p:AcceptEula=wix7`. The project sets `<AcceptEula>wix7</AcceptEula>` so automated builds accept the WiX v7 OSMF EULA and do not wait for input. If you call the WiX CLI directly, pass `-acceptEula wix7`; you can also run `wix eula accept wix7` once on the machine.
+The script finds MSVC with `vswhere.exe`, compiles `installer\customaction\BrowseFolder.c` into `installer\customaction\BrowseFolder.dll`, and runs `dotnet build installer\MicrophoneUtilities.wixproj -c Release -p:Version=1.2.2 -p:AcceptEula=wix7`. The project sets `<AcceptEula>wix7</AcceptEula>` so automated builds accept the WiX v7 OSMF EULA and do not wait for input. If you call the WiX CLI directly, pass `-acceptEula wix7`; you can also run `wix eula accept wix7` once on the machine.
 
 To run the same steps manually (no script), open **x64 Native Tools Command Prompt for VS 2022** for the C step:
 
@@ -203,8 +208,15 @@ Then in PowerShell:
 
 ```powershell
 cargo build --release --locked --features tray
-dotnet build .\installer\MicrophoneUtilities.wixproj -c Release -p:Version=1.2.1 -p:AcceptEula=wix7
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-installer.ps1 -Msi .\target\wix\microphone-utilities-v1.2.1-windows-x64.msi -Version 1.2.1
+dotnet build .\installer\MicrophoneUtilities.wixproj -c Release -p:Version=1.2.2 -p:AcceptEula=wix7
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-installer.ps1 -Msi .\target\wix\microphone-utilities-v1.2.2-windows-x64.msi -Version 1.2.2
+```
+
+To build the self-extracting setup EXE and all release assets locally (after the release exe and MSI exist):
+
+```powershell
+cargo build --release --locked --bin mu-setup
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\package-release.ps1 -Version 1.2.2 -Exe .\target\release\microphone-utilities.exe -Msi .\target\wix\microphone-utilities-v1.2.2-windows-x64.msi -SetupStub .\target\release\mu-setup.exe -OutputDir .\target\release-assets
 ```
 
 `scripts\test-installer.ps1` inspects the MSI tables (custom destination dialog, modern-picker custom action, no legacy `BrowseDlg`, per-user scope, Start Menu/Desktop shortcuts), silently installs to the default per-user folder, checks files, shortcuts, Installed apps registration and `--version`, uninstalls and verifies cleanup, then repeats with a custom install folder and `DESKTOP_SHORTCUT=1`. Click through the wizard once on a Windows 11 desktop to check the **Browse...** picker visually.
@@ -225,7 +237,7 @@ rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
 cargo +stable-x86_64-pc-windows-gnu build --release --features tray
 ```
 
-The binary is at `target\release\microphone-utilities.exe`. Omit `--features tray` for a build without the window and tray (background/CLI only). Run `cargo test` for the unit test suite (123 main tests run on Linux/macOS; Windows adds OS-only tests such as the mutex and app tests; `--features tray` also passes on Windows and runs the app tests). GitHub Actions runs the default suite on Windows, Linux, and macOS, the tray suite on Windows, and a Windows installer job that builds the WiX v7 MSI and runs the MSI install/uninstall checks. Pushing to `main` or pushing a `v*` tag runs `.github/workflows/release.yml`, which tests, builds the full app and WiX v7 MSI, packages the MSI, the portable ZIP, and the checksums, smoke-tests the MSI install/uninstall, and publishes the versioned GitHub release when that version has no release yet. The release workflow rejects a pushed tag whose name does not equal `v<Cargo.toml version>`. After building, choose features with `microphone-utilities install` (all available), `install --only voice-isolation` (minimal), or `install --ui` (browser picker).
+The binary is at `target\release\microphone-utilities.exe`. Omit `--features tray` for a build without the window and tray (background/CLI only). Run `cargo test` for the unit test suite (155 main tests + 11 `mu-setup` tests pass on Linux; Windows adds OS-only tests such as the mutex and app tests; `--features tray` also passes on Windows and runs the app tests). GitHub Actions runs the default suite on Windows, Linux, and macOS, the tray suite on Windows, and a Windows installer job that builds the WiX v7 MSI and runs the MSI install/uninstall checks. Pushing to `main` or pushing a `v*` tag runs `.github/workflows/release.yml`, which tests, builds the full app, the setup stub, and the WiX v7 MSI, packages the setup EXE, MSI, portable ZIP, and checksums, smoke-tests the MSI and setup EXE install/uninstall, and publishes the versioned GitHub release when that version has no release yet. The release workflow rejects a pushed tag whose name does not equal `v<Cargo.toml version>`. After building, choose features with `microphone-utilities install` (all available), `install --only voice-isolation` (minimal), or `install --ui` (browser picker).
 
 ### 2. Enroll your voice
 
@@ -277,7 +289,7 @@ Batch mode processes every top-level `.wav` file in an input directory, sorted b
 microphone-utilities process .\raw_clips .\cleaned --gain-db 6 --no-auto-level
 ```
 
-Each file prints progress. Existing outputs are never overwritten: `take.wav` becomes `take.processed.wav`, then `take.processed.2.wav`, and so on. A single-file `process input.wav out_dir\` also picks a unique name inside an existing output directory. Individual file failures are reported while the rest of the batch continues, and the command exits non-zero if any file failed.
+Each file prints progress. Add `--recursive` to include WAV files in sub-folders (the relative folder layout is mirrored in the output folder, and the output folder is skipped when it sits inside the input folder) and `--csv` to print a `input,output,status,error` report. Existing outputs are never overwritten: `take.wav` becomes `take.processed.wav`, then `take.processed.2.wav`, and so on. A single-file `process input.wav out_dir\` also picks a unique name inside an existing output directory. Individual file failures are reported while the rest of the batch continues, and the command exits non-zero if any file failed.
 
 While running, you can label the last voiced frame without tray mode:
 
@@ -344,8 +356,8 @@ Global options may appear before or after the subcommand.
 | `--presence` / `--no-presence` | Force stereo presence enhancement on/off |
 | `--presence-strength <0..1>` | Spatial widening strength (default `0.7`) |
 | `--spatial-itd-us <0..60>` | Interaural time difference for the front-facing image in microseconds (default `20`) |
-| `--ml` / `--no-ml`, `--ml-strength <0..1>`, `--ml-model <path>` | Optional neural speaker-isolation blend and custom `.muml` model (default off) |
-| `--neural-vad` / `--no-neural-vad`, `--vad-model <path>` | Optional neural voice-activity detector blend (default off) |
+| `--ml` / `--no-ml`, `--ml-strength <0..1>`, `--ml-model <path>` | Optional neural speaker-isolation mask/noise prior and custom `.muml` model (30 -> 32 -> 25; default off) |
+| `--neural-vad` / `--no-neural-vad`, `--vad-model <path>` | Optional neural voice-activity detector (30 -> 24 -> 1; scales DSP VAD, default off) |
 | `--aec` / `--no-aec`, `--aec-taps <64..2048>` | NLMS echo cancellation; requires Windows loopback reference for real cancellation |
 | `--loopback-reference` / `--no-loopback-reference` | Learn Windows system audio as `not-me` while running |
 | `--record-debug`, `--debug-max-files <n>`, `--debug-seconds <0.5..10>` | Opt-in privacy-bounded raw/processed WAV debug snippets (requires `debug-capture`) |
@@ -360,8 +372,9 @@ Global options may appear before or after the subcommand.
 | `--auto-update` / `--no-auto-update` | Force automatic update checks on/off |
 | `--update-mode immediate\|background\|on-exit\|next-launch` | When downloaded updates install (default `next-launch`) |
 | `--stats` | Print DSP/CPU/latency telemetry every 1 s instead of 5 s |
+| `-q`, `--quiet` | Suppress informational console messages where possible |
 | `--save-settings` | Persist effective settings (including CLI overrides) to `settings.toml` |
-| `--daemon` | Detach into a clean background process and return immediately (Windows) |
+| `--daemon` | Detach into a clean background process and return immediately (Windows: `CreateProcessW` with explicit handles; Unix: new process group) |
 | `--log-file <path>` | Append daemon stdout/stderr to this file with 5 MB rotation to `<path>.old` (only with `--daemon`; ignored in foreground) |
 | `--install-autostart` / `--uninstall-autostart` | Add/remove the per-user HKCU Run logon entry; with `--autostart-tray` it starts core with the tray helper, otherwise core only |
 | `--tray-helper` | Hidden: run the lightweight tray helper (no window); used by tray startup mode and close-to-tray |
@@ -372,21 +385,28 @@ Global options may appear before or after the subcommand.
 | `list-devices` | List input/output devices |
 | `enroll --seconds N [--sample-out FILE]` | Record and learn your voice |
 | `label FILE --as me\|not-me` | Train on an existing WAV sample |
-| `profile-info` | Print profile stats |
-| `profile export FILE` / `profile import FILE` / `profile reset` | Export/import/reset the voice profile (`import`/`reset` back up to `profile.toml.bak`) |
+| `info [--json]` | Print version, OS/arch, compiled capabilities, install kind, executable, and data paths |
+| `doctor [--json]` | Run 15 health checks (profile, settings, features, models, audio, IPC ping, install, update, daemon log, profile-dir writability, latency, auto-start, debug snippets); exits 1 on failure |
+| `noise status [--json]` / `noise reset [--all] [--json]` | Inspect saved per-device noise floors, or remove the active/all saved floors (backs up the store and mentions the live IPC reset) |
+| `models info [--json]` / `models test [--model FILE] [--vad-model FILE] [--json]` | Show model dimensions/source and run a test inference on a synthetic frame |
+| `profile-info` | Print profile stats and quality score/grade |
+| `profile score FILE\|DIR [--json] [--csv]` | Score a WAV or every WAV in a folder against the active profile |
+| `profile compare A B [--json]` | Compare two profiles (`active`, a saved name, or a file path): mean absolute difference, cosine, pitch overlap, counts |
+| `profile export FILE` / `profile import FILE` / `profile reset` | Export/import/reset the voice profile (`export` backs up an existing destination; `import`/`reset` back up to `profile.toml.bak`) |
 | `profile migrate [FILE]` | Rewrite the active (or given) profile as schema v3 with checksum, backing it up first |
 | `profile save NAME` / `profile use NAME` / `profile list` / `profile remove NAME` | Save the active profile under a name, activate a saved profile, list saved profiles, or delete one |
-| `bench [--dir DIR] [--json] [--seconds S]` | Measure SI-SDR, SNR, SegSNR, STOI-style score, timing, and CPU on `*-clean.wav`/`*-noisy.wav` pairs or a synthetic fixture |
+| `bench [--dir DIR] [--json] [--csv] [--seconds S]` | Measure SI-SDR, SNR, SegSNR, STOI-style score, timing percentiles, CPU, and noise-only attenuation on `*-clean.wav`/`*-noisy.wav` pairs or a synthetic fixture |
 | `service install` / `service uninstall` / `service status` | Manage the optional Windows background service (Administrator required) |
-| `settings` | Print resolved settings and config paths |
-| `send <command>` | Send a live control command over authenticated localhost IPC |
-| `process IN_WAV OUT_WAV` | Offline WAV → WAV processing; directories are batch-processed into an output directory (requires `offline-processing`) |
+| `settings [--json] [--check] [--path] [--export FILE] [--import FILE] [--reset]` | Print resolved settings; validate, print paths, export/import with validation and backup, or reset to defaults |
+| `send <command>` | Send a live control command over authenticated localhost IPC (`ping`, `version`, `latency`, `features-list`, `help`, `reload`, `bypass on|off`, ...) |
+| `process IN_WAV OUT_WAV [--recursive] [--csv]` | Offline WAV → WAV processing; directories are batch-processed into an output directory, with optional recursive traversal and CSV report (requires `offline-processing`) |
 | `calibrate` | Interactive terminal calibration HUD (requires `calibration`) |
 | `run` | Run the live processor (default if no subcommand given) |
 | `install [--only FEATURE,...] [--ui] [--no-open]` | Install all available features, a chosen subset, or open the browser feature picker |
-| `features [list]` | Show installed/available features, usage, and uninstall recommendations |
+| `features [list] [--json]` | Show installed/available features, usage, and uninstall recommendations (or a JSON snapshot) |
 | `features install FEATURE,...` / `features uninstall FEATURE,...` | Add/remove feature segments; uninstall applies related side effects |
-| `features recommend [--days N] [--off\|--on] [--never FEATURE,...] [--clear-never] [--reset-usage]` | View/preview or configure unused-feature uninstall recommendations |
+| `features recommend [--days N] [--off\|--on] [--never FEATURE,...] [--clear-never] [--reset-usage] [--json]` | View/preview or configure unused-feature uninstall recommendations (JSON includes the preview threshold) |
+| `features explain [ID]` / `features audit [--fix]` | Explain a feature's status/timestamps/uninstall effects; check `features.toml` for stale entries and optionally normalize it while preserving unknown keys |
 | `features manage [--no-open]` / `manage [--no-open]` | Start the local browser Feature Manager (print URL with `--no-open`) |
 | `ui` | Open the native Rust app window on Windows (Home, Calibration, Features, Updates, Recommendations, Settings); the installed EXE opens it with no arguments |
 | `update [status]` | Show update status, current/staged versions, and settings |
@@ -452,9 +472,15 @@ When the `ipc-control` feature is installed, the running instance serves authent
 ```powershell
 microphone-utilities send status
 microphone-utilities send stats
+microphone-utilities send ping
+microphone-utilities send version
+microphone-utilities send latency
+microphone-utilities send help
+microphone-utilities send features-list
 microphone-utilities send me
 microphone-utilities send not-me
 microphone-utilities send bypass
+microphone-utilities send bypass on              # explicit on/off form
 microphone-utilities send gain 6
 microphone-utilities send gain -12
 microphone-utilities send isolation 0.8
@@ -463,6 +489,7 @@ microphone-utilities send presence on
 microphone-utilities send presence-strength 0.5
 microphone-utilities send noise-status
 microphone-utilities send noise-reset
+microphone-utilities send reload              # reload settings.toml and re-apply gates live
 microphone-utilities send profile office     # switch to a saved named profile live
 microphone-utilities send profile-save desk  # save the active profile under a name live
 microphone-utilities send profiles           # list saved named profiles
@@ -489,15 +516,15 @@ A second live instance fails immediately (`Microphone Utilities is already runni
 
 ### Neural and echo-cancellation options
 
-- **Neural speaker isolation (`--ml` / `ml_enabled`):** loads the embedded `assets/models/speaker_mask.muml` (30 inputs -> 18 ReLU -> 25 sigmoid mask bands, int8 weights) or a custom `.muml` file. Each frame builds 30 small features (RMS, flatness, voiced/voice probability, normalized pitch, band energies/ratios) and blends the model's mask with the DSP band gains by `ml_strength` (default 0.85). Errors (bad magic, CRC mismatch, bad dimensions) log a message and leave the DSP path active.
-- **Neural VAD (`--neural-vad` / `neural_vad`):** loads `assets/models/vad.muml` (30 -> 12 -> 1) and blends its probability with the DSP voice probability. Safe fallback on error.
+- **Neural speaker isolation (`--ml` / `ml_enabled`):** loads the embedded `assets/models/speaker_mask.muml` (30 inputs -> 32 ReLU -> 25 sigmoid mask bands + voice probability, int8 weights) or a custom `.muml` file. Each frame builds 30 features from the live spectrum (24 normalized band powers, RMS, flatness, flux, pitched flag, normalized pitch, transient flag). The per-band mask blends into the DSP band gates by `ml_strength` (default 0.85). The voice probability is a generic speech/noise prior that only attenuates non-voice frames: it can lower `raw_prob` (noise) but never raises another speaker or TV voice above the enrolled-profile decision. Errors (bad magic, CRC mismatch, bad dimensions) log a message and leave the DSP path active.
+- **Neural VAD (`--neural-vad` / `neural_vad`):** loads `assets/models/vad.muml` (30 -> 24 -> 1) and scales the DSP VAD by `0.35 + 0.65 * neural_vad`, so clear voice stays at full level and noise frames are gated down instead of the neural stage replacing the DSP VAD. Safe fallback on error.
 - **Echo cancellation (`--aec` / `aec_enabled`):** NLMS filter (`--aec-taps`, 64..2048, default 512) processing each input sample against the far-end reference ring filled by the Windows WASAPI loopback thread; adaptation freezes during likely double-talk. `erle_db` appears in `status` and `--stats`/debug data. On non-Windows there is no loopback reference, so AEC runs as a no-op with a warning.
 - **Loopback negative reference (`--loopback-reference`):** when enabled, the control loop takes a 2 s window of system audio every 10 s (if louder than -48 dBFS RMS), learns up to 90 frames as `not-me` into the active profile, saves it, and marks `loopback-reference` used.
-- **Models** are trained offline by `scripts/train_ai_models.py` (Python standard library only, deterministic synthetic data). See [docs/AUDIO_QUALITY.md](docs/AUDIO_QUALITY.md) and [docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md) for evidence and limits.
+- **Models** are trained offline by `scripts/train_ai_models.py` (Python standard library only, deterministic): it replicates the live feature pipeline in Python, builds a dataset from the redistributable fixtures (clean speech, room/TV/white/pink noise at 12/8/4 dB SNR mixes, noise-only and TV-only frames), trains both int8 networks, and writes the `MUML1` files. `python3 scripts/train_ai_models.py --check` evaluates the models on every fixture. See [docs/AUDIO_QUALITY.md](docs/AUDIO_QUALITY.md) and [docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md) for evidence and limits.
 
 ### Release assets and package manifests
 
-The release workflow publishes only the MSI, the portable ZIP, and the SHA-256 checksum files. (The old setup EXE, tray/lean zips, and winget/Scoop manifest assets were removed in v1.2.1; the legacy templates under `packaging/` and `scripts/write-package-manifests.ps1` are not used by the release workflow.) `microphone-utilities service install|uninstall|status` manages the optional Windows service (`sc.exe`, Administrator required); `--service-run` is the SCM dispatcher body that runs the normal processor loop with default configuration and stops cleanly when the service is stopped. The service installs as `LocalSystem` in Session 0, which may not see interactive desktop audio endpoints; for a desktop microphone prefer the per-user logon auto-start (core or tray), or set the service logon account to your user in `services.msc`.
+The release workflow publishes the self-extracting setup EXE, the MSI, the portable ZIP, and the SHA-256 checksum files (one `.sha256` per asset plus `SHA256SUMS.txt`). Winget/Scoop manifest assets and separate tray/lean zips remain removed; the legacy templates under `packaging/` and `scripts/write-package-manifests.ps1` are not used by the release workflow. `microphone-utilities service install|uninstall|status` manages the optional Windows service (`sc.exe`, Administrator required); `--service-run` is the SCM dispatcher body that runs the normal processor loop with default configuration and stops cleanly when the service is stopped. The service installs as `LocalSystem` in Session 0, which may not see interactive desktop audio endpoints; for a desktop microphone prefer the per-user logon auto-start (core or tray), or set the service logon account to your user in `services.msc`.
 
 ## How the current pipeline works
 

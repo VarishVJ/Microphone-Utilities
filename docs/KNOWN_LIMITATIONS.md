@@ -1,4 +1,4 @@
-# Known limitations (v1.2.1)
+# Known limitations (v1.2.2)
 
 Microphone Utilities ships as feature-complete; "complete" does not mean every
 part is equally validated on every platform. This page states the exact
@@ -41,26 +41,36 @@ support boundaries so expectations stay honest.
   and can make residual noise more audible in pauses at low isolation settings.
 - **Diagnostics run locally only.** `doctor` checks the default input device;
   it cannot verify that audio actually flows through a virtual cable.
-- **Windows runtime still needs manual verification.** The v1.2.0 build was
-  compiled and tested on Linux (unit tests, benchmark, browser preview
-  self-tests); the native Windows GUI, installer windows, tray, and WASAPI
-  audio were not run interactively in this environment.
+- **Windows runtime still needs manual verification.** The v1.2.2 build was
+  compiled and tested on Linux (unit tests, benchmark, setup-stub tests, neural
+  fixture checks); the native Windows GUI, installer/setup windows, tray,
+  first-run auto-start, and WASAPI audio were not run interactively in this
+  environment.
 
 ## AI / neural features
 
 - **Neural speaker isolation** (`--ml`, `--ml-model <path>`) and **neural VAD**
   (`--neural-vad`, `--vad-model <path>`) use compact int8-quantized MLPs in the
-  self-contained `MUML1` format (30 → 18 → 25 and 30 → 12 → 1). They are trained
-  on synthetic features by `scripts/train_ai_models.py` and embedded in the
-  binary. They are **not** ONNX Runtime / Silero VAD / ECAPA-TDNN models; the
-  `ort` crate was unavailable in the offline build environment.
+  self-contained `MUML1` format (30 → 32 → 25 and 30 → 24 → 1). Since v1.2.2
+  they are trained on real DSP features from the synthetic fixtures (clean
+  speech, room/TV/white/pink noise, calibrated SNR mixes) by
+  `scripts/train_ai_models.py`, not on synthetic band-power profiles. They are
+  **not** ONNX Runtime / Silero VAD / ECAPA-TDNN models; the `ort` crate was
+  unavailable in the offline build environment.
 - The models are **opt-in** and default off (`ml_enabled = false`,
   `neural_vad = false`). Any model load or checksum error logs a message and
   falls back to the DSP path without stopping audio.
-- Reported synthetic accuracy (100%) does not establish real-world accuracy.
-  Treat the neural stages as experimental enhancements; the enrolled-profile DSP
-  path remains the core isolator.
-- `--ml-model` / `--vad-model` custom files must use the `MUML1` format.
+- **Safe blending:** the neural voice probability only attenuates non-voice
+  frames (it cannot promote another speaker or TV over the enrolled-profile
+  decision), and neural VAD scales the DSP VAD by 0.35..1.0 instead of
+  replacing it. On the synthetic fixtures room noise now scores about 0.1 and
+  speech scores high (including `speech-b-tv-noisy`, which scored 0.00 with the
+  old models); the neural stage keeps the enrolled user's own voice within
+  about 0.7 dB on the clean fixture. These are synthetic fixtures, not real
+  recordings; treat the neural stages as experimental enhancements and the
+  enrolled-profile DSP path as the core isolator.
+- `--ml-model` / `--vad-model` custom files must use the `MUML1` format and the
+  30-input feature layout.
 
 ## Echo cancellation and loopback
 
@@ -103,13 +113,19 @@ support boundaries so expectations stay honest.
   `services.msc` to your user and verify the input/output devices.
 - Service installation and runtime were compile-checked for Windows but not
   executed in the Linux release environment.
-- Releases publish only the MSI, the portable ZIP, and their SHA-256 checksum
-  files. Winget/Scoop manifest assets, the setup EXE, and separate tray/lean
-  zips were removed in v1.2.1. The Feature Manager and CLI still keep the old
-  feature-segment names.
-- The MSI smoke test (`scripts/test-installer.ps1`) runs on Windows in the
-  release workflow. The interactive installer wizard and native GUI rendering
-  were not viewed on a Windows desktop in this environment.
+- Releases publish the self-extracting setup EXE, the MSI, the portable ZIP,
+  one `.sha256` per asset, and `SHA256SUMS.txt`. Winget/Scoop manifest assets
+  and separate tray/lean zips remain removed. The Feature Manager and CLI still
+  keep the old feature-segment names.
+- The MSI smoke test (`scripts/test-installer.ps1`) and the setup EXE silent
+  install/uninstall smoke test run on Windows in the release workflow. The
+  interactive installer/setup wizards and native GUI rendering were not viewed
+  on a Windows desktop in this environment.
+- **Core start path (v1.2.2):** choosing "Tray only" or "Background processor
+  only" now starts the background processor right away, Start processor runs
+  without the optional `ipc-control` feature, and startup waits up to 12 s.
+  These paths were compile-checked for Windows and tested on Linux (daemon
+  detach works on Unix); they were not clicked through on a Windows desktop.
 - Installs from older setup EXE releases are not migrated automatically: run
   the MSI installer once (it removes legacy setup uninstall files and
   registration from the same folder).
@@ -153,8 +169,9 @@ support boundaries so expectations stay honest.
   and hover styling are compile-checked, unit-tested as generated script text,
   and run by the Windows release smoke test (silent modes), but the visual
   wizard and finish window were not viewed on a Windows desktop in this
-  environment. The setup EXE still uses the Windows folder tree dialog for
-  Browse, not the modern Explorer picker that the MSI uses.
+  environment. The setup EXE was restored in v1.2.2 and still uses the Windows
+  folder tree dialog for Browse, not the modern Explorer picker that the MSI
+  uses.
 - The MSI Installed apps icon (`ARPPRODUCTICON`), `ARPCOMMENTS`, and Desktop
   shortcut preference registry search are built and checked by
   `scripts/test-installer.ps1` on Windows CI; they were not executed locally
@@ -168,8 +185,8 @@ support boundaries so expectations stay honest.
 
 ## Cross-platform support
 
-- Automated unit tests pass on Linux x64 (117 main + 11 setup stub in the release
-  environment).
+- Automated unit tests pass on Linux x64 (155 main + 11 setup stub in the
+  release environment; 4 diagnostic tests are ignored).
 - Windows builds are compile-checked with `--features tray --bins --tests` and
   built/tested by the Windows CI workflow.
 - Real CoreAudio (macOS) and PulseAudio/PipeWire (Linux) audio I/O, device
@@ -180,20 +197,25 @@ support boundaries so expectations stay honest.
 
 ## Localization and accessibility
 
-- English, Spanish, and German are included for navigation, tray labels, and key
-  status/calibration strings (`src/i18n.rs`). Most settings descriptions and CLI
-  messages remain English; unknown keys fall back to English.
-- Keyboard shortcuts: Ctrl+1..6 switch pages, F5 refreshes, Esc cancels color
-  picking or autoscroll. Middle-click the page to start autoscroll; click again
-  to stop. Tooltips are present on key controls.
-- Middle-click autoscroll and the new calibration page were compiled and
+- English, Spanish, and German are included for navigation, tray labels, key
+  status/calibration strings, and the new v1.2.2 GUI text (`src/i18n.rs`). Most
+  remaining settings descriptions and CLI messages are English; unknown keys
+  fall back to English.
+- Keyboard shortcuts: Ctrl+1..6 switch pages, F5 refreshes, F1 opens the
+  keyboard-shortcuts overlay, Esc closes overlays or cancels color picking /
+  autoscroll, and keys 1/2/3 pick an option in the first-run setup dialog.
+  Middle-click the page to start autoscroll; click again to stop. Tooltips are
+  present on key controls.
+- Middle-click autoscroll, the isolation timeline, quick presets, F1 overlay,
+  and the new calibration/profile-quality controls were compiled and
   unit-tested for logic; they were not clicked through in a native Windows
   window in this environment.
 
 ## Audio quality measurement
 
 - `bench` reports SI-SDR, SNR, segmented SNR, and an in-project STOI-style
-  metric. It does not bundle PESQ (ITU-T P.862 licensing).
+  metric, plus frame-time percentiles, noise-only attenuation rows, and CSV
+  output (`--csv`). It does not bundle PESQ (ITU-T P.862 licensing).
 - Fixtures are synthetic CC0 files, not real recordings. See
   [AUDIO_QUALITY.md](AUDIO_QUALITY.md) for measured numbers and caveats.
 

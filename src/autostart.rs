@@ -305,9 +305,52 @@ pub fn detach(log_file: Option<&Path>) -> Result<bool> {
     }
     #[cfg(not(windows))]
     {
-        let _ = log_file;
-        eprintln!("[Microphone Utilities] --daemon detach is Windows-only; running in foreground.");
-        Ok(false)
+        use std::fs::OpenOptions;
+        use std::process::{Command, Stdio};
+        let exe = std::env::current_exe().context("failed to locate current executable")?;
+        let raw: Vec<String> = std::env::args().skip(1).collect();
+        let args = strip_launch_args(&raw, false, true);
+        let mut cmd = Command::new(&exe);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some(p) = log_file {
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            if let Ok(file) = OpenOptions::new().create(true).append(true).open(p) {
+                let err = file.try_clone().ok();
+                cmd.stdout(Stdio::from(file));
+                if let Some(err) = err {
+                    cmd.stderr(Stdio::from(err));
+                }
+            }
+        }
+        // Start a new process group so a closed terminal cannot hang up the
+        // background processor (the Unix counterpart of DETACHED_PROCESS).
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let child = cmd
+            .spawn()
+            .map_err(|e| anyhow!("failed to start the background processor: {e}"))?;
+        match log_file {
+            Some(p) => println!(
+                "Started Microphone Utilities in the background (PID {}). Logs: {}",
+                child.id(),
+                p.display()
+            ),
+            None => println!(
+                "Started Microphone Utilities in the background (PID {}).",
+                child.id()
+            ),
+        }
+        Ok(true)
     }
 }
 

@@ -1,3 +1,92 @@
+# Microphone Utilities v1.2.2
+
+**v1.2.2 is the neural and core-process reliability release, with the setup EXE back and 100+ additional improvements.** It retrains both neural models on real DSP features from the fixtures, makes the neural stages safe for your own voice, fixes the background processor start path (first-run Tray/Background choices now start it immediately), restores the self-extracting `setup.exe`, and adds many CLI, DSP, audio, diagnostics, GUI, and packaging improvements.
+
+## Install
+
+1. Download **`microphone-utilities-v1.2.2-windows-x64-setup.exe`** for the self-extracting windowed setup (install folder, Start Menu/Desktop shortcuts, Start with Windows mode, generated uninstallers). The install is per-user and needs no administrator rights.
+2. Or download **`microphone-utilities-v1.2.2-windows-x64.msi`** from the assets below and double-click it. The MSI is **per-user**, installs under `%LOCALAPPDATA%\Programs\Microphone Utilities`, and creates a Start Menu shortcut plus an optional Desktop shortcut.
+3. Or download **`microphone-utilities-v1.2.2-windows-x64.zip`** and extract it anywhere for a portable copy with no install.
+4. Open **Microphone Utilities**. On first launch it asks for your setup: **Full app** (window, tray, and every feature), **Tray only** (tray controls and the core; extra modules stay off), or **Background processor only** (no tray or extra modules). **Tray only** and **Background processor only** now start the background processor immediately. You can change this later with **Change setup...** on the Features page; keys 1/2/3 also choose the option.
+
+Upgrading from v1.2.1 is automatic: the MSI or setup EXE replaces the older installed version and keeps your voice profile, settings, feature state, and noise profiles in `%APPDATA%`. The setup question appears once after the upgrade; pick **Full app** to keep everything as it was.
+
+## What changed in v1.2.2
+
+### Neural isolation and neural VAD now work on real speech
+
+- **Both built-in models were retrained on real DSP features** taken from the audio fixtures (clean speech, room/TV/white/pink noise, calibrated 12/8/4 dB SNR mixes) instead of synthetic band-power samples. The old models scored room noise like speech and scored `speech-b-tv-noisy` at 0.00, which suppressed the user's own voice when `--ml`/`--neural-vad` were on.
+- **New topologies:** `speaker_mask.muml` is 30 -> 32 -> 25 (ReLU hidden, sigmoid output, 2,026 bytes) and `vad.muml` is 30 -> 24 -> 1 (882 bytes), still in the same CRC-32-checked `MUML1` format.
+- **Safe blending:** the neural voice probability now only attenuates non-voice frames (it can lower `raw_prob` for noise but never raises another speaker or TV over the enrolled-profile decision), and neural VAD scales the DSP VAD by `0.35 + 0.65 * p` instead of replacing it. With neural stages on, own-voice output on the clean fixture is within about 0.7 dB of the DSP-only level and room noise stays suppressed.
+- **Fixture results:** room noise `noise-room.wav` now has mean neural probability/VAD around 0.1; speech fixtures (`speech-a-room-clean`, `speech-a-room-noisy`, `speech-a-white-noisy`, `speech-b-tv-noisy`) score high on active frames, including `speech-b-tv-noisy` which was 0.00 before.
+- **New tests:** real-fixture neural separation test (`neural_models_separate_real_speech_from_room_noise`) and a DSP regression test for own-voice preservation and noise reduction when neural stages are enabled.
+- **Training script rewritten** (`scripts/train_ai_models.py`, Python standard library only): exact replica of the live feature pipeline, real-fixture dataset with noise mixing, deterministic mini-batch Adam training, int8 quantization, and a `--check` mode that evaluates the models on every fixture.
+
+### Core background processor start fixed
+
+- **First-run Tray/Background choices now start the processor immediately.** Before, choosing "Background processor only" or "Tray only" saved the feature set but left no processor running when the window closed, so nothing processed audio.
+- **Start processor no longer requires the optional `ipc-control` feature.** IPC only enables live control; the audio engine starts without it.
+- **Longer startup wait:** the GUI and tray helper wait up to 12 s (was 4 s) for a new processor, and tray failure messages include the recent daemon log tail. The tray helper waits up to 8 s (was 3 s) for its own instance.
+- **`--daemon` works on Linux/macOS too:** it starts a background child in a new process group with null or log-file stdio instead of running in the foreground, so the GUI/tray start path no longer hangs on non-Windows.
+- **Tray helper additions:** a **Restart processor** menu item and the daemon log path in the tooltip. The Home page shows a running/stopped badge, Start/Stop tooltips, and a hint that the processor runs without Live IPC control.
+
+### Setup EXE restored
+
+- **`src/bin/mu-setup.rs` is back** as the self-extracting setup stub (MUPK0001 payload, CRC validation, `/S`, `/DIR=`, `/STARTUP=off|core|tray`, `/DESKTOP`, `/STARTMENU`, `/NOADDREMOVE`, `/NOAUTOSTART`, `/NOUI`, generated `uninstall.cmd`/`uninstall.ps1`) with its 11 unit tests.
+- **Release assets now include `microphone-utilities-v1.2.2-windows-x64-setup.exe`** (plus `.sha256`) next to the MSI, the portable ZIP, their `.sha256` files, and `SHA256SUMS.txt`. The Windows workflow builds the stub, packages the setup EXE, and smoke-tests silent install/uninstall, folder refusals, shortcuts, and startup modes.
+- Winget/Scoop manifests and separate tray/lean ZIPs remain removed.
+
+### 100+ additional fixes and improvements
+
+The full checklist is in [TODO.md](TODO.md). Highlights:
+
+- **CLI and diagnostics:** `info [--json]`, `noise status|reset`, `models info|test`, `profile score DIR --csv`, `profile compare A B`, `settings --path|--export|--import|--reset`, `features list --json|explain|audit|recommend --json`, `bench --csv`, `process --recursive|--csv`, global `--quiet`, and new `doctor` checks (daemon log, profile-directory writability, latency geometry, auto-start state, live IPC ping, debug snippet summary).
+- **IPC:** `ping`, `version`, `latency`, `features-list`, `help`, `reload`/`reload-settings`, and explicit `bypass on|off`.
+- **Audio and profiles:** profile quality score/grade, 24/32-bit PCM WAV regression test, float WAV sanitization, noise-profile backups and corrupt-file recovery, noise-profile export/import/clear helpers, AEC double-talk/weight-energy telemetry, far-end ring stats, silent-enrollment rejection, resampler tail flush, recursive batch processing, batch CSV, and a 3 s live-stream stall watchdog.
+- **Benchmark:** frame-time percentiles (p50/p95/max), noise-only attenuation rows, CSV output, and hardened synthetic fixture clamps.
+- **GUI and tray:** Home isolation timeline (voice probability, VAD, gain), quick presets (Noisy room, Other voices or TV, Quiet room), Features search/filter with Install all and Remove optional, profile quality score on Calibration/About, Tools and diagnostics card (open data folder, open daemon log, copy diagnostics summary, reset sound settings, reduce motion), pending update info, F1 keyboard-shortcuts overlay, and English/Spanish/German strings for all new UI text.
+
+## Verification
+
+- Linux tests: `cargo test --locked` passed (155 main tests + 11 `mu-setup` tests; 4 ignored diagnostic tests).
+- Windows cross-target check: `cargo check --locked --features tray --target x86_64-pc-windows-gnu --bins --tests` passed.
+- Neural fixtures: real-fixture neural regression tests pass (room noise mean probability/VAD about 0.1; speech fixtures high; own-voice delta -0.64 dB with neural on).
+- Setup stub tests: `cargo test --locked --bin mu-setup` passed (11 passed).
+- **Not verified here:** the Windows GUI, installer windows, setup wizard, tray interaction, WASAPI audio, and first-run auto-start were compile-checked on Linux for the Windows target, not viewed or run on a Windows desktop. The setup EXE, MSI, and ZIP packaging and the Windows smoke tests run in the release workflow; check the release artifacts on Windows if anything looks wrong.
+
+## Verify downloads
+
+```powershell
+Get-FileHash .\microphone-utilities-v1.2.2-windows-x64-setup.exe -Algorithm SHA256
+Get-FileHash .\microphone-utilities-v1.2.2-windows-x64.msi -Algorithm SHA256
+Get-FileHash .\microphone-utilities-v1.2.2-windows-x64.zip -Algorithm SHA256
+```
+
+Compare the values with `microphone-utilities-v1.2.2-windows-x64-setup.exe.sha256`, `microphone-utilities-v1.2.2-windows-x64.msi.sha256`, `microphone-utilities-v1.2.2-windows-x64.zip.sha256`, or `SHA256SUMS.txt`.
+
+## Silent install examples
+
+```powershell
+# Setup EXE (per-user, silent)
+.\microphone-utilities-v1.2.2-windows-x64-setup.exe /S /DIR="$env:LOCALAPPDATA\Programs\Microphone Utilities" /STARTUP=core /NODESKTOP
+
+# MSI (per-user, silent)
+msiexec /i .\microphone-utilities-v1.2.2-windows-x64.msi /qn /norestart
+msiexec /i .\microphone-utilities-v1.2.2-windows-x64.msi /qn /norestart INSTALLFOLDER="D:\Apps\Microphone Utilities" DESKTOP_SHORTCUT=1
+msiexec /x .\microphone-utilities-v1.2.2-windows-x64.msi /qn /norestart
+```
+
+## Assets
+
+| Asset | Purpose |
+| --- | --- |
+| `microphone-utilities-v1.2.2-windows-x64-setup.exe` | Self-extracting windowed setup EXE (per-user install, shortcuts, Start with Windows mode, generated uninstallers, silent flags). |
+| `microphone-utilities-v1.2.2-windows-x64.msi` | Per-user WiX v7 MSI installer. Also used by the built-in updater for installed copies. |
+| `microphone-utilities-v1.2.2-windows-x64.zip` | Portable full app (window + tray) with README, LICENSE, THIRD_PARTY.md, and inner checksums. |
+| `*.sha256`, `SHA256SUMS.txt` | Per-asset (`...setup.exe.sha256`, `...windows-x64.msi.sha256`, `...windows-x64.zip.sha256`) and combined SHA-256 checksums. |
+
+---
+
 # Microphone Utilities v1.2.1
 
 **v1.2.1 is the install, sharpness, and comfort release.** It replaces the extra downloads with one MSI and one portable ZIP, asks on first launch which setup you want, makes text sharp with a newer egui text engine, fixes the Alt+Tab icon color, makes middle-click autoscroll smooth, and makes the Monochrome theme follow the Windows light/dark theme with a true black or white accent.

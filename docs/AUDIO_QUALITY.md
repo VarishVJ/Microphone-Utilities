@@ -1,9 +1,10 @@
-# Audio quality evidence (v1.2.0)
+# Audio quality evidence (v1.2.0 DSP; neural notes updated for v1.2.2)
 
 This document records the measurable audio-quality and performance evidence that
-ships with v1.2.0, including the v1.2.0 voice-isolation rewrite. All numbers
-below were produced in the Linux build environment with the commands shown, so
-they can be reproduced.
+ships with the app, including the v1.2.0 voice-isolation rewrite and the v1.2.2
+neural retraining. The DSP results below were produced in the Linux build
+environment with the commands shown, so they can be reproduced; see the neural
+section for the v1.2.2 model sizes and fixture metrics.
 
 ## Reproduce
 
@@ -151,20 +152,38 @@ noise-room.wav          (noise)     : 0 pitched frames, verdict "no pitched voic
 - Default live audio enables AGC (auto-level), which restores the output level
   after the isolation gate; the benchmark disables AGC to compare raw gains.
 
-## Neural model evidence
+## Neural model evidence (v1.2.2)
 
-- Models: `assets/models/speaker_mask.muml` (30 → 18 → 25, 1,200 bytes) and
-  `assets/models/vad.muml` (30 → 12 → 1, 462 bytes), both int8-quantized MLPs in
+- Models: `assets/models/speaker_mask.muml` (30 → 32 → 25, 2,026 bytes) and
+  `assets/models/vad.muml` (30 → 24 → 1, 882 bytes), both int8-quantized MLPs in
   the self-contained `MUML1` format with CRC-32 integrity check.
-- Trained by `scripts/train_ai_models.py` (Python standard library only) on
-  synthetic feature distributions; reported synthetic training-set accuracy:
-  100% for both models.
-- Unit tests verify that the built-in models load, run without allocation, that
-  speech-like features score higher than flat noise, and that corrupt models
-  fail safely to the DSP path.
-- **Limitation:** these are compact models trained on synthetic features, not
-  Silero VAD or ECAPA-TDNN speaker embeddings from ONNX. Accuracy on real speech
-  is not claimed.
+- Trained by `scripts/train_ai_models.py` (Python standard library only), which
+  replicates the live DSP feature pipeline in Python and builds its dataset from
+  the synthetic fixtures (clean speech, room/TV/white/pink noise at 12/8/4 dB
+  SNR mixes, noise-only and TV-only frames). `python3 scripts/train_ai_models.py --check`
+  reproduces the fixture metrics.
+- v1.2.2 safe blend: the speaker model's voice probability only attenuates
+  non-voice frames, and neural VAD scales the DSP VAD by `0.35 + 0.65 * p`;
+  neither stage can promote another speaker/TV over the enrolled-profile
+  decision or replace the DSP VAD.
+- Fixture results on the built-in models (16 kHz fixtures, `--check` / the Rust
+  neural tests): `noise-room.wav` mean voice probability/VAD about 0.1; active
+  speech frames on `speech-a-room-clean`, `speech-a-room-noisy`,
+  `speech-a-white-noisy`, and `speech-b-tv-noisy` score high (about 0.6–0.98
+  mean probability/VAD, with `speech-b-tv-noisy` at 0.98/0.94 where the old
+  models scored 0.00). With neural stages enabled on the clean fixture, own
+  voice changes by about -0.64 dB versus DSP-only and room noise stays
+  suppressed. The old v1.2.1 models scored `speech-b-tv-noisy` at 0.00 and
+  room noise at 0.29.
+- Unit tests verify that the built-in models load, separate real speech from
+  room noise on the fixtures
+  (`ml::tests::neural_models_separate_real_speech_from_room_noise`), preserve
+  own voice while reducing noise
+  (`dsp::tests::neural_stage_preserves_own_voice_and_reduces_noise`), and that
+  corrupt or wrong-dimension models fail safely to the DSP path.
+- **Limitation:** these are compact models trained on synthetic fixture features,
+  not Silero VAD or ECAPA-TDNN speaker embeddings from ONNX. Real-world accuracy
+  is not claimed; treats them as experimental opt-in enhancements.
 
 ## AEC evidence
 

@@ -37,6 +37,37 @@ pub struct MatchBreakdown {
     pub ready: bool,
 }
 
+/// Compact enrollment-quality score derived from the stored profile statistics.
+/// Used by `profile info`, the GUI summary and the benchmark diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProfileQuality {
+    /// Overall quality score, 0..=100.
+    pub score: u8,
+    /// Short human-readable grade: `untrained`, `weak`, `fair`, `good`, `excellent`.
+    pub grade: &'static str,
+    /// Self-match probability (0..1) when the profile can score frames.
+    pub self_score: f32,
+    /// Gap between the self match and the not-me reference (when available).
+    pub separation_gap: Option<f32>,
+    /// Number of enrolled frames that contributed a reliable pitch.
+    pub pitch_frames: u64,
+}
+
+impl ProfileQuality {
+    pub fn line(&self) -> String {
+        match self.separation_gap {
+            Some(gap) => format!(
+                "quality: {}/100 ({}) - self match {:.2}, not-me gap {:+.2}, {} pitch frames",
+                self.score, self.grade, self.self_score, gap, self.pitch_frames
+            ),
+            None => format!(
+                "quality: {}/100 ({}) - self match {:.2}, no not-me reference yet, {} pitch frames",
+                self.score, self.grade, self.self_score, self.pitch_frames
+            ),
+        }
+    }
+}
+
 fn rms_distance(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
     if n == 0 {
@@ -404,7 +435,7 @@ impl VoiceProfile {
         let (pmin, pmax) = self.pitch_range();
         let calibration = self.calibration_report();
         format!(
-            "Voice profile: {}\n  schema: v{} (feature bins: {}, checksum: {})\n  trained: {}\n  me frames: {}\n  not-me frames: {}\n  pitch mean: {:.1} Hz\n  pitch range: {:.1} - {:.1} Hz\n  bins: {}\n  match variance: me {:.3}, not-me {:.3}\n  {}",
+            "Voice profile: {}\n  schema: v{} (feature bins: {}, checksum: {})\n  trained: {}\n  me frames: {}\n  not-me frames: {}\n  pitch mean: {:.1} Hz\n  pitch range: {:.1} - {:.1} Hz\n  bins: {}\n  match variance: me {:.3}, not-me {:.3}\n  {}\n  {}",
             path.display(),
             self.version,
             self.feature_bins,
@@ -418,8 +449,57 @@ impl VoiceProfile {
             self.me_mean.len(),
             mean_variance(&self.me_var),
             mean_variance(&self.not_me_var),
+            self.quality().line(),
             calibration
         )
+    }
+
+    /// Graduated enrollment quality score (0..=100). It rewards enough `me`
+    /// frames, reliable pitch coverage, a strong self match and (when present)
+    /// a clear gap to the learned `not-me` reference.
+    pub fn quality(&self) -> ProfileQuality {
+        let pitch_frames = self.me_pitch_n;
+        if !self.match_ready() {
+            return ProfileQuality {
+                score: 0,
+                grade: "untrained",
+                self_score: 0.5,
+                separation_gap: None,
+                pitch_frames,
+            };
+        }
+        let me = self.score_breakdown(
+            &self.me_mean,
+            Some(self.me_pitch_mean.clamp(1.0, 499.0)),
+        );
+        let not_me = if self.not_me_count >= 10 && self.not_me_mean.len() == FEATURE_BINS {
+            Some(self.score_breakdown(&self.not_me_mean, None).score)
+        } else {
+            None
+        };
+        // 35 points for enrollment length, 15 for pitch coverage, 25 for the
+        // self match and 25 for separation from the not-me reference.
+        let frames_pts = (self.me_count as f32 / 300.0).clamp(0.0, 1.0) * 35.0;
+        let pitch_pts = (pitch_frames as f32 / 40.0).clamp(0.0, 1.0) * 15.0;
+        let self_pts = me.score.clamp(0.0, 1.0) * 25.0;
+        let sep_pts = match not_me {
+            Some(n) => ((me.score - n + 0.25) / 0.85).clamp(0.0, 1.0) * 25.0,
+            None => 0.0,
+        };
+        let score = (frames_pts + pitch_pts + self_pts + sep_pts).round().clamp(0.0, 100.0) as u8;
+        let grade = match score {
+            80..=100 => "excellent",
+            60..=79 => "good",
+            35..=59 => "fair",
+            _ => "weak",
+        };
+        ProfileQuality {
+            score,
+            grade,
+            self_score: me.score,
+            separation_gap: not_me.map(|n| me.score - n),
+            pitch_frames,
+        }
     }
 
     /// Human-readable calibration quality summary for `profile-info`/`doctor`.
@@ -444,12 +524,13 @@ impl VoiceProfile {
             None => "weak (re-enroll louder/cleaner)",
         };
         format!(
-            "calibration: {} (self-match {:.2}{})",
+            "calibration: {} (self-match {:.2}{}, pitch frames {})",
             status,
             me.score,
             not_me
-                .map(|n| format!(", not-me reference {:.2}", n.score))
-                .unwrap_or_default()
+                .map(|n| format!(", not-me reference {:.2}, gap {:+.2}", n.score, me.score - n.score))
+                .unwrap_or_default(),
+            self.me_pitch_n
         )
     }
 
@@ -691,7 +772,10 @@ pub fn read_wav_mono(path: &Path) -> Result<(Vec<f32>, u32)> {
     match spec.sample_format {
         hound::SampleFormat::Float => {
             for s in reader.samples::<f32>() {
-                samples.push(s.with_context(|| format!("failed to decode WAV sample in {}", path.display()))?);
+                let s = s.with_context(|| format!("failed to decode WAV sample in {}", path.display()))?;
+                // Float WAV files may contain NaN/Inf; sanitize on read so one
+                // corrupt sample can never poison feature extraction or scoring.
+                samples.push(if s.is_finite() { s } else { 0.0 });
             }
         }
         hound::SampleFormat::Int if spec.bits_per_sample <= 8 => {
@@ -1252,5 +1336,103 @@ mod tests {
         assert_eq!(rate, 44100);
         assert_eq!(samples.len(), 16);
         assert!(samples.iter().all(|&s| (s - 0.4).abs() < 1e-5));
+    }
+
+    #[test]
+    fn wav_reads_24_bit_and_32_bit_pcm() {
+        use hound::{WavSpec, WavWriter};
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        for (bits, values, expected) in [
+            (24u16, vec![0i32, 1 << 22, -(1 << 23), (1 << 23) - 1], vec![0.0f32, 0.5, -1.0, 0.999_999_9]),
+            (32u16, vec![0i32, 1 << 30, i32::MIN, i32::MAX], vec![0.0f32, 0.5, -1.0, 1.0]),
+        ] {
+            let path = dir.join(format!("mu_test_{pid}_{bits}bit.wav"));
+            let spec = WavSpec {
+                channels: 2,
+                sample_rate: 32000,
+                bits_per_sample: bits,
+                sample_format: hound::SampleFormat::Int,
+            };
+            {
+                let mut w = WavWriter::create(&path, spec).unwrap();
+                for &v in &values {
+                    // Left channel carries the value, right channel is silent;
+                    // read_wav_mono downmixes the pair to v / 2.
+                    w.write_sample(v).unwrap();
+                    w.write_sample(0i32).unwrap();
+                }
+                w.finalize().unwrap();
+            }
+            let (samples, rate) = read_wav_mono(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(rate, 32000, "{bits}-bit rate");
+            assert_eq!(samples.len(), values.len(), "{bits}-bit length");
+            for ((got, want), raw) in samples.iter().zip(expected.iter()).zip(values.iter()) {
+                let want = want / 2.0;
+                assert!(
+                    (got - want).abs() < 1e-4,
+                    "{bits}-bit sample {raw}: got {got}, want {want}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wav_sanitizes_non_finite_float_samples() {
+        use hound::{WavSpec, WavWriter};
+        let path = std::env::temp_dir().join(format!("mu_test_{}_nan.wav", std::process::id()));
+        let spec = WavSpec {
+            channels: 1,
+            sample_rate: 16000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        {
+            let mut w = WavWriter::create(&path, spec).unwrap();
+            for v in [0.25f32, f32::NAN, f32::INFINITY, -0.5] {
+                w.write_sample(v).unwrap();
+            }
+            w.finalize().unwrap();
+        }
+        let (samples, _) = read_wav_mono(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(samples.len(), 4);
+        assert!(samples.iter().all(|s| s.is_finite()));
+        assert!((samples[0] - 0.25).abs() < 1e-6);
+        assert_eq!(samples[1], 0.0);
+        assert_eq!(samples[2], 0.0);
+        assert!((samples[3] + 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn profile_quality_rewards_frames_pitch_and_not_me_reference() {
+        let untrained = VoiceProfile::default();
+        let q = untrained.quality();
+        assert_eq!(q.score, 0);
+        assert_eq!(q.grade, "untrained");
+        assert!(untrained.summary(Path::new("p.toml")).contains("quality: 0/100 (untrained)"));
+
+        let mut proc = Processor::new(crate::config::Config::default(), VoiceProfile::default());
+        let me = sine(160.0, 48000, 1024, 0.25);
+        for _ in 0..80 {
+            proc.learn_frame(&me, 48000, true);
+        }
+        let only_me = proc.profile.quality();
+        assert!(only_me.score >= 45, "me-only quality {}", only_me.score);
+        assert!(only_me.separation_gap.is_none());
+        assert!(only_me.pitch_frames > 0);
+
+        let not_me = sine(320.0, 48000, 1024, 0.25);
+        for _ in 0..40 {
+            proc.learn_frame(&not_me, 48000, false);
+        }
+        let with_ref = proc.profile.quality();
+        assert!(
+            with_ref.score >= only_me.score && with_ref.separation_gap.is_some(),
+            "not-me reference should add quality: {:?} vs {:?}",
+            with_ref, only_me
+        );
+        assert!(proc.profile.calibration_report().contains("pitch frames"));
     }
 }

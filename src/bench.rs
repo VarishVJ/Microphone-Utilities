@@ -244,10 +244,23 @@ pub struct BenchOutcome {
     pub metrics: QualityMetrics,
     pub noisy_stoi: f32,
     pub avg_frame_us: f32,
+    /// Per-frame processing time percentiles (microseconds), useful for spotting
+    /// scheduling spikes that the mean hides.
+    pub frame_us_p50: f32,
+    pub frame_us_p95: f32,
+    pub frame_us_max: f32,
     pub cpu_percent: f32,
     pub frames: u64,
     #[allow(dead_code)] // kept for tests and callers that inspect processed audio
     pub output: Vec<f32>,
+}
+
+fn percentile(sorted: &[f32], p: f32) -> f32 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted.len() - 1) as f32 * p.clamp(0.0, 1.0)).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
 }
 
 /// Run the real DSP pipeline with the generic untrained profile.
@@ -299,6 +312,9 @@ pub fn run_pipeline_with_profile(
             metrics: QualityMetrics::default(),
             noisy_stoi: 0.0,
             avg_frame_us: 0.0,
+            frame_us_p50: 0.0,
+            frame_us_p95: 0.0,
+            frame_us_max: 0.0,
             cpu_percent: 0.0,
             frames: 0,
             output: Vec::new(),
@@ -309,12 +325,15 @@ pub fn run_pipeline_with_profile(
     // Process each overlapping frame once and keep only `hop` new samples per frame.
     let mut produced = Vec::with_capacity(noisy.len() + fft_len);
     let mut work = vec![0.0f32; fft_len];
+    let mut frame_times_us: Vec<f32> = Vec::with_capacity(frames);
     let started = Instant::now();
     let mut processed_samples = 0u64;
     for k in 0..frames {
         let src = &noisy[k * hop..k * hop + fft_len];
         work.copy_from_slice(src);
+        let frame_start = Instant::now();
         proc.process_frame(&work, sample_rate, &mut out);
+        frame_times_us.push(frame_start.elapsed().as_secs_f64() as f32 * 1e6);
         let take = hop.min(noisy.len().saturating_sub(processed_samples as usize));
         if take > 0 {
             produced.extend_from_slice(&out[..take]);
@@ -322,6 +341,7 @@ pub fn run_pipeline_with_profile(
         }
     }
     let elapsed = started.elapsed();
+    frame_times_us.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     produced.truncate(noisy.len());
     let clean_n = clean.len().min(produced.len());
     let noisy_n = noisy.len().min(produced.len());
@@ -337,10 +357,51 @@ pub fn run_pipeline_with_profile(
         metrics,
         noisy_stoi: stoi(&clean[..clean_n], &noisy[..noisy_n], sample_rate),
         avg_frame_us: (elapsed.as_secs_f64() * 1e6 / frames.max(1) as f64) as f32,
+        frame_us_p50: percentile(&frame_times_us, 0.50),
+        frame_us_p95: percentile(&frame_times_us, 0.95),
+        frame_us_max: frame_times_us.last().copied().unwrap_or(0.0),
         cpu_percent: (wall_secs / audio_secs * 100.0) as f32,
         frames: frames as u64,
         output: produced,
     }
+}
+
+/// Amount by which the pipeline attenuates a noise-only clip (dB, positive =
+/// quieter). Uses the exact `Processor` frame path like the benchmark, with an
+/// optional enrolled profile; returns `None` for clips shorter than one FFT frame.
+pub fn measure_noise_reduction(
+    noise: &[f32],
+    sample_rate: u32,
+    cfg: Config,
+    profile: Option<VoiceProfile>,
+) -> Option<f32> {
+    let mut cfg = cfg;
+    cfg.ml_enabled = false;
+    cfg.neural_vad = false;
+    let mut proc = Processor::new(cfg, profile.unwrap_or_default());
+    let fft_len = proc.fft_len();
+    let hop = proc.hop();
+    if noise.len() < fft_len || sample_rate == 0 {
+        return None;
+    }
+    let frames = ((noise.len() - fft_len) / hop) + 1;
+    let mut out = vec![0.0f32; hop];
+    let mut produced = Vec::with_capacity(noise.len());
+    let mut work = vec![0.0f32; fft_len];
+    let mut processed = 0usize;
+    for k in 0..frames {
+        work.copy_from_slice(&noise[k * hop..k * hop + fft_len]);
+        proc.process_frame(&work, sample_rate, &mut out);
+        let take = hop.min(noise.len().saturating_sub(processed));
+        produced.extend_from_slice(&out[..take]);
+        processed += take;
+    }
+    let in_rms = crate::profile::frame_rms(noise);
+    let out_rms = crate::profile::frame_rms(&produced);
+    if in_rms <= 1e-9 {
+        return None;
+    }
+    Some(crate::profile::linear_to_db(in_rms / out_rms.max(1e-9)))
 }
 
 #[derive(Debug, Clone)]
@@ -349,6 +410,35 @@ pub struct Fixture {
     pub clean: Vec<f32>,
     pub noisy: Vec<f32>,
     pub sample_rate: u32,
+}
+
+/// Load single noise-only WAV files named `noise-*.wav` from a fixture folder.
+/// Used by the benchmark to report how much steady background noise the
+/// pipeline removes with a trained profile.
+pub fn load_noise_fixtures(dir: &Path) -> Result<Vec<(String, Vec<f32>, u32)>> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .with_context(|| format!("failed to read fixture folder {}", dir.display()))?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .filter(|p| {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            name.starts_with("noise-")
+                && p.extension().and_then(|e| e.to_str()) == Some("wav")
+        })
+        .collect();
+    files.sort();
+    let mut out = Vec::new();
+    for path in files {
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("noise")
+            .to_string();
+        let (samples, rate) = read_wav_mono(&path)?;
+        out.push((name, samples, rate));
+    }
+    Ok(out)
 }
 
 /// Load `*-clean.wav` / `*-noisy.wav` pairs from a fixture folder.
@@ -405,7 +495,10 @@ pub fn load_fixtures(dir: &Path) -> Result<Vec<Fixture>> {
 
 /// Deterministic built-in synthetic fixture used when no fixture folder exists.
 pub fn synthetic_fixture(seconds: f32, sample_rate: u32) -> Fixture {
-    let n = ((seconds.max(0.5) * sample_rate as f32) as usize).max(8192);
+    // Guard against zero/huge sample rates and NaN durations from CLI args.
+    let sample_rate = sample_rate.clamp(8000, 192_000);
+    let seconds = if seconds.is_finite() { seconds.clamp(0.5, 30.0) } else { 4.0 };
+    let n = ((seconds * sample_rate as f32) as usize).max(8192);
     let mut state = 0x1234_5678u32;
     let mut clean = Vec::with_capacity(n);
     let mut noisy = Vec::with_capacity(n);
@@ -467,19 +560,44 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-/// Entry point for the `bench` subcommand.
-pub fn run_bench(dir: Option<&Path>, json: bool, seconds: f32) -> Result<()> {
+/// One measured fixture/mode result.
+struct BenchRow {
+    fixture: String,
+    sample_rate: u32,
+    mode: BenchMode,
+    trained_frames: usize,
+    outcome: BenchOutcome,
+}
+
+/// Noise-only attenuation check using the enrolled profile of the first fixture.
+struct NoiseRow {
+    fixture: String,
+    sample_rate: u32,
+    trained_frames: usize,
+    reduction_db: f32,
+}
+
+struct BenchData {
+    fixture_count: usize,
+    rows: Vec<BenchRow>,
+    noise_rows: Vec<NoiseRow>,
+}
+
+fn collect_bench_data(dir: Option<&Path>, seconds: f32) -> Result<BenchData> {
     let seconds = if seconds.is_finite() { seconds } else { 4.0 };
-    let fixtures = match dir {
-        Some(d) => load_fixtures(d)?,
+    let noise_dir: Option<PathBuf> = match dir {
+        Some(d) => Some(d.to_path_buf()),
         None => {
             let default_dir = PathBuf::from("fixtures");
-            if default_dir.is_dir() {
-                load_fixtures(&default_dir)?
-            } else {
-                vec![synthetic_fixture(seconds.clamp(1.0, 30.0), 16_000)]
-            }
+            default_dir.is_dir().then_some(default_dir)
         }
+    };
+    let fixtures = match dir {
+        Some(d) => load_fixtures(d)?,
+        None => match &noise_dir {
+            Some(d) => load_fixtures(d)?,
+            None => vec![synthetic_fixture(seconds.clamp(1.0, 30.0), 16_000)],
+        },
     };
     let cfg = Config {
         isolation: 1.0,
@@ -487,10 +605,17 @@ pub fn run_bench(dir: Option<&Path>, json: bool, seconds: f32) -> Result<()> {
         presence: false,
         ..Config::default()
     };
-    let mut results: Vec<(&Fixture, BenchMode, BenchOutcome, usize)> = Vec::new();
+    let mut rows: Vec<BenchRow> = Vec::new();
+    let mut enrolled_profile: Option<(VoiceProfile, usize)> = None;
     for fx in &fixtures {
         let outcome = run_pipeline(&fx.clean, &fx.noisy, fx.sample_rate, cfg.clone());
-        results.push((fx, BenchMode::Generic, outcome, 0));
+        rows.push(BenchRow {
+            fixture: fx.name.clone(),
+            sample_rate: fx.sample_rate,
+            mode: BenchMode::Generic,
+            trained_frames: 0,
+            outcome,
+        });
         // Isolation needs a trained voice profile. Train on the clean fixture
         // with the exact enrollment path, then process the noisy mixture.
         let profile = train_profile_from_clean(&fx.clean, fx.sample_rate, &cfg);
@@ -500,19 +625,69 @@ pub fn run_bench(dir: Option<&Path>, json: bool, seconds: f32) -> Result<()> {
             &fx.noisy,
             fx.sample_rate,
             cfg.clone(),
-            profile,
+            profile.clone(),
         );
-        results.push((fx, BenchMode::Enrolled, outcome, trained_frames));
+        rows.push(BenchRow {
+            fixture: fx.name.clone(),
+            sample_rate: fx.sample_rate,
+            mode: BenchMode::Enrolled,
+            trained_frames,
+            outcome,
+        });
+        if enrolled_profile.is_none() {
+            enrolled_profile = Some((profile, trained_frames));
+        }
     }
+    // Noise-only clips: report how much the enrolled gate attenuates steady
+    // background noise (a positive dB value means quieter output).
+    let mut noise_rows = Vec::new();
+    if let (Some(d), Some((profile, trained_frames))) = (&noise_dir, &enrolled_profile) {
+        if let Ok(noise_fixtures) = load_noise_fixtures(d) {
+            for (name, samples, rate) in noise_fixtures {
+                if let Some(reduction_db) = measure_noise_reduction(
+                    &samples,
+                    rate,
+                    cfg.clone(),
+                    Some(profile.clone()),
+                ) {
+                    noise_rows.push(NoiseRow {
+                        fixture: name,
+                        sample_rate: rate,
+                        trained_frames: *trained_frames,
+                        reduction_db,
+                    });
+                }
+            }
+        }
+    }
+    Ok(BenchData {
+        fixture_count: fixtures.len(),
+        rows,
+        noise_rows,
+    })
+}
+
+fn csv_field(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// Entry point for the `bench` subcommand.
+pub fn run_bench(dir: Option<&Path>, json: bool, seconds: f32) -> Result<()> {
+    let data = collect_bench_data(dir, seconds)?;
     if json {
         let mut rows = Vec::new();
-        for (fx, mode, o, trained_frames) in &results {
+        for r in &data.rows {
+            let o = &r.outcome;
             rows.push(format!(
-                "{{\"fixture\":\"{}\",\"mode\":\"{}\",\"trained_frames\":{},\"sample_rate\":{},\"frames\":{},\"si_sdr_db\":{:.2},\"si_sdr_improvement_db\":{:.2},\"snr_db\":{:.2},\"snr_improvement_db\":{:.2},\"seg_snr_db\":{:.2},\"stoi\":{:.3},\"noisy_stoi\":{:.3},\"avg_frame_us\":{:.1},\"cpu_percent\":{:.2}}}",
-                json_escape(&fx.name),
-                mode.label(),
-                trained_frames,
-                fx.sample_rate,
+                "{{\"fixture\":\"{}\",\"mode\":\"{}\",\"trained_frames\":{},\"sample_rate\":{},\"frames\":{},\"si_sdr_db\":{:.2},\"si_sdr_improvement_db\":{:.2},\"snr_db\":{:.2},\"snr_improvement_db\":{:.2},\"seg_snr_db\":{:.2},\"stoi\":{:.3},\"noisy_stoi\":{:.3},\"avg_frame_us\":{:.1},\"frame_us_p50\":{:.1},\"frame_us_p95\":{:.1},\"frame_us_max\":{:.1},\"cpu_percent\":{:.2}}}",
+                json_escape(&r.fixture),
+                r.mode.label(),
+                r.trained_frames,
+                r.sample_rate,
                 o.frames,
                 o.metrics.si_sdr_db,
                 o.metrics.si_sdr_improvement_db,
@@ -522,20 +697,33 @@ pub fn run_bench(dir: Option<&Path>, json: bool, seconds: f32) -> Result<()> {
                 o.metrics.stoi,
                 o.noisy_stoi,
                 o.avg_frame_us,
+                o.frame_us_p50,
+                o.frame_us_p95,
+                o.frame_us_max,
                 o.cpu_percent
+            ));
+        }
+        for n in &data.noise_rows {
+            rows.push(format!(
+                "{{\"fixture\":\"{}\",\"mode\":\"noise-only\",\"trained_frames\":{},\"sample_rate\":{},\"noise_suppression_db\":{:.2}}}",
+                json_escape(&n.fixture),
+                n.trained_frames,
+                n.sample_rate,
+                n.reduction_db
             ));
         }
         println!("[{}]", rows.join(",\n "));
     } else {
         println!(
-            "{:<16} {:<9} {:>9} {:>9} {:>8} {:>8} {:>7} {:>7} {:>9} {:>7}",
-            "fixture", "mode", "SI-SDR", "dSI-SDR", "SNR", "dSNR", "SegSNR", "STOI", "noisySTOI", "us/frame"
+            "{:<16} {:<9} {:>9} {:>9} {:>8} {:>8} {:>7} {:>7} {:>9} {:>7} {:>7}",
+            "fixture", "mode", "SI-SDR", "dSI-SDR", "SNR", "dSNR", "SegSNR", "STOI", "noisySTOI", "us/frame", "p95us"
         );
-        for (fx, mode, o, _) in &results {
+        for r in &data.rows {
+            let o = &r.outcome;
             println!(
-                "{:<16} {:<9} {:>9.2} {:>9.2} {:>8.2} {:>8.2} {:>7.2} {:>7.3} {:>9.3} {:>7.1}",
-                fx.name,
-                mode.label(),
+                "{:<16} {:<9} {:>9.2} {:>9.2} {:>8.2} {:>8.2} {:>7.2} {:>7.3} {:>9.3} {:>7.1} {:>7.1}",
+                r.fixture,
+                r.mode.label(),
                 o.metrics.si_sdr_db,
                 o.metrics.si_sdr_improvement_db,
                 o.metrics.snr_db,
@@ -543,22 +731,73 @@ pub fn run_bench(dir: Option<&Path>, json: bool, seconds: f32) -> Result<()> {
                 o.metrics.seg_snr_db,
                 o.metrics.stoi,
                 o.noisy_stoi,
-                o.avg_frame_us
+                o.avg_frame_us,
+                o.frame_us_p95
             );
         }
-        let avg_cpu: f32 = results.iter().map(|(_, _, o, _)| o.cpu_percent).sum::<f32>()
-            / results.len().max(1) as f32;
-        let avg_us: f32 = results.iter().map(|(_, _, o, _)| o.avg_frame_us).sum::<f32>()
-            / results.len().max(1) as f32;
+        for n in &data.noise_rows {
+            println!(
+                "{:<16} {:<9} {:>9.2} dB noise-only attenuation (enrolled profile of the first fixture, {} frames)",
+                n.fixture, "noise-only", n.reduction_db, n.trained_frames
+            );
+        }
+        let avg_cpu: f32 = data.rows.iter().map(|r| r.outcome.cpu_percent).sum::<f32>()
+            / data.rows.len().max(1) as f32;
+        let avg_us: f32 = data.rows.iter().map(|r| r.outcome.avg_frame_us).sum::<f32>()
+            / data.rows.len().max(1) as f32;
         println!(
             "\n{} fixture(s) x 2 modes (generic untrained, enrolled on the clean voice), {:.1} us/frame average, {:.2}% of one core during processing.",
-            fixtures.len(),
+            data.fixture_count,
             avg_us,
             avg_cpu
         );
         println!("PESQ is not bundled (ITU-T P.862 licensing); use an external PESQ tool if required.");
     }
     Ok(())
+}
+
+/// CSV form of the benchmark for spreadsheets and CI artifacts. One row per
+/// fixture/mode plus one `noise-only` row per noise clip (see `noise_suppression_db`).
+pub fn run_bench_csv(dir: Option<&Path>, seconds: f32) -> Result<String> {
+    let data = collect_bench_data(dir, seconds)?;
+    let mut out = String::from(
+        "fixture,mode,trained_frames,sample_rate,frames,si_sdr_db,si_sdr_improvement_db,snr_db,snr_improvement_db,seg_snr_db,stoi,noisy_stoi,avg_frame_us,frame_us_p50,frame_us_p95,frame_us_max,cpu_percent,noise_suppression_db\n",
+    );
+    for r in &data.rows {
+        let o = &r.outcome;
+        out.push_str(&format!(
+            "{},{},{},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.3},{:.3},{:.1},{:.1},{:.1},{:.1},{:.2},\n",
+            csv_field(&r.fixture),
+            r.mode.label(),
+            r.trained_frames,
+            r.sample_rate,
+            o.frames,
+            o.metrics.si_sdr_db,
+            o.metrics.si_sdr_improvement_db,
+            o.metrics.snr_db,
+            o.metrics.snr_improvement_db,
+            o.metrics.seg_snr_db,
+            o.metrics.stoi,
+            o.noisy_stoi,
+            o.avg_frame_us,
+            o.frame_us_p50,
+            o.frame_us_p95,
+            o.frame_us_max,
+            o.cpu_percent
+        ));
+    }
+    for n in &data.noise_rows {
+        // Columns 5..17 are blank for noise-only rows; column 18 holds the dB value.
+        out.push_str(&format!(
+            "{},noise-only,{},{}{}{:.2}\n",
+            csv_field(&n.fixture),
+            n.trained_frames,
+            n.sample_rate,
+            ",".repeat(14),
+            n.reduction_db
+        ));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -989,5 +1228,87 @@ mod tests {
         learn_b("clean-b2", &other);
         learn_b("noisy-b-tv", &noisy_b);
         learn_b("clean-a-vs-b", &clean);
+    }
+
+    #[test]
+    fn frame_time_percentiles_are_ordered_and_finite() {
+        let fx = synthetic_fixture(1.0, 16_000);
+        let cfg = Config {
+            isolation: 1.0,
+            auto_level: false,
+            presence: false,
+            ..Config::default()
+        };
+        let out = run_pipeline(&fx.clean, &fx.noisy, fx.sample_rate, cfg);
+        for v in [out.avg_frame_us, out.frame_us_p50, out.frame_us_p95, out.frame_us_max] {
+            assert!(v.is_finite() && v > 0.0, "frame timing {v}");
+        }
+        assert!(out.frame_us_p50 <= out.frame_us_p95, "p50 {} > p95 {}", out.frame_us_p50, out.frame_us_p95);
+        assert!(out.frame_us_p95 <= out.frame_us_max, "p95 {} > max {}", out.frame_us_p95, out.frame_us_max);
+    }
+
+    #[test]
+    fn synthetic_fixture_clamps_bad_rate_and_duration() {
+        let fx = synthetic_fixture(f32::NAN, 0);
+        assert_eq!(fx.sample_rate, 8000);
+        assert!(fx.clean.len() >= 8192);
+        assert!(fx.clean.iter().all(|v| v.is_finite()));
+        assert!(fx.noisy.iter().all(|v| v.is_finite()));
+        let huge = synthetic_fixture(1e9, 1_000_000);
+        assert_eq!(huge.sample_rate, 192_000);
+        assert_eq!(huge.clean.len(), 30 * 192_000);
+    }
+
+    #[test]
+    fn noise_only_reduction_is_positive_for_trained_profile() {
+        let dir = Path::new("fixtures");
+        let noise = match load_noise_fixtures(dir) {
+            Ok(n) if !n.is_empty() => n,
+            _ => return,
+        };
+        let cfg = Config {
+            isolation: 1.0,
+            auto_level: false,
+            presence: false,
+            ..Config::default()
+        };
+        let (clean, rate) = read_wav_mono(&dir.join("speech-a-room-clean.wav")).unwrap();
+        let profile = train_profile_from_clean(&clean, rate, &cfg);
+        let (name, samples, noise_rate) = &noise[0];
+        assert!(name.starts_with("noise-"));
+        let trained = measure_noise_reduction(samples, *noise_rate, cfg.clone(), Some(profile))
+            .expect("long enough noise clip");
+        let generic = measure_noise_reduction(samples, *noise_rate, cfg, None).unwrap();
+        // Both paths suppress steady noise via the adaptive band gates; the
+        // enrolled path adds the profile/frame gate on top.
+        assert!(trained.is_finite() && trained > 5.0, "trained noise attenuation {trained:.2} dB");
+        assert!(generic.is_finite() && generic > 0.0, "generic noise attenuation {generic:.2} dB");
+        assert!(
+            trained >= generic - 0.5,
+            "trained attenuation {trained:.2} dB should not trail generic {generic:.2} dB"
+        );
+        // Too-short clips and silence return None instead of a bogus number.
+        assert!(measure_noise_reduction(&[0.0; 10], 16_000, Config::default(), None).is_none());
+        let silence = vec![0.0f32; 32_000];
+        assert!(measure_noise_reduction(&silence, 16_000, Config::default(), None).is_none());
+    }
+
+    #[test]
+    fn bench_csv_has_consistent_columns_and_noise_rows() {
+        let dir = Path::new("fixtures");
+        if !dir.join("speech-a-room-clean.wav").exists() {
+            return;
+        }
+        let csv = run_bench_csv(Some(dir), 1.0).unwrap();
+        let lines: Vec<&str> = csv.lines().collect();
+        assert!(lines[0].starts_with("fixture,mode,trained_frames,sample_rate,frames,"));
+        assert!(lines[0].ends_with("noise_suppression_db"));
+        assert!(lines.len() >= 7, "header + 6 fixture rows + noise rows: {}", lines.len());
+        for line in &lines {
+            assert_eq!(line.split(',').count(), 18, "bad column count: {line}");
+        }
+        assert!(lines.iter().any(|l| l.starts_with("speech-a-room,generic,")));
+        assert!(lines.iter().any(|l| l.starts_with("speech-a-room,enrolled,")));
+        assert!(lines.iter().any(|l| l.starts_with("noise-") && l.contains("noise-only")));
     }
 }

@@ -297,6 +297,11 @@ pub fn enroll(input: Option<&str>, profile: &mut VoiceProfile, seconds: u32, sam
         if proc.profile.me_count > before { learned += 1; }
         i += hop;
     }
+    if learned == 0 {
+        return Err(anyhow!(
+            "no voiced frames were detected in the recording; check the microphone level and input device, then run enroll again (the existing profile was kept)"
+        ));
+    }
     *profile = proc.profile;
     println!("Learned {} voiced frames.", learned);
     if learned < 50 {
@@ -383,6 +388,13 @@ impl Resampler {
         self.integ_corr = (self.integ_corr + err * 0.002).clamp(-0.03, 0.03);
         let corr = (err * 0.015 + self.integ_corr).clamp(-0.03, 0.03);
         self.step = self.base_step * (1.0 + corr);
+    }
+
+    /// Flush the sinc look-ahead by feeding silence, so the last few input
+    /// samples produce their outputs instead of being dropped at end-of-file.
+    pub fn flush(&mut self, out: &mut Vec<f32>) {
+        let pad = [0.0f32; SINC_TAPS];
+        self.push(&pad, out);
     }
 
     /// Append resampled samples to `out` (does not clear `out`).
@@ -519,6 +531,47 @@ pub struct BatchSummary {
     pub total: usize,
     pub succeeded: usize,
     pub failed: Vec<(PathBuf, String)>,
+    /// Input -> output pairs for every successfully processed file.
+    pub processed: Vec<(PathBuf, PathBuf)>,
+}
+
+/// Options for batch directory processing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BatchOptions {
+    /// Walk sub-folders (output files keep their relative folder structure).
+    pub recursive: bool,
+}
+
+impl BatchSummary {
+    /// CSV report with one row per attempted file: `input,output,status,error`.
+    /// Output paths are empty for failed files; errors are empty for successes.
+    pub fn to_csv(&self) -> String {
+        fn esc(s: &str) -> String {
+            if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
+                format!("\"{}\"", s.replace('"', "\"\""))
+            } else {
+                s.to_string()
+            }
+        }
+        let mut out = String::from("input,output,status,error\n");
+        for (input, output) in &self.processed {
+            out.push_str(&format!(
+                "{},{},ok,\n",
+                esc(&input.to_string_lossy()),
+                esc(&output.to_string_lossy())
+            ));
+        }
+        for (input, err) in &self.failed {
+            // Replace newlines in the error so each record stays on one line.
+            let flat = err.replace(['\r', '\n'], " ");
+            out.push_str(&format!(
+                "{},,failed,{}\n",
+                esc(&input.to_string_lossy()),
+                esc(&flat)
+            ));
+        }
+        out
+    }
 }
 
 /// Pick a non-overwriting output path inside `out_dir` for `input_file`.
@@ -555,6 +608,43 @@ pub fn unique_batch_output_path(out_dir: &Path, input_file: &Path) -> PathBuf {
     }
 }
 
+/// Collect `.wav` files under `dir`, optionally recursing into sub-folders.
+/// Files inside `skip_dir` (the output folder) are never collected, so
+/// recursive batches cannot reprocess their own output.
+fn collect_wav_files(dir: &Path, recursive: bool, skip_dir: Option<&Path>) -> Result<Vec<PathBuf>> {
+    let skip_canon = skip_dir.and_then(|p| std::fs::canonicalize(p).ok());
+    let mut files = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        if let Some(skip) = &skip_canon {
+            if std::fs::canonicalize(&current).ok().as_ref() == Some(skip) {
+                continue;
+            }
+        }
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(&current)?
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                if recursive {
+                    stack.push(path);
+                }
+            } else if path.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("wav"))
+                    .unwrap_or(false)
+            {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
 /// Batch-process every top-level `.wav` file in `in_dir` into `out_dir`.
 /// Individual failures are collected so the rest of the batch still completes.
 pub fn process_wav_directory(
@@ -562,6 +652,19 @@ pub fn process_wav_directory(
     out_dir: &Path,
     profile: &VoiceProfile,
     config: Config,
+) -> Result<BatchSummary> {
+    process_wav_directory_with(in_dir, out_dir, profile, config, BatchOptions::default())
+}
+
+/// Batch-process `.wav` files with options. In recursive mode the relative
+/// folder layout is mirrored under `out_dir`, and the output folder itself is
+/// skipped when it lives inside the input folder.
+pub fn process_wav_directory_with(
+    in_dir: &Path,
+    out_dir: &Path,
+    profile: &VoiceProfile,
+    config: Config,
+    options: BatchOptions,
 ) -> Result<BatchSummary> {
     if !in_dir.is_dir() {
         return Err(anyhow!("input is not a directory: {}", in_dir.display()));
@@ -573,17 +676,7 @@ pub fn process_wav_directory(
         ));
     }
     std::fs::create_dir_all(out_dir)?;
-    let mut files: Vec<PathBuf> = std::fs::read_dir(in_dir)?
-        .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter(|p| p.is_file())
-        .filter(|p| {
-            p.extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.eq_ignore_ascii_case("wav"))
-                .unwrap_or(false)
-        })
-        .collect();
-    files.sort();
+    let files = collect_wav_files(in_dir, options.recursive, Some(out_dir))?;
     if files.is_empty() {
         return Err(anyhow!("no .wav files found in {}", in_dir.display()));
     }
@@ -593,10 +686,27 @@ pub fn process_wav_directory(
         ..BatchSummary::default()
     };
     for (idx, file) in files.iter().enumerate() {
-        let target = unique_batch_output_path(out_dir, file);
+        // In recursive mode mirror sub-folders under out_dir; top-level files
+        // behave exactly like non-recursive mode.
+        let target_dir = if options.recursive {
+            match file.parent().and_then(|p| p.strip_prefix(in_dir).ok()) {
+                Some(rel) if !rel.as_os_str().is_empty() => out_dir.join(rel),
+                _ => out_dir.to_path_buf(),
+            }
+        } else {
+            out_dir.to_path_buf()
+        };
+        if let Err(e) = std::fs::create_dir_all(&target_dir) {
+            summary.failed.push((file.clone(), format!("{:#}", e)));
+            continue;
+        }
+        let target = unique_batch_output_path(&target_dir, file);
         println!("[{}/{}] {}", idx + 1, total, file.file_name().unwrap_or_default().to_string_lossy());
         match process_wav(file, &target, profile, config.clone()) {
-            Ok(()) => summary.succeeded += 1,
+            Ok(()) => {
+                summary.succeeded += 1;
+                summary.processed.push((file.clone(), target));
+            }
             Err(e) => {
                 eprintln!("[Microphone Utilities] batch failed for {}: {:#}", file.display(), e);
                 summary.failed.push((file.clone(), format!("{:#}", e)));
@@ -621,13 +731,12 @@ pub fn process_wav(
 
     // Resample to the 48 kHz working rate, padding with silence so the resampler's
     // lookahead flushes the final samples instead of truncating the tail.
-    let pad = [0.0f32; SINC_TAPS];
     let mut to_work = Resampler::new(in_rate, WORK_RATE);
     let expected_work =
         ((mono.len() as f64) * (WORK_RATE as f64) / (in_rate as f64)).round() as usize;
     let mut work = Vec::with_capacity(expected_work + SINC_TAPS);
     to_work.push(&mono, &mut work);
-    to_work.push(&pad, &mut work);
+    to_work.flush(&mut work);
     work.truncate(expected_work);
     // Check length at the 48 kHz working rate (what the FFT frames use).
     if work.len() < fft_len {
@@ -660,7 +769,7 @@ pub fn process_wav(
     let mut back = Resampler::new(WORK_RATE, in_rate);
     let mut output = Vec::with_capacity(mono.len() + SINC_TAPS);
     back.push(&processed, &mut output);
-    back.push(&pad, &mut output);
+    back.flush(&mut output);
     output.truncate(mono.len());
     write_wav_mono(out_path, in_rate, &output)?;
 
@@ -1023,6 +1132,11 @@ pub fn run_live(
     Ok(())
 }
 
+/// True when a stream has gone `elapsed` without any callback progress.
+fn stream_stalled(elapsed: Duration, limit: Duration) -> bool {
+    elapsed >= limit
+}
+
 /// Sleep up to `dur`, waking early on shutdown or a pending audio restart.
 fn sleep_interruptible(state: &SharedState, dur: Duration) {
     let deadline = Instant::now() + dur;
@@ -1247,12 +1361,49 @@ fn run_live_once(
     }
     out_stream.play()?;
 
+    const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(3);
     let mut last_status = Instant::now();
     let mut prev_in = state.telemetry.in_frames.load(Ordering::Relaxed);
     let mut prev_out = state.telemetry.out_frames.load(Ordering::Relaxed);
     let mut prev_status = last_status;
+    // Stream-stall watchdog: if the OS keeps our stream objects alive but stops
+    // delivering callbacks (driver hang, endpoint sleep, vanished device), the
+    // process would sit silent forever. Reopen the streams after 3 s of no
+    // progress instead.
+    let mut watched_in = prev_in;
+    let mut watched_out = prev_out;
+    let mut last_in_change = Instant::now();
+    let mut last_out_change = Instant::now();
     while state.running.load(Ordering::SeqCst) && !state.audio_restart.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(100));
+        let watched_in_now = state.telemetry.in_frames.load(Ordering::Relaxed);
+        let watched_out_now = state.telemetry.out_frames.load(Ordering::Relaxed);
+        if watched_in_now != watched_in {
+            watched_in = watched_in_now;
+            last_in_change = Instant::now();
+        } else if stream_stalled(last_in_change.elapsed(), STREAM_STALL_TIMEOUT) {
+            eprintln!(
+                "[Microphone Utilities] no input audio for {} s; reopening audio streams",
+                last_in_change.elapsed().as_secs()
+            );
+            state.audio_restart.store(true, Ordering::SeqCst);
+            drop(in_stream);
+            drop(out_stream);
+            return Err(anyhow!("input stream stopped delivering audio (watchdog timeout)"));
+        }
+        if watched_out_now != watched_out {
+            watched_out = watched_out_now;
+            last_out_change = Instant::now();
+        } else if stream_stalled(last_out_change.elapsed(), STREAM_STALL_TIMEOUT) {
+            eprintln!(
+                "[Microphone Utilities] no output callbacks for {} s; reopening audio streams",
+                last_out_change.elapsed().as_secs()
+            );
+            state.audio_restart.store(true, Ordering::SeqCst);
+            drop(in_stream);
+            drop(out_stream);
+            return Err(anyhow!("output stream stopped requesting audio (watchdog timeout)"));
+        }
         let interval = if stats { Duration::from_secs(1) } else { Duration::from_secs(5) };
         if last_status.elapsed() >= interval {
             // Snapshot under the lock, print after releasing it so the audio
@@ -1746,5 +1897,177 @@ mod tests {
         let snap = processor.lock().noise_snapshot();
         assert_eq!(snap.learned_bands, crate::dsp::NOISE_BANDS);
         assert!((snap.noise_ema_dbfs + 38.0).abs() < 0.1, "ema={}", snap.noise_ema_dbfs);
+    }
+
+    #[test]
+    fn resampler_flush_emits_lookahead_tail() {
+        let mut r = Resampler::new(48000, 48000);
+        let mut out = Vec::new();
+        let input: Vec<f32> = (0..256).map(|i| (i as f32 / 256.0).sin()).collect();
+        r.push(&input, &mut out);
+        assert_eq!(out.len(), input.len() - SINC_HALF + 1);
+        r.flush(&mut out);
+        assert!(out.len() >= input.len(), "flush must cover the full input: {}", out.len());
+        for (i, (a, b)) in input.iter().zip(out.iter()).enumerate() {
+            assert!((a - b).abs() < 1e-5, "sample {i}: {a} vs {b}");
+        }
+        // Flushing twice is harmless (the extra silence only yields zeros).
+        let len_before = out.len();
+        r.flush(&mut out);
+        assert!(out.len() > len_before);
+        assert!(out[len_before..].iter().all(|v| v.abs() < 1e-5));
+        r.reset();
+        let mut fresh = Vec::new();
+        r.push(&[0.25f32; 64], &mut fresh);
+        assert_eq!(fresh.len(), 64 - SINC_HALF + 1);
+    }
+
+    #[test]
+    fn stream_stall_helper_uses_inclusive_timeout() {
+        let limit = Duration::from_secs(3);
+        assert!(!stream_stalled(Duration::from_millis(0), limit));
+        assert!(!stream_stalled(Duration::from_millis(2999), limit));
+        assert!(stream_stalled(Duration::from_secs(3), limit));
+        assert!(stream_stalled(Duration::from_secs(10), limit));
+    }
+
+    #[test]
+    fn batch_csv_escapes_fields_and_keeps_one_row_per_file() {
+        let mut summary = BatchSummary {
+            total: 2,
+            succeeded: 1,
+            ..BatchSummary::default()
+        };
+        summary.processed.push((
+            PathBuf::from("in/a, one.wav"),
+            PathBuf::from("out/a, one.wav"),
+        ));
+        summary.failed.push((
+            PathBuf::from("in/b.wav"),
+            "bad \"fmt\"\nsecond line".to_string(),
+        ));
+        let csv = summary.to_csv();
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), 3, "header + 2 rows: {csv}");
+        assert_eq!(lines[0], "input,output,status,error");
+        assert_eq!(lines[1], "\"in/a, one.wav\",\"out/a, one.wav\",ok,");
+        assert_eq!(lines[2], "in/b.wav,,failed,\"bad \"\"fmt\"\" second line\"");
+        let empty = BatchSummary::default().to_csv();
+        assert_eq!(empty, "input,output,status,error\n");
+    }
+
+    #[test]
+    fn recursive_batch_mirrors_folders_and_skips_output_dir() {
+        let dir = std::env::temp_dir().join(format!("mu_batch_recursive_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let input_dir = dir.join("in");
+        let sub = input_dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let rate = 16000u32;
+        let samples: Vec<f32> = (0..3200)
+            .map(|i| 0.2 * (2.0 * std::f32::consts::PI * 220.0 * i as f32 / rate as f32).sin())
+            .collect();
+        write_wav_mono(&input_dir.join("a.wav"), rate, &samples).unwrap();
+        write_wav_mono(&sub.join("b.wav"), rate, &samples).unwrap();
+        std::fs::write(sub.join("notes.txt"), b"ignore me").unwrap();
+        let out_dir = input_dir.join("processed");
+        let cfg = Config {
+            isolation: 0.0,
+            auto_level: false,
+            presence: false,
+            adaptive_noise_floor: false,
+            transient_suppression: false,
+            fft_len: 512,
+            hop: 128,
+            ..Config::default()
+        };
+        let profile = VoiceProfile::default();
+        let summary = process_wav_directory_with(
+            &input_dir,
+            &out_dir,
+            &profile,
+            cfg.clone(),
+            BatchOptions { recursive: true },
+        )
+        .unwrap();
+        assert_eq!(summary.total, 2, "output folder must be skipped");
+        assert_eq!(summary.succeeded, 2);
+        assert_eq!(summary.failed.len(), 0);
+        assert_eq!(summary.processed.len(), 2);
+        assert!(out_dir.join("a.wav").exists());
+        assert!(out_dir.join("sub").join("b.wav").exists());
+        let csv = summary.to_csv();
+        assert_eq!(csv.lines().count(), 3);
+        assert!(csv.lines().skip(1).all(|l| l.contains(",ok,")));
+
+        // A second run must ignore the already-created output folder and any
+        // processed files inside the input folder.
+        let summary2 = process_wav_directory_with(
+            &input_dir,
+            &out_dir,
+            &profile,
+            cfg,
+            BatchOptions { recursive: true },
+        )
+        .unwrap();
+        assert_eq!(summary2.total, 2);
+        assert_eq!(summary2.succeeded, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handle_input_carries_partial_stereo_frames() {
+        let (fft_len, hop) = (256usize, 64usize);
+        let cfg = Config {
+            fft_len,
+            hop,
+            aec_enabled: false,
+            ..Config::default()
+        };
+        let itd = cfg.spatial_itd_us;
+        let processor = Arc::new(Mutex::new(Processor::new(cfg, VoiceProfile::default())));
+        let state = crate::SharedState::new(PathBuf::from("unused-profile.toml"));
+        state.bypass.store(true, Ordering::Relaxed);
+        let ring = Arc::new(Mutex::new(AudioRing::new(2, 48_000)));
+        let mut chain = InputChain {
+            in_accum: Vec::with_capacity(fft_len + 1),
+            frame_buf: vec![0.0; fft_len],
+            hop_out: vec![0.0; hop],
+            scratch: Vec::with_capacity(512),
+            resampler: Resampler::new(48_000, 48_000),
+            spatial: SpatialWidener::new(48_000, itd),
+            target_frames: 1024,
+            partial_sum: 0.0,
+            partial_ch: 0,
+            was_bypass: false,
+            aec: None,
+            ref_buf: vec![0.0; 128],
+            ref_pos: 128,
+        };
+        // Stereo interleaved samples split in the middle of a frame (chunk size
+        // 5 is not a multiple of 2): every L/R pair must yield exactly one mono
+        // frame, so 600 interleaved samples produce 300 mono input frames.
+        let interleaved: Vec<f32> = (0..600)
+            .map(|i| 0.2 * (2.0 * std::f32::consts::PI * 220.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        for chunk in interleaved.chunks(5) {
+            handle_input(
+                chunk.iter().copied(),
+                2,
+                fft_len,
+                hop,
+                &processor,
+                &state,
+                48_000,
+                2,
+                &ring,
+                &mut chain,
+            );
+        }
+        assert_eq!(state.telemetry.in_frames.load(Ordering::Relaxed), 300);
+        assert_eq!(chain.partial_ch, 0);
+        // Several full hops were processed and resampled into the output ring.
+        assert!(ring.lock().frames_written > 0);
+        assert!(chain.in_accum.len() < fft_len);
     }
 }

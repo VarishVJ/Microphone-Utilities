@@ -23,6 +23,12 @@ pub struct Aec {
     echo_power: f32,
     last_erle_db: f32,
     frames: u64,
+    /// True when the last processed sample was classified as double-talk.
+    double_talk: bool,
+    /// Samples where adaptation was frozen by double-talk detection.
+    frozen_samples: u64,
+    /// Samples that updated the filter weights.
+    adapt_updates: u64,
 }
 
 impl Aec {
@@ -43,6 +49,9 @@ impl Aec {
             echo_power: 1e-6,
             last_erle_db: 0.0,
             frames: 0,
+            double_talk: false,
+            frozen_samples: 0,
+            adapt_updates: 0,
         }
     }
 
@@ -55,6 +64,9 @@ impl Aec {
         self.echo_power = 1e-6;
         self.last_erle_db = 0.0;
         self.frames = 0;
+        self.double_talk = false;
+        self.frozen_samples = 0;
+        self.adapt_updates = 0;
     }
 
     pub fn taps(&self) -> usize {
@@ -68,6 +80,28 @@ impl Aec {
 
     pub fn frames(&self) -> u64 {
         self.frames
+    }
+
+    /// True when the most recent sample was treated as double-talk (adaptation
+    /// slowed or frozen so the user's voice does not corrupt the filter).
+    pub fn is_double_talk(&self) -> bool {
+        self.double_talk
+    }
+
+    /// Number of samples where adaptation was frozen by double-talk.
+    pub fn frozen_samples(&self) -> u64 {
+        self.frozen_samples
+    }
+
+    /// Number of samples that updated the filter weights.
+    pub fn adapt_updates(&self) -> u64 {
+        self.adapt_updates
+    }
+
+    /// Sum of squared filter weights (grows during convergence, reset to zero
+    /// by `reset`). Handy for diagnostics and convergence plots.
+    pub fn weight_energy(&self) -> f32 {
+        self.weights.iter().map(|w| w * w).sum()
     }
 
     /// Cancel echo for one sample. Allocation-free. Returns the cleaned
@@ -110,6 +144,7 @@ impl Aec {
         } else {
             1.0
         };
+        self.double_talk = step_scale < 1.0;
         if step_scale > 0.0 && ref_energy > 1e-9 {
             // NLMS: w_k += mu * err * x_k / (||x||^2 + eps). The error already
             // contains the current reference, so no extra reference factor.
@@ -120,6 +155,9 @@ impl Aec {
                 *w = (*w + step * x).clamp(-2.0, 2.0);
                 idx = if idx == 0 { self.taps - 1 } else { idx - 1 };
             }
+            self.adapt_updates += 1;
+        } else if step_scale == 0.0 && ref_energy > 1e-9 {
+            self.frozen_samples += 1;
         }
         self.pos = if self.pos == 0 { self.taps - 1 } else { self.pos - 1 };
 
@@ -254,5 +292,64 @@ mod tests {
         }
         assert!(out.is_finite());
         assert!(aec.weights.iter().all(|w| w.is_finite()));
+    }
+
+    #[test]
+    fn telemetry_tracks_adaptation_double_talk_and_reset() {
+        let rate = 48000.0;
+        let reference = signal(96_000, rate);
+        let echo = synthesize_echo(&reference, 9, 0.5);
+        let voice: Vec<f32> = (0..reference.len())
+            .map(|i| 0.35 * (2.0 * PI * 620.0 * i as f32 / rate).sin())
+            .collect();
+        let mut aec = Aec::new(128, 0.35);
+        for i in 0..24_000 {
+            aec.process_sample(echo[i], reference[i]);
+        }
+        assert!(aec.weight_energy() > 0.0, "filter should learn the echo path");
+        assert!(aec.adapt_updates() > 0);
+        // A cold filter freezes a few early updates while its echo estimate is
+        // still small, but most samples must adapt.
+        let frozen_before = aec.frozen_samples();
+        assert!(frozen_before < 6_000, "too many frozen updates during convergence: {frozen_before}");
+
+        // A loud near-end voice on top of the echo must be flagged as double-talk.
+        let mut saw_double_talk = false;
+        for i in 24_000..30_000 {
+            aec.process_sample(echo[i] + 4.0 * voice[i], reference[i]);
+            saw_double_talk |= aec.is_double_talk();
+        }
+        assert!(saw_double_talk, "loud near-end speech should trigger double-talk");
+        assert!(aec.frozen_samples() > frozen_before, "double-talk should freeze more updates");
+
+        // Cancelling again still works and telemetry is finite.
+        for i in 30_000..48_000 {
+            let y = aec.process_sample(echo[i], reference[i]);
+            assert!(y.is_finite());
+        }
+        assert!(aec.erle_db().is_finite());
+
+        let frames_before = aec.frames();
+        aec.reset();
+        assert_eq!(aec.frames(), 0);
+        assert_eq!(aec.frozen_samples(), 0);
+        assert_eq!(aec.adapt_updates(), 0);
+        assert_eq!(aec.weight_energy(), 0.0);
+        assert!(!aec.is_double_talk());
+        assert_eq!(frames_before, 48_000);
+        assert_eq!(aec.taps(), 128);
+    }
+
+    #[test]
+    fn invalid_parameters_are_clamped() {
+        let aec = Aec::new(0, f32::NAN);
+        assert_eq!(aec.taps(), 16);
+        let aec = Aec::new(100_000, f32::INFINITY);
+        assert_eq!(aec.taps(), 4096);
+        // cancel_echo tolerates a shorter reference than microphone buffer.
+        let mic = vec![0.1f32; 32];
+        let out = cancel_echo(&mic, &[0.0; 8], 64, 0.2);
+        assert_eq!(out.len(), mic.len());
+        assert!(out.iter().all(|v| v.is_finite()));
     }
 }

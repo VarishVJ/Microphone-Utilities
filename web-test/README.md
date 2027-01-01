@@ -1,6 +1,6 @@
-# Test-only web preview (v1.2.0)
+# Test-only web preview (v1.2.0 design; not updated for the v1.2.2 app)
 
-This folder is a browser prototype of the native GUI design. It is for visual and interaction testing only. It is not part of the shipped app and is not included in any release asset.
+This folder is a browser prototype of the native GUI design. It is for visual and interaction testing only. It is not part of the shipped app and is not included in any release asset. The preview still shows the v1.2.0 UI with demo data (the update demo advances from v1.2.0 to v1.2.1); it does not include the v1.2.2 GUI additions or new CLI commands. The current application release is v1.2.2.
 
 The preview is intentionally still: it has no CSS animations, no transitions, and no remote font loads. All tabs and visible controls work with local mock data. The title bar shows **v1.2.0**. Settings includes the System / Light / Dark / Monochrome / Custom themes, accent presets, custom color fields, the **App icon color** card (App accent, Windows accent, Black and white, or custom), and a **Pick from screen** button that uses the browser EyeDropper API when available. The title bar icon is an inline SVG tinted live by the icon color.
 
@@ -12,7 +12,7 @@ The preview is intentionally still: it has no CSS animations, no transitions, an
 | **Calibration** | Live meters, pitch range 88–135 Hz, ME / NOT ME labeling, and named profile save/use. |
 | **Isolation Lab** | New in v1.2.0: an interactive simulation of the new isolation engine (see below). |
 | **Features** | All 14 modules: install/uninstall, per-feature AI switches (neural isolation, neural VAD, echo cancellation, loopback reference), and uninstall side effects that turn related settings off. |
-| **Updates** | The full update flow: **Check for updates** -> staged -> **Install update now** -> **Installing update...** -> done (v1.2.1), auto-check switch, and the four install timings. |
+| **Updates** | The full update flow: **Check for updates** -> staged -> **Install update now** -> **Installing update...** -> done (demo version v1.2.1; the current app release is v1.2.2), auto-check switch, and the four install timings. |
 | **Recommendations** | Unused-module suggestions, threshold in days, never-recommend list, and the master off switch. |
 | **Diagnostics** | New in v1.2.0: mock of the `doctor` command with PASS/WARN/FAIL checks for version, settings file, profile (schema v3, checksum, pitch range), feature state, neural models, audio devices, install marker, debug capture, update status, and a failed listening-test stream. **Run checks** shows a running state and then the summary counts. |
 | **Settings** | Themes, accent colors + Windows accent, App icon color card, language (English / Español / Deutsch), window and tray switch, Start with Windows cards, About with v1.2.0 and Ctrl+1..8 shortcuts. |
@@ -60,7 +60,7 @@ Open `http://localhost:3000/` for the preview and `http://localhost:3000/tests.h
 | `running` | `1` | Start with the processor running (live telemetry) |
 | `startup` | `off`, `core`, `tray` | Start with Windows selection |
 | `testerror` | `1` | Show the listening-test error banner |
-| `update` | `ready` | Start with a staged v1.2.1 update and **Install update now** visible |
+| `update` | `ready` | Start with a staged demo update (v1.2.1) and **Install update now** visible |
 | `lab` | `own`, `other`, `room`, `tv`, `own-room`, `own-tv` | Isolation Lab scenario |
 | `profile` | `A`, `B` | Isolation Lab synthetic voice profile |
 | `enroll` | `1` | Start the Isolation Lab with its profile already enrolled |

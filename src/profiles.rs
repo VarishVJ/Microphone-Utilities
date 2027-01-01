@@ -38,6 +38,29 @@ pub fn validate_name(name: &str) -> Result<String> {
     Ok(name.to_string())
 }
 
+/// Resolve a profile spec used by CLI tools: `active`/`default` selects the
+/// active `profile.toml`; a path that exists is used directly; anything else is
+/// treated as a saved profile name.
+pub fn resolve_profile_spec(profile_path: &Path, spec: &str) -> Result<(String, PathBuf)> {
+    let spec = spec.trim();
+    if spec.is_empty() || spec.eq_ignore_ascii_case("active") || spec.eq_ignore_ascii_case("default") {
+        return Ok(("active".to_string(), profile_path.to_path_buf()));
+    }
+    let candidate = Path::new(spec);
+    if candidate.is_file() {
+        return Ok((spec.to_string(), candidate.to_path_buf()));
+    }
+    let name = validate_name(spec)?;
+    let path = named_path(profile_path, &name)?;
+    if !path.exists() {
+        return Err(anyhow!(
+            "profile '{}' does not exist (use `profile list` to see saved profiles, or pass a profile file path)",
+            name
+        ));
+    }
+    Ok((name, path))
+}
+
 pub fn profiles_dir(profile_path: &Path) -> PathBuf {
     profile_path
         .parent()
@@ -202,6 +225,27 @@ mod tests {
         remove_named(&active, "office").unwrap();
         assert!(list(&active).unwrap().is_empty());
         assert!(use_named(&active, "office").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_profile_spec_handles_active_named_and_paths() {
+        let dir = temp_dir("spec");
+        let active = dir.join("profile.toml");
+        VoiceProfile::default().save(&active).unwrap();
+        let (label, path) = resolve_profile_spec(&active, "active").unwrap();
+        assert_eq!(label, "active");
+        assert_eq!(path, active);
+        save_named(&active, "office").unwrap();
+        let (label, path) = resolve_profile_spec(&active, "office").unwrap();
+        assert_eq!(label, "office");
+        assert_eq!(path, named_path(&active, "office").unwrap());
+        let other = dir.join("other.toml");
+        VoiceProfile::default().save(&other).unwrap();
+        let (_, path) = resolve_profile_spec(&active, other.to_str().unwrap()).unwrap();
+        assert_eq!(path, other);
+        assert!(resolve_profile_spec(&active, "missing").is_err());
+        assert!(resolve_profile_spec(&active, "../bad").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

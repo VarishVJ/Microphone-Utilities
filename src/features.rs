@@ -946,6 +946,196 @@ pub fn state_json(profile_path: &Path, mode: &str, now: u64) -> Result<String> {
     Ok(out)
 }
 
+/// Human-readable explanation of one feature (or the list of ids when `id` is None).
+pub fn explain_feature(
+    id: Option<&str>,
+    profile_path: &Path,
+    state: &FeatureState,
+    now: u64,
+) -> Result<String> {
+    let Some(id) = id.map(str::trim).filter(|s| !s.is_empty()) else {
+        let mut out = String::from("Feature ids (use `features explain <ID>` for details):\n");
+        for f in catalog() {
+            out.push_str(&format!(
+                "  {:<18} {:<24} {}{}\n",
+                f.id,
+                f.name,
+                if f.available { "" } else { "(unavailable on this build/platform) " },
+                if f.core { "[core]" } else { "" }
+            ));
+        }
+        return Ok(out);
+    };
+    let def = find(id).ok_or_else(|| {
+        anyhow!(
+            "unknown feature '{}'; available: {}",
+            id,
+            available_ids().join(", ")
+        )
+    })?;
+    let installed = state.is_installed(def.id);
+    let mut out = String::new();
+    out.push_str(&format!("{} ({})\n", def.name, def.id));
+    out.push_str(&format!("  Description : {}\n", def.description));
+    out.push_str(&format!(
+        "  Status      : {}\n",
+        if installed { "installed" } else { "not installed" }
+    ));
+    out.push_str(&format!(
+        "  Available   : {}\n",
+        if def.available { "yes, in this build/platform" } else { "no, not included in this build/platform" }
+    ));
+    out.push_str(&format!("  Core        : {}\n", if def.core { "yes (never recommended for uninstall)" } else { "no" }));
+    if installed {
+        let installed_at = state.installed_at.get(def.id).copied().unwrap_or(now);
+        let last_used = state.last_used.get(def.id).copied().unwrap_or(installed_at);
+        out.push_str(&format!("  Installed   : {}\n", format_age(now, installed_at)));
+        out.push_str(&format!("  Last used   : {}\n", format_age(now, last_used)));
+        let never = state.recommendations.never_recommend.iter().any(|x| x == def.id);
+        out.push_str(&format!(
+            "  Uninstall   : {}recommendable after {} unused days; never-recommend {}\n",
+            if def.core { "never recommended; " } else { "" },
+            state.recommendations.inactive_days,
+            if never { "on" } else { "off" }
+        ));
+        out.push_str(&format!("  Side effects: {}\n", uninstall_effect_text(def.id)));
+    } else if def.available {
+        out.push_str("  Install with: microphone-utilities features install ");
+        out.push_str(def.id);
+        out.push('\n');
+    } else {
+        out.push_str("  Not offered by this build/platform, so it cannot be installed here.\n");
+    }
+    out.push_str(&format!("  State file  : {}\n", state_path(profile_path).display()));
+    Ok(out)
+}
+
+/// Short description of what uninstalling a feature turns off or removes.
+pub fn uninstall_effect_text(id: &str) -> &'static str {
+    match id {
+        "voice-isolation" => "turns off isolation in settings.toml; profile data is kept",
+        "auto-level" => "turns off auto_level in settings.toml",
+        "stereo-presence" => "turns off presence in settings.toml",
+        "neural-isolation" => "turns off ml_enabled in settings.toml",
+        "neural-vad" => "turns off neural_vad in settings.toml",
+        "echo-cancellation" => "turns off aec_enabled in settings.toml",
+        "loopback-reference" => "turns off loopback_reference in settings.toml",
+        "autostart" => "removes the per-user HKCU Run auto-start entry on Windows",
+        "auto-update" => "discards any staged update and stops update checks",
+        "ipc-control" => "stops the live IPC server; the running processor stops",
+        "tray-ui" => "closes the tray helper; the core processor keeps running",
+        "offline-processing" => "disables process/bench offline commands",
+        "calibration" => "disables the terminal calibration HUD",
+        "debug-capture" => "disables --record-debug snippets",
+        _ => "no extra settings side effects",
+    }
+}
+
+/// Result of auditing `features.toml` without changing it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FeatureAudit {
+    pub issues: Vec<String>,
+    pub exists: bool,
+    pub installed: usize,
+}
+
+/// Inspect the raw `features.toml` for stale ids, old schema versions, missing
+/// timestamps, and invalid recommendation entries. Read-only.
+pub fn audit_feature_state(profile_path: &Path) -> Result<FeatureAudit> {
+    let path = state_path(profile_path);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(FeatureAudit {
+                issues: vec!["features.toml does not exist yet; defaults apply on first load".to_string()],
+                exists: false,
+                installed: 0,
+            });
+        }
+        Err(e) => return Err(e).with_context(|| format!("failed to read {}", path.display())),
+    };
+    let state: FeatureState = toml::from_str(&text)
+        .with_context(|| format!("failed to parse feature state {}", path.display()))?;
+    let mut issues = Vec::new();
+    if state.version != STATE_VERSION {
+        issues.push(format!(
+            "schema version {} (current version {}) will be migrated on load",
+            state.version, STATE_VERSION
+        ));
+    }
+    let order = catalog();
+    let mut seen = std::collections::BTreeSet::new();
+    for id in &state.installed {
+        if !seen.insert(id.as_str()) {
+            issues.push(format!("duplicate installed id '{}'", id));
+        }
+        match order.iter().find(|f| f.id == id) {
+            Some(f) if f.available => {}
+            Some(_) => issues.push(format!("installed id '{}' is not available on this build/platform", id)),
+            None => issues.push(format!("unknown installed id '{}'", id)),
+        }
+        if !state.installed_at.contains_key(id) {
+            issues.push(format!("missing installed_at timestamp for '{}'", id));
+        }
+        if !state.last_used.contains_key(id) {
+            issues.push(format!("missing last_used timestamp for '{}'", id));
+        }
+    }
+    for id in state.installed_at.keys().chain(state.last_used.keys()) {
+        if !state.is_installed(id) {
+            issues.push(format!("stale timestamp entry for uninstalled id '{}'", id));
+        }
+    }
+    for id in &state.recommendations.never_recommend {
+        let valid = order.iter().any(|f| f.id == id && f.available && !f.core) && state.is_installed(id);
+        if !valid {
+            issues.push(format!("invalid never-recommend entry '{}'", id));
+        }
+    }
+    if state.recommendations.inactive_days == 0 || state.recommendations.inactive_days > 3650 {
+        issues.push(format!(
+            "inactive_days {} is out of range (1..3650)",
+            state.recommendations.inactive_days
+        ));
+    }
+    // Unknown top-level keys are preserved intentionally; mention them as info only.
+    if let Ok(table) = text.parse::<toml::Table>() {
+        let known = ["version", "installed", "installed_at", "last_used", "recommendations"];
+        for key in table.keys() {
+            if !known.contains(&key.as_str()) {
+                issues.push(format!("unknown top-level key '{}' (preserved on save)", key));
+            }
+        }
+    }
+    Ok(FeatureAudit { issues, exists: true, installed: state.installed.len() })
+}
+
+/// Audit `features.toml` and optionally rewrite a normalized copy (`fix`).
+pub fn audit_features_file(profile_path: &Path, now: u64, fix: bool) -> Result<String> {
+    let audit = audit_feature_state(profile_path)?;
+    let mut out = format!("Feature audit: {}\n", state_path(profile_path).display());
+    if audit.issues.is_empty() {
+        out.push_str(&format!("  OK: {} installed feature(s), schema v{}, no issues found\n", audit.installed, STATE_VERSION));
+    } else {
+        for issue in &audit.issues {
+            out.push_str(&format!("  - {}\n", issue));
+        }
+    }
+    if fix {
+        let _lock = lock_state();
+        let mut state = FeatureState::load_or_default(profile_path, now)?;
+        state.normalize(now);
+        state.save(profile_path)?;
+        out.push_str(&format!(
+            "Fix applied: features.toml normalized ({} installed feature(s)); unknown top-level keys preserved.\n",
+            FeatureState::load_or_default(profile_path, now)?.installed.len()
+        ));
+    } else if !audit.issues.is_empty() {
+        out.push_str("Run `microphone-utilities features audit --fix` to normalize the file.\n");
+    }
+    Ok(out)
+}
+
 /// CLI summary used by `features list`.
 pub fn format_state_summary(profile_path: &Path, state: &FeatureState, now: u64) -> String {
     let mut out = String::new();
@@ -1221,6 +1411,50 @@ mod tests {
         loaded.save(&profile).unwrap();
         let saved: toml::Table = std::fs::read_to_string(state_path(&profile)).unwrap().parse().unwrap();
         assert_eq!(saved.get("future_key").and_then(|v| v.as_str()), Some("keep"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explain_feature_lists_ids_and_details() {
+        let dir = temp_dir("explain");
+        let profile = dir.join("profile.toml");
+        let now = 10 * DAY_SECS;
+        let state = FeatureState::default_all(now);
+        let list = explain_feature(None, &profile, &state, now).unwrap();
+        assert!(list.contains("voice-isolation"));
+        assert!(list.contains("neural-vad"));
+        let detail = explain_feature(Some("autostart"), &profile, &state, now).unwrap();
+        assert!(detail.contains("Logon auto-start"));
+        assert!(detail.contains("installed"));
+        assert!(explain_feature(Some("nope"), &profile, &state, now).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_finds_stale_entries_and_fix_normalizes_while_keeping_unknown_keys() {
+        let dir = temp_dir("audit");
+        let profile = dir.join("profile.toml");
+        let now = 100 * DAY_SECS;
+        let raw = format!(
+            "version = 1\ninstalled = [\"voice-isolation\", \"ghost\", \"voice-isolation\"]\nfuture_key = \"keep\"\n[installed_at]\nvoice-isolation = 5\nstale = 9\n[last_used]\nvoice-isolation = 5\n[recommendations]\nenabled = true\ninactive_days = 0\nnever_recommend = [\"ghost\", \"auto-level\"]\n"
+        );
+        std::fs::write(state_path(&profile), raw).unwrap();
+        let audit = audit_feature_state(&profile).unwrap();
+        assert!(audit.exists);
+        assert!(audit.issues.iter().any(|i| i.contains("schema version 1")));
+        assert!(audit.issues.iter().any(|i| i.contains("unknown installed id 'ghost'")));
+        assert!(audit.issues.iter().any(|i| i.contains("duplicate installed id")));
+        assert!(audit.issues.iter().any(|i| i.contains("stale timestamp entry")));
+        assert!(audit.issues.iter().any(|i| i.contains("invalid never-recommend")));
+        assert!(audit.issues.iter().any(|i| i.contains("future_key")));
+        let out = audit_features_file(&profile, now, true).unwrap();
+        assert!(out.contains("Fix applied"));
+        let cleaned = FeatureState::load_or_default(&profile, now).unwrap();
+        assert!(!cleaned.is_installed("ghost"));
+        assert!(cleaned.is_installed("voice-isolation"));
+        assert_eq!(cleaned.recommendations.inactive_days, 1);
+        let saved: toml::Table = std::fs::read_to_string(state_path(&profile)).unwrap().parse().unwrap();
+        assert!(saved.contains_key("future_key"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -22,6 +22,17 @@ pub struct FarEndBuffer {
 struct FarInner {
     buf: VecDeque<f32>,
     cap: usize,
+    pushed: u64,
+    dropped: u64,
+}
+
+/// Snapshot of reference-ring health for diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FarEndStats {
+    pub buffered: usize,
+    pub capacity: usize,
+    pub pushed_samples: u64,
+    pub dropped_samples: u64,
 }
 
 impl FarEndBuffer {
@@ -31,6 +42,8 @@ impl FarEndBuffer {
             inner: Mutex::new(FarInner {
                 buf: VecDeque::with_capacity(cap),
                 cap,
+                pushed: 0,
+                dropped: 0,
             }),
         }
     }
@@ -41,9 +54,36 @@ impl FarEndBuffer {
         for &s in samples {
             if g.buf.len() == g.cap {
                 g.buf.pop_front();
+                g.dropped += 1;
             }
             g.buf.push_back(if s.is_finite() { s } else { 0.0 });
+            g.pushed += 1;
         }
+    }
+
+    /// Number of samples currently buffered, plus lifetime push/drop counters.
+    pub fn stats(&self) -> FarEndStats {
+        let g = self.inner.lock();
+        FarEndStats {
+            buffered: g.buf.len(),
+            capacity: g.cap,
+            pushed_samples: g.pushed,
+            dropped_samples: g.dropped,
+        }
+    }
+
+    /// Newest buffered sample without consuming it.
+    pub fn latest(&self) -> Option<f32> {
+        self.inner.lock().buf.back().copied()
+    }
+
+    /// Consume up to `max` oldest samples into a new vector (used by offline
+    /// diagnostics and not-me learning helpers).
+    pub fn drain_to_vec(&self, max: usize) -> Vec<f32> {
+        let mut g = self.inner.lock();
+        let n = max.min(g.buf.len());
+        let out: Vec<f32> = g.buf.drain(..n).collect();
+        out
     }
 
     /// Copy up to `out.len()` oldest samples out of the ring (for AEC).
@@ -676,6 +716,51 @@ mod tests {
         assert_eq!(out[0], 589.0);
         assert_eq!(out[511], 1100.0);
         assert!(b.is_empty());
+    }
+
+    #[test]
+    fn far_end_buffer_reports_drop_and_push_counters() {
+        let b = FarEndBuffer::new(2048);
+        let stats = b.stats();
+        assert_eq!(stats.buffered, 0);
+        assert_eq!(stats.capacity, 2048);
+        assert_eq!(stats.pushed_samples, 0);
+        assert_eq!(stats.dropped_samples, 0);
+        assert_eq!(b.latest(), None);
+
+        let samples: Vec<f32> = (0..3000).map(|i| i as f32).collect();
+        b.push(&samples);
+        let stats = b.stats();
+        assert_eq!(stats.buffered, 2048);
+        assert_eq!(stats.pushed_samples, 3000);
+        assert_eq!(stats.dropped_samples, 952);
+        assert_eq!(b.latest(), Some(2999.0));
+
+        let drained = b.drain_to_vec(48);
+        assert_eq!(drained.len(), 48);
+        assert_eq!(drained[0], 952.0);
+        assert_eq!(drained[47], 999.0);
+        assert_eq!(b.len(), 2000);
+        assert_eq!(b.drain_to_vec(0).len(), 0);
+        b.clear();
+        assert!(b.is_empty());
+        // Lifetime counters survive clear().
+        assert_eq!(b.stats().pushed_samples, 3000);
+        assert_eq!(b.stats().dropped_samples, 952);
+
+        // Non-finite reference samples are stored as silence, never poisoning AEC.
+        b.push(&[f32::NAN, f32::INFINITY, 0.25]);
+        assert_eq!(b.snapshot_latest(3), vec![0.0, 0.0, 0.25]);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn spawn_loopback_is_unavailable_off_windows() {
+        let far = Arc::new(FarEndBuffer::new(1024));
+        let hist = Arc::new(FarEndBuffer::new(1024));
+        let rate = Arc::new(AtomicU32::new(48000));
+        let stop = Arc::new(AtomicBool::new(false));
+        assert!(spawn_loopback(far, hist, rate, stop).is_none());
     }
 
     #[test]

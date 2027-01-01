@@ -665,6 +665,29 @@ pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     .with_context(|| format!("failed to atomically replace {}", path.display()))
 }
 
+/// Copy an existing file to `<name>.bak` beside it (replacing an older backup).
+/// Returns `Ok(None)` when the source file does not exist.
+pub fn backup_file(path: &Path) -> Result<Option<PathBuf>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let backup = path.with_file_name(format!("{file_name}.bak"));
+    std::fs::copy(path, &backup)
+        .with_context(|| format!("failed to back up {} to {}", path.display(), backup.display()))?;
+    Ok(Some(backup))
+}
+
+/// Write an effective settings snapshot to `dest` (validated/sanitized first).
+pub(crate) fn export_settings_file(dest: &Path, cfg: &Config) -> Result<()> {
+    let mut clean = cfg.clone();
+    clean.sanitize();
+    clean.save(dest)
+}
+
 /// Settings live next to the voice profile (`settings.toml`).
 pub fn settings_path(profile_path: &Path) -> PathBuf {
     profile_path.with_file_name("settings.toml")
@@ -856,6 +879,39 @@ mod tests {
         assert_eq!(old.ml_strength, 0.85);
         assert_eq!(old.aec_taps, 512);
         assert_eq!(old.setup_choice, "");
+    }
+
+    #[test]
+    fn backup_file_copies_existing_and_skips_missing() {
+        let dir = std::env::temp_dir().join(format!("mu_backup_file_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        assert!(backup_file(&path).unwrap().is_none());
+        std::fs::write(&path, "gain_db = 3.0\n").unwrap();
+        let backup = backup_file(&path).unwrap().expect("backup should be created");
+        assert_eq!(backup, dir.join("settings.toml.bak"));
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "gain_db = 3.0\n");
+        // A second backup replaces the older one with the current contents.
+        std::fs::write(&path, "gain_db = -2.0\n").unwrap();
+        backup_file(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "gain_db = -2.0\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_settings_file_validates_and_writes_defaults() {
+        let dir = std::env::temp_dir().join(format!("mu_export_settings_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dest = dir.join("exported.toml");
+        let mut cfg = Config { gain_db: 999.0, isolation: f32::NAN, ..Config::default() };
+        cfg.sanitize();
+        cfg.gain_db = 999.0; // unsanitized on purpose: export must sanitize again
+        export_settings_file(&dest, &cfg).unwrap();
+        let loaded = Config::load(&dest).unwrap();
+        assert_eq!(loaded.gain_db, 120.0);
+        assert_eq!(loaded.isolation, 0.92);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

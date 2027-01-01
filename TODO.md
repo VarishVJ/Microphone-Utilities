@@ -2,6 +2,147 @@
 
 Tracking board for **Microphone Utilities**. See [README.md](README.md) for usage and [AGENTS.md](AGENTS.md) for agent notes, architecture, invariants, and verification recipes.
 
+## v1.2.2 neural fixes, core-process fixes, setup EXE, and 100+ improvements (complete)
+
+v1.2.2 fixes the two broken areas reported by users — the neural isolation/VAD stages and the core background processor start path — restores the self-extracting `setup.exe` alongside the MSI and portable ZIP, retrains both neural models on real DSP fixture features, and adds a large batch of CLI, DSP, audio, GUI, packaging, and diagnostics improvements. All items below are implemented; the publish item is marked when the release workflow completes.
+
+### Neural isolation and VAD (retrained on real features)
+
+- [x] **Retrained both built-in neural models on real DSP features from the audio fixtures instead of synthetic band-power profiles.**
+- [x] **New speaker-mask network topology 30 -> 32 -> 25 (ReLU hidden, sigmoid output); new VAD network 30 -> 24 -> 1.**
+- [x] **Neural voice probability is now a noise prior that only attenuates non-voice frames; it can no longer promote another speaker or a TV voice over the enrolled-profile decision.**
+- [x] **Neural VAD no longer replaces the DSP VAD; it scales it by 0.35..1.0, so a wrong neural frame cannot erase the user's own speech.**
+- [x] **Speaker-mask training targets now come from observed mixed-frame band energies (keep dominant speech bands, 0.06 floor for non-voice frames).**
+- [x] **Noise-only frames now score low (room noise mean neural probability/VAD about 0.1) while speech frames score high on clean, room-noisy, white-noisy and TV-noisy fixtures.**
+- [x] **Neural stage preserves the enrolled user's own voice within about 0.7 dB on the clean fixture and keeps room noise suppressed.**
+- [x] **New real-fixture regression test `neural_models_separate_real_speech_from_room_noise` (replaces the synthetic-vector check).**
+- [x] **New DSP regression test `neural_stage_preserves_own_voice_and_reduces_noise`.**
+- [x] **Ignored diagnostic test `debug_dump_ml_fixture_features` dumps exact feature vectors and clean targets for all fixtures.**
+- [x] **`Processor::ml_input` made public for diagnostics and tests.**
+- [x] **Rewrote `scripts/train_ai_models.py` (Python standard library only):** exact Rust feature replica, real fixture dataset with 12/8/4 dB SNR mixes, TV treated as voice-like, mini-batch Adam, weighted MSE, int8 quantization, deterministic seeds, about 61 s full run.
+- [x] **Training script `--check` mode evaluates the written models on every fixture (voice probability, VAD, mask means) with a pure-stdlib forward pass.**
+- [x] **Training script CLI options:** `--out-dir`, `--fixtures`, `--only`, `--epochs`, `--hidden-speaker`, `--hidden-vad`, `--lr`, `--batch`, `--seed`.
+- [x] **Regenerated `assets/models/speaker_mask.muml` (2026 B) and `assets/models/vad.muml` (882 B) with the new script and the same MUML1 format.**
+
+### Core process and startup fixes
+
+- [x] **Choosing "Background processor only" or "Tray only" in first-run setup now starts the background processor immediately instead of leaving nothing running.**
+- [x] **Start processor no longer requires the optional `ipc-control` feature; IPC only enables live control.**
+- [x] **GUI processor-start wait raised from 4 s to 12 s so slow audio/model startup is not reported as failure.**
+- [x] **Tray helper processor-start wait raised from 4 s to 12 s and failure messages now include the recent daemon log tail.**
+- [x] **Tray helper wait for its own instance raised from 3 s to 8 s.**
+- [x] **`--daemon` now detaches on Linux/macOS too (new process group, optional log redirection), so GUI/tray start does not hang on non-Windows.**
+- [x] **Home page shows a running/stopped processor badge, Start/Stop tooltips, and a hint that the processor runs without Live IPC control.**
+- [x] **Tray helper adds a "Restart processor" menu item and shows the daemon log path in its tooltip.**
+- [x] **Setup dialog accepts number keys 1/2/3 for Full app / Tray only / Background processor only and explains that Tray/Core start the processor immediately.**
+
+### CLI, settings, profiles, diagnostics, IPC
+
+- [x] **`profile score DIR` batch-scores every WAV in a folder.**
+- [x] **`profile score --csv` prints an RFC-4180 CSV table (single file or batch).**
+- [x] **Score text/JSON adds `duration_seconds` and the same fields for batch entries.**
+- [x] **`profile compare A B [--json]` compares two profiles (mean absolute difference, cosine, pitch overlap, counts).**
+- [x] **`profile export` backs up an existing destination file to `<name>.bak` before writing.**
+- [x] **New `noise status [--json]` command lists saved per-device noise floors with the active key, learned bands, EMA and age.**
+- [x] **New `noise reset [--all] [--json]` command removes the active or all saved noise floors, backs up the store, and explains the live IPC reset.**
+- [x] **New `models info [--json]` command shows runtime source/active state and built-in model dimensions, activations and scales.**
+- [x] **New `models test [--model FILE] [--vad-model FILE] [--json]` command validates model checksum/header and runs inference on a synthetic speech-like frame.**
+- [x] **New `info [--json]` command prints version, OS/arch, compiled capabilities, install kind, executable and data paths.**
+- [x] **`doctor` adds a `daemon-log` check (size and recent error lines).**
+- [x] **`doctor` adds a `profile-dir` writability check.**
+- [x] **`doctor` adds a `latency` geometry check (FFT, hop, overlap, lookahead).**
+- [x] **`doctor` adds an `autostart` state check (core/tray/off).**
+- [x] **`doctor` adds a live IPC `ping` probe when a token exists.**
+- [x] **Doctor debug-capture check now reports snippet count and bytes through `diagnostics::debug_snippet_summary`.**
+- [x] **`settings --path` prints all settings, profile, features, noise, token and debug paths.**
+- [x] **`settings --export FILE` writes validated effective settings.**
+- [x] **`settings --import FILE` validates, sanitizes, reports clamped/unknown keys, backs up the old file, and refuses the same or a bad file.**
+- [x] **`settings --reset` backs up settings and restores built-in defaults.**
+- [x] **`config::backup_file` helper with unit tests.**
+- [x] **`features list --json` prints a feature-state JSON snapshot.**
+- [x] **`features explain [ID]` shows description, availability, install state, timestamps, recommendation status and uninstall side effects.**
+- [x] **`features audit [--fix]` detects stale schema/ids/timestamps/never-recommend/unknown keys and optionally normalizes while preserving unknown keys.**
+- [x] **`features recommend --json` prints recommendation JSON including the preview threshold.**
+- [x] **IPC `ping` and `version` commands.**
+- [x] **IPC `latency`, `features-list` and `help` commands, with updated usage/unknown-command text.**
+- [x] **IPC `bypass on|off` via new `ControlMsg::SetBypass(bool)`.**
+- [x] **IPC `reload` / `reload-settings` via new `ControlMsg::ReloadSettings` (re-applies gates and hot-applies or queues a stream restart).**
+- [x] **`profiles::resolve_profile_spec` resolves `active`, saved names and file paths (with test).**
+- [x] **Global `--quiet` flag suppresses "Saved settings" and the running banner.**
+
+### Audio, profile, noise, AEC, loopback and bench
+
+- [x] **Float WAV sanitization:** non-finite float samples become 0.0 on read.
+- [x] **Added regression test for 24-bit and 32-bit PCM stereo decode/downmix.**
+- [x] **New `ProfileQuality` and `VoiceProfile::quality()` (0..100 score, grade, self match, not-me gap, pitch frames).**
+- [x] **`profile info` (profile summary) prints the quality line.**
+- [x] **Calibration report shows pitch frame count, not-me reference and signed self/not-me gap.**
+- [x] **Quality score unit test (untrained = 0, `me`-only and `me`+`not-me` scoring).**
+- [x] **`NoiseProfileStore::save` keeps a one-generation `.bak` backup.**
+- [x] **Corrupt noise-profile recovery:** quarantine as `.corrupt` and restore from `.bak`; live load/save use the recovering loader.
+- [x] **Noise-profile store helpers:** `len`, `is_empty`, `device_keys`, `latest_updated`, `remove_device`, `clear_devices`, `export_to`, `import_from` (newer-wins merge), `backup_path`.
+- [x] **AEC double-talk telemetry:** `is_double_talk()`, `frozen_samples()`, `adapt_updates()`.
+- [x] **AEC `weight_energy()` for convergence diagnostics.**
+- [x] **AEC parameter tests:** NaN/inf step size and out-of-range taps clamp cleanly; short reference handled.
+- [x] **Far-end ring stats:** `FarEndStats` and `FarEndBuffer::stats()` (buffered, capacity, pushed, dropped).
+- [x] **Far-end helpers:** `latest()` and `drain_to_vec()`.
+- [x] **Loopback platform test:** non-Windows `spawn_loopback` returns `None`; non-finite reference samples stored as silence.
+- [x] **Enrollment rejects silent recordings (zero voiced frames) and keeps the existing profile.**
+- [x] **Resampler `flush()` emits the sinc look-ahead tail; `process_wav` uses it both ways.**
+- [x] **Recursive batch processing:** `BatchOptions { recursive }` + `process_wav_directory_with` mirrors sub-folders and skips the output folder.
+- [x] **Batch summary CSV:** `BatchSummary::to_csv()` with quoting, one row per file.
+- [x] **Stream-stall watchdog:** live processor reopens streams after 3 s with no input or no output callbacks.
+- [x] **Stereo partial-frame regression test for split interleaved frames.**
+- [x] **Bench per-frame timing percentiles (`frame_us_p50`, `frame_us_p95`, `frame_us_max`) in outcome, JSON and text table.**
+- [x] **Bench noise-only attenuation:** loads `noise-*.wav` and reports enrolled-profile noise suppression (new text lines, JSON `noise-only` rows, `noise_suppression_db`).
+- [x] **Bench CSV output:** `bench::run_bench_csv` with 18 columns including noise rows.
+- [x] **Bench synthetic fixture hardening:** clamps bad sample rate/duration (NaN/0/huge).
+- [x] **Bench tests:** percentile ordering, fixture clamping, noise reduction, CSV column consistency.
+- [x] **Instance non-Windows tests for `acquire`, `exists` and `lock_wait` stub semantics.**
+- [x] **`process --recursive` and `process --csv` CLI flags wired to the new batch API.**
+- [x] **`bench --csv` CLI flag wired to the new CSV table output.**
+
+### GUI, tray, localization
+
+- [x] **Live isolation timeline on Home plots voice probability, VAD and isolation gain (last 96 polls).**
+- [x] **Home quick presets:** Noisy room, Other voices or TV, Quiet room (set isolation, noise-gate strength and neural strength, then hot-apply via IPC `reload`).
+- [x] **Settings "Tools and diagnostics" card with Open data folder and Open daemon log buttons.**
+- [x] **"Copy diagnostics summary" button copies version, running state, profile quality, key settings, devices and installed features (no audio or tokens).**
+- [x] **"Reset sound settings to defaults" with two-click confirmation, preserving theme/accent/icon/language/profile/setup choice/close-to-tray.**
+- [x] **Session-only "Reduce motion" toggle (halves autoscroll speed, lowers repaint rate).**
+- [x] **Features page search/filter box, installed/total count, Install all and Remove optional (keep core).**
+- [x] **Features page empty-filter message.**
+- [x] **Calibration page shows profile quality score/grade and has a "Reload profile from disk" button.**
+- [x] **About card shows profile quality grade.**
+- [x] **Updates page shows installed version and the stable GitHub Releases channel.**
+- [x] **F1 opens a keyboard-shortcuts overlay (Ctrl+1..6, F5, Esc, middle-click autoscroll); Esc closes it.**
+- [x] **All new visible strings localized in English, Spanish and German, with placeholder-consistency tests in i18n.rs.**
+- [x] **New GUI-only unit tests for preset values, diagnostics summary and missing-path rejection (compile-checked for Windows).**
+
+### Setup EXE and packaging
+
+- [x] **Restored `src/bin/mu-setup.rs` (self-extracting setup EXE with MUPK0001 payload, CRC validation, `/S`, `/DIR=`, `/NOADDREMOVE`, `/NOSTARTMENU`, `/NODESKTOP`, `/NOAUTOSTART`, `/STARTUP=off|core|tray`, generated uninstallers) with its 11 unit tests.**
+- [x] **`scripts/package-release.ps1` builds `microphone-utilities-v1.2.2-windows-x64-setup.exe` from the release exe + setup stub, README, LICENSE and THIRD_PARTY.md, and writes its `.sha256` plus `SHA256SUMS.txt`.**
+- [x] **Release workflow builds the setup stub (`cargo build --release --locked --bin mu-setup`), passes it to packaging, and uploads the setup EXE and checksum next to the MSI and ZIP.**
+- [x] **Release workflow adds the setup EXE smoke test:** silent install, folder refusals, Start Menu/Desktop flags, startup mode checks and silent uninstallers.
+- [x] **Publish job requires the setup EXE and its `.sha256` as well as the MSI, ZIP and checksums before publishing.**
+- [x] **MSI project default version set to 1.2.2; Cargo.toml and Cargo.lock root package set to 1.2.2.**
+- [x] **`scripts/package-release.ps1` default setup stub path `target\release\mu-setup.exe`; no winget/Scoop manifests or tray/lean zips added.**
+
+### Docs and release
+
+- [x] **README updated for v1.2.2:** setup EXE restored in the asset table and install section, new CLI commands and flags, neural model architecture and training, core-mode auto-start, `--daemon` on Unix.
+- [x] **RELEASE_NOTES.md rewritten for v1.2.2 with install steps, highlights, asset table and checksum verification.**
+- [x] **TODO.md adds the complete v1.2.2 board section.**
+- [x] **docs/KNOWN_LIMITATIONS.md updated for v1.2.2 (neural accuracy scope, setup EXE restored, core auto-start, remaining Windows manual checks).**
+- [x] **docs/RELEASE_CHECKLIST.md updated for the setup EXE + MSI + ZIP asset set.**
+- [x] **AGENTS.md adds v1.2.2 notes (neural model contract and safe blend, daemon detach on Unix, setup packaging, new CLI commands).**
+- [x] **docs/IDEAS.md removes ideas implemented in v1.2.2 and keeps the rest.**
+- [x] **Bug report issue template placeholder version updated to 1.2.2.**
+- [x] **web-test preview labels clarified:** the preview README states that the in-browser preview reflects the v1.2.0/v1.2.1 demo data, while the application is v1.2.2.
+- [x] **Verified:** `cargo test --locked` (155 main + 11 setup tests passed), Windows cross-target check passed, fixtures neural regression passed, setup stub tests passed.
+- [ ] **Publish v1.2.2:** push main, wait for the release workflow, verify MSI, ZIP, setup.exe, per-asset `.sha256` files and `SHA256SUMS.txt` on the GitHub release page.
+
 ## v1.2.1 install, sharpness, and comfort fixes (complete)
 
 v1.2.1 reduces the downloads to the MSI and one portable ZIP, moves the tray/lean choice into a first-run setup dialog, sharpens UI text, fixes the Alt+Tab icon color, smooths middle-click autoscroll, and makes Monochrome follow the Windows theme with black/white accents.
@@ -30,7 +171,7 @@ v1.2.1 reduces the downloads to the MSI and one portable ZIP, moves the tray/lea
 - [x] **Black accent preset:** added `Black` (`#000000`) to the accent presets; contrast tests cover it.
 - [x] **Docs:** README, RELEASE_NOTES, RELEASE_CHECKLIST, KNOWN_LIMITATIONS, TODO, and AGENTS updated for v1.2.1.
 - [x] **Version:** 1.2.1 in Cargo.toml, Cargo.lock root package, wixproj default, and bug report template.
-- [ ] **Publish v1.2.1:** the release workflow publishes after this commit is pushed; verify the MSI, ZIP, and checksums on the release page.
+- [x] **Publish v1.2.1:** the release workflow publishes after this commit is pushed; verify the MSI, ZIP, and checksums on the release page.
 
 ## v1.2.0 isolation rewrite, diagnostics, and web self-tests (complete)
 
