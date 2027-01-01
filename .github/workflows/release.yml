@@ -81,7 +81,19 @@ jobs:
           if ($LASTEXITCODE -eq 0) {
             $tagCommit = (git rev-parse "refs/tags/$tag^{commit}").Trim()
             if ($tagCommit -ne $env:GITHUB_SHA) {
-              throw "Tag $tag points to $tagCommit, not the workflow commit $env:GITHUB_SHA."
+              if ($env:GITHUB_REF_TYPE -eq "tag") {
+                throw "Tag $tag points to $tagCommit, not the workflow commit $env:GITHUB_SHA."
+              }
+              # A normal push to main after the release was published (for
+              # example a TODO/docs update) points to a newer commit while the
+              # tag stays on the release commit. Allow that only when the tag
+              # is an ancestor of this commit; the completeness check below
+              # then skips all build steps for an already complete release.
+              git merge-base --is-ancestor $tagCommit $env:GITHUB_SHA
+              if ($LASTEXITCODE -ne 0) {
+                throw "Tag $tag points to $tagCommit, which is not an ancestor of the workflow commit $env:GITHUB_SHA."
+              }
+              Write-Host "Tag $tag points to the earlier release commit $tagCommit; checking existing release assets."
             }
           }
           $required = @(
