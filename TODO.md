@@ -141,7 +141,7 @@ v1.2.2 fixes the two broken areas reported by users — the neural isolation/VAD
 - [x] **Bug report issue template placeholder version updated to 1.2.2.**
 - [x] **web-test preview labels clarified:** the preview README states that the in-browser preview reflects the v1.2.0/v1.2.1 demo data, while the application is v1.2.2.
 - [x] **Verified:** `cargo test --locked` (155 main + 11 setup tests passed), Windows cross-target check passed, fixtures neural regression passed, setup stub tests passed.
-- [ ] **Publish v1.2.2:** push main, wait for the release workflow, verify MSI, ZIP, setup.exe, per-asset `.sha256` files and `SHA256SUMS.txt` on the GitHub release page.
+- [x] **Publish v1.2.2:** push main, wait for the release workflow, verify MSI, ZIP, setup.exe, per-asset `.sha256` files and `SHA256SUMS.txt` on the GitHub release page.
 
 ## v1.2.1 install, sharpness, and comfort fixes (complete)
 
